@@ -1,0 +1,102 @@
+"""
+sim_sensors.py — Isaac Sim 6.0.1 센서 → excavator_core 계약 변환 (sim 쪽 리더 층).
+
+이게 sim 의 **센서 읽는 층**이다. 실물에선 hw_jetson 이 **같은 계약**(JointState,
+ImuReading)을 실제 센서(AS5048A SPI, ICM-42688-P)로 채운다. 그 위의 모든 코드는
+센서가 아니라 계약만 본다 → 파이프라인을 sim 에서 검증하고 실물에선 이 층만 교체.
+
+Isaac 6.0.1 IMU (2026-07-21 실측):
+  isaacsim.sensors.experimental.physics.{IMU, IMUSensor}
+  IMU.create(path, translations=[[x,y,z]]) 로 프림 생성 → IMUSensor(imu) 로 래핑.
+  sensor.get_data() → {linear_acceleration, angular_velocity, orientation(wxyz), time}
+  ⚠️ get_data 는 **world.reset() 이후** 유효. 프림 생성은 reset **전에**.
+"""
+
+from __future__ import annotations
+
+import numpy as np
+
+from excavator_core import interface as I
+from excavator_core.sensors import ImuReading, JointState, RgbdFrame
+
+
+def read_joints(robot, arm_idx, t: float = 0.0) -> JointState:
+    """Articulation → JointState (엔코더 대역). arm_idx 는 [boom,stick,bucket,cab] DOF 인덱스."""
+    idx = list(arm_idx)
+    q = np.asarray(robot.get_joint_positions()).ravel()[idx]
+    qd = np.asarray(robot.get_joint_velocities()).ravel()[idx]
+    return JointState(q=q, qd=qd, t=t)
+
+
+class ImuSim:
+    """Isaac IMU 센서를 계약(ImuReading)으로 읽어주는 래퍼.
+
+    **world.reset() 전에** 생성해야 프림이 씬에 박힌다. read() 는 reset·step 후 호출.
+    """
+
+    def __init__(self, prim_path: str, translation=(0.0, 0.0, 0.0)):
+        from isaacsim.sensors.experimental.physics import IMU, IMUSensor
+        self.prim_path = prim_path
+        self._sensor = IMUSensor(
+            IMU.create(prim_path, translations=[list(map(float, translation))]))
+
+    def read(self, t: float = 0.0) -> ImuReading:
+        f = self._sensor.get_data(read_gravity=True)
+        return ImuReading(
+            lin_accel=np.asarray(f["linear_acceleration"], dtype=np.float64),
+            ang_vel=np.asarray(f["angular_velocity"], dtype=np.float64),
+            quat=np.asarray(f["orientation"], dtype=np.float64),
+            t=float(f.get("time", t)))
+
+
+class D435ifSim:
+    """Isaac Camera 를 D435if 사양(FOV·거리)으로 세워 RgbdFrame 으로 읽는다.
+
+    - hFOV 는 depth 이미저 기준(interface.CAM_DEPTH_FOV_DEG). focal length 로 맞춘다.
+    - full_scale=True: v1 USD 는 실물 크기라 유효거리를 ×14.5 환산해 클리핑(각도는 스케일 무관).
+    - **prim_path 를 링크 하위**로 주면 그 링크에 리지드 부착(팔 따라 움직임).
+    생성은 world.reset() 전, 첫 read 는 reset + 렌더 몇 프레임 후.
+    """
+
+    def __init__(self, prim_path, position=None, orientation=None,
+                 resolution=None, full_scale=True):
+        from isaacsim.sensors.camera import Camera
+        self.prim_path = prim_path
+        res = tuple(resolution or I.CAM_RESOLUTION)
+        self.res = res
+        self.hfov, self.vfov = I.CAM_DEPTH_FOV_DEG
+        near, far = I.CAM_RANGE_FULLSCALE_M if full_scale else I.CAM_RANGE_M
+        self._near, self._far = near, far
+        self.cam = Camera(prim_path=prim_path, position=position,
+                          orientation=orientation, frequency=20, resolution=res)
+
+    def initialize(self):
+        self.cam.initialize()
+        self.cam.add_distance_to_image_plane_to_frame()   # 수직 depth (image plane)
+        # hFOV → focal length (현재 horizontal aperture 유지)
+        ap = self.cam.get_horizontal_aperture()
+        focal = ap / (2.0 * np.tan(np.radians(self.hfov) / 2.0))
+        self.cam.set_focal_length(float(focal))
+        # **렌더는 전부** 그린다(near 를 아주 작게): 가까운 팔이 뒤를 가려야 occlusion 이
+        # 물리적으로 맞다. 유효거리(4.35~43.5) 밖은 read() 에서 depth 마스킹으로 처리한다.
+        # near 를 4.35 로 두면 가까운 구조가 클리핑돼 사라져 가림을 과소평가한다.
+        self.cam.set_clipping_range(0.05, max(1000.0, self._far * 2.0))
+        return self
+
+    def actual_fov_deg(self):
+        """(hFOV, vFOV) 도. **vFOV 는 종횡비로 계산**(정사각 픽셀). Isaac 의
+        get_vertical_fov 는 정사각 픽셀 강제 후에도 조정 전 aperture 로 vFOV 를
+        오보고한다(실측 ~49° vs 실제 ~56.5°) → deproject 의 fy 가 틀려 재구성이
+        반경으로 당겨졌다(RESEARCH_LOG [31]). hFOV 는 정확하므로 그걸로 파생한다."""
+        hf = float(np.degrees(self.cam.get_horizontal_fov()))
+        W, H = self.res
+        vf = float(np.degrees(2.0 * np.arctan((H / W) * np.tan(np.radians(hf) / 2.0))))
+        return hf, vf
+
+    def read(self, t: float = 0.0) -> RgbdFrame:
+        rgb = np.asarray(self.cam.get_rgb())
+        depth = np.asarray(self.cam.get_depth(), dtype=np.float32)
+        # 유효거리 밖은 nan (실물 D435if 도 범위 밖은 무효)
+        depth = np.where((depth >= self._near) & (depth <= self._far), depth, np.nan)
+        h, v = self.actual_fov_deg()
+        return RgbdFrame(rgb=rgb, depth=depth, hfov_deg=h, vfov_deg=v, t=t)

@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "excavator-core"
+version = "0.1.0"
+description = "scaled excavator 자율 굴착 — 순수 파이썬 코어 (sim/hw 공용)"
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.24"]
+
+# excavator_core 만 패키지로 설치한다.
+# sim_isaac / hw_jetson / tools / tests 는 스크립트라 설치 대상이 아니다.
+[tool.setuptools]
+packages = ["excavator_core"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
