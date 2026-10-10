@@ -1,0 +1,54 @@
+#usda 1.0
+(
+    defaultPrim = "Boulder"
+    metersPerUnit = 1
+    upAxis = "Z"
+)
+
+def Xform "Boulder" (
+    prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsMassAPI", "PhysxRigidBodyAPI"]
+)
+{
+    float physics:mass = 3
+    float physxRigidBody:angularDamping = 1.5
+    float physxRigidBody:linearDamping = 0.05
+
+    def Mesh "mesh" (
+        prepend apiSchemas = ["PhysicsCollisionAPI", "PhysicsMeshCollisionAPI"]
+    )
+    {
+        int[] faceVertexCounts = [3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3]
+        int[] faceVertexIndices = [7, 13, 23, 0, 1, 15, 0, 13, 3, 0, 7, 15, 0, 7, 13, 5, 0, 1, 6, 1, 15, 12, 6, 10, 20, 13, 3, 20, 13, 23, 20, 18, 23, 22, 7, 23, 22, 18, 23, 22, 7, 15, 14, 6, 15, 8, 12, 1, 8, 5, 1, 16, 20, 19, 16, 20, 18, 16, 8, 12, 16, 5, 19, 16, 8, 5, 4, 18, 10, 4, 12, 10, 4, 16, 18, 4, 16, 12, 17, 6, 1, 17, 12, 1, 17, 12, 6, 11, 20, 3, 11, 5, 19, 11, 20, 19, 9, 18, 10, 9, 22, 18, 9, 22, 15, 2, 6, 10, 2, 14, 6, 2, 9, 10, 2, 14, 15, 2, 9, 15, 21, 11, 3, 21, 11, 5, 21, 0, 3, 21, 5, 0]
+        rel material:binding = </Boulder/vis_mat>
+        rel material:binding:physics = </Boulder/phys_mat> (
+            bindMaterialAs = "weakerThanDescendants"
+        )
+        uniform token physics:approximation = "convexHull"
+        point3f[] points = [(-0.065517105, -0.014635274, 0.11845821), (0.078940615, -0.1638137, -0.00044139894), (-0.07317382, 0.014536981, -0.13369617), (0.031818558, 0.02581456, 0.14688097), (0.035669886, 0.04792733, -0.11914079), (0.14925219, -0.105765894, 0.051707424), (-0.056207716, -0.12503415, -0.07920241), (-0.1738973, 0.08198463, -0.020173261), (0.12191255, -0.12537436, -0.0001794557), (-0.07669252, 0.05558655, -0.12898432), (-0.045869555, 0.023374787, -0.14031442), (0.14410387, 0.021783132, 0.10431572), (0.108874306, -0.092683725, -0.06414348), (-0.033234224, 0.1018769, 0.09852111), (-0.104279295, -0.074350014, -0.08303797), (-0.17771353, -0.06030959, -0.02840097), (0.1933005, -0.039635018, -0.019208107), (0.074723594, -0.12941666, -0.042547084), (0.0018336243, 0.08881724, -0.12833767), (0.19350831, -0.04144182, 0.016931938), (0.11334282, 0.073679976, 0.10039084), (0.09909267, -0.009351252, 0.128257), (-0.12710415, 0.12916028, -0.07011005), (-0.10761673, 0.14633675, -0.008253161)]
+        uniform token subdivisionScheme = "none"
+    }
+
+    def Material "vis_mat"
+    {
+        token outputs:surface.connect = </Boulder/vis_mat/shader.outputs:surface>
+
+        def Shader "shader"
+        {
+            uniform token info:id = "UsdPreviewSurface"
+            color3f inputs:diffuseColor = (0.35, 0.3, 0.2)
+            float inputs:metallic = 0
+            float inputs:roughness = 0.95
+            token outputs:surface
+        }
+    }
+
+    def Material "phys_mat" (
+        prepend apiSchemas = ["PhysicsMaterialAPI"]
+    )
+    {
+        float physics:dynamicFriction = 0.25
+        float physics:restitution = 0.05
+        float physics:staticFriction = 0.35
+    }
+}
+

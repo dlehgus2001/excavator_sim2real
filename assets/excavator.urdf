@@ -1,0 +1,490 @@
+<?xml version="1.0"?>
+<!--
+  Lunar Surface Excavator URDF
+  ============================================================
+  변환 출처: C:\Unity\lunarsurface_excavator_backup
+  원본 에셋: Assets/ObjectExcavatorRusik3D/
+
+  좌표계 변환 (Unity → ROS/URDF):
+    Unity: 왼손 좌표계  (X=오른쪽, Y=위, Z=앞)
+    ROS:   오른손 좌표계 (X=앞,    Y=왼쪽, Z=위)
+    변환식: ros_x = unity_z,  ros_y = -unity_x,  ros_z = unity_y
+
+  관절 계층 구조:
+    base_link (차체 섀시)
+    ├── wheel_fl (연속 회전)
+    ├── wheel_fr (연속 회전)
+    ├── wheel_bl (연속 회전)
+    ├── wheel_br (연속 회전)
+    └── cab      (선회 관절, Z축 회전)
+        └── boom (붐, Y축 회전, -40° ~ 29.18°)
+            └── stick (스틱/암, Y축 회전, -40.86° ~ 70°)
+                └── bucket (버킷, Y축 회전, -159.5° ~ 5.44°)
+
+  메시 파일 참고:
+    원본 FBX (변환 필요):
+      Ex 0.FBX → 차체
+      Ex 1.FBX → 캐빈/상부 선회체
+      Ex 2.FBX → 붐
+      Ex 3.FBX → 스틱
+      Ex 4.FBX → 버킷
+    FBX → STL/DAE 변환 후 meshes/ 디렉토리에 배치하면 시각화 가능.
+-->
+<robot name="lunar_excavator">
+
+  <!-- ===================================================== -->
+  <!--  재질 정의                                             -->
+  <!-- ===================================================== -->
+  <material name="grey">
+    <color rgba="0.45 0.45 0.45 1.0"/>
+  </material>
+  <material name="yellow">
+    <color rgba="0.85 0.72 0.10 1.0"/>
+  </material>
+  <material name="dark_yellow">
+    <color rgba="0.70 0.58 0.05 1.0"/>
+  </material>
+  <material name="black">
+    <color rgba="0.10 0.10 0.10 1.0"/>
+  </material>
+  <material name="dark_grey">
+    <color rgba="0.25 0.25 0.25 1.0"/>
+  </material>
+
+
+  <!-- ===================================================== -->
+  <!--  BASE LINK (차체 섀시)                                 -->
+  <!--  원본 Rigidbody mass: 1500 kg                          -->
+  <!--  BoxCollider: Unity {2.34, 0.54, 3.14}                 -->
+  <!--              ROS   {3.14, 2.34, 0.54}                  -->
+  <!-- ===================================================== -->
+  <link name="base_link">
+    <inertial>
+      <!-- 관성 원점: 섀시 기하 중심 (약간 앞쪽 오프셋 포함) -->
+      <origin xyz="0.056 -0.002 -0.193" rpy="0 0 0"/>
+      <mass value="1500"/>
+      <!--
+        Box 관성 공식: I_xx = m/12*(l_y^2+l_z^2), ...
+        l_x=3.14, l_y=2.34, l_z=0.54
+      -->
+      <inertia ixx="721.0" ixy="0.0" ixz="0.0"
+               iyy="1269.0" iyz="0.0"
+               izz="1917.0"/>
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <box size="3.14 2.34 0.54"/>
+      </geometry>
+      <material name="grey"/>
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <box size="3.14 2.34 0.54"/>
+      </geometry>
+    </collision>
+  </link>
+
+
+  <!-- ===================================================== -->
+  <!--  휠 링크 & 관절 (4개 휠)                               -->
+  <!--  WheelCollider: radius=0.47m, mass=20kg each           -->
+  <!--  휠 폭 추정: 0.30m                                     -->
+  <!--                                                        -->
+  <!--  위치 변환 (Unity → ROS):                              -->
+  <!--    FL: {-0.821, -0.365, 1.322} → {1.322,  0.821, -0.365} -->
+  <!--    FR: { 0.820, -0.365, 1.322} → {1.322, -0.820, -0.365} -->
+  <!--    BL: {-0.821, -0.365,-1.314} → {-1.314,  0.821, -0.365}-->
+  <!--    BR: { 0.820, -0.365,-1.314} → {-1.314, -0.820, -0.365}-->
+  <!-- ===================================================== -->
+
+  <!-- 공통 휠 인터셜 (실린더 r=0.47, h=0.30, m=20) -->
+  <!-- I_axle = m/2 * r^2 = 2.209                    -->
+  <!-- I_lat  = m/12*(3r^2+h^2) = 1.255              -->
+
+  <!-- 전방 좌측 (FL) -->
+  <link name="wheel_fl">
+    <inertial>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <mass value="20"/>
+      <inertia ixx="1.255" ixy="0.0" ixz="0.0"
+               iyy="2.209" iyz="0.0"
+               izz="1.255"/>
+    </inertial>
+    <visual>
+      <!-- 휠 회전축: Y축 → 실린더를 Y축 정렬 (기본 Z축 → Y축으로 회전) -->
+      <origin xyz="0 0 0" rpy="1.5708 0 0"/>
+      <geometry>
+        <cylinder radius="0.47" length="0.30"/>
+      </geometry>
+      <material name="black"/>
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="1.5708 0 0"/>
+      <geometry>
+        <cylinder radius="0.47" length="0.30"/>
+      </geometry>
+    </collision>
+  </link>
+
+  <joint name="wheel_fl_joint" type="continuous">
+    <origin xyz="1.322 0.821 -0.365" rpy="0 0 0"/>
+    <parent link="base_link"/>
+    <child link="wheel_fl"/>
+    <axis xyz="0 1 0"/>
+    <dynamics damping="0.5" friction="1.0"/>
+  </joint>
+
+  <!-- 전방 우측 (FR) -->
+  <link name="wheel_fr">
+    <inertial>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <mass value="20"/>
+      <inertia ixx="1.255" ixy="0.0" ixz="0.0"
+               iyy="2.209" iyz="0.0"
+               izz="1.255"/>
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="1.5708 0 0"/>
+      <geometry>
+        <cylinder radius="0.47" length="0.30"/>
+      </geometry>
+      <material name="black"/>
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="1.5708 0 0"/>
+      <geometry>
+        <cylinder radius="0.47" length="0.30"/>
+      </geometry>
+    </collision>
+  </link>
+
+  <joint name="wheel_fr_joint" type="continuous">
+    <origin xyz="1.322 -0.820 -0.365" rpy="0 0 0"/>
+    <parent link="base_link"/>
+    <child link="wheel_fr"/>
+    <axis xyz="0 1 0"/>
+    <dynamics damping="0.5" friction="1.0"/>
+  </joint>
+
+  <!-- 후방 좌측 (BL) -->
+  <link name="wheel_bl">
+    <inertial>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <mass value="20"/>
+      <inertia ixx="1.255" ixy="0.0" ixz="0.0"
+               iyy="2.209" iyz="0.0"
+               izz="1.255"/>
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="1.5708 0 0"/>
+      <geometry>
+        <cylinder radius="0.47" length="0.30"/>
+      </geometry>
+      <material name="black"/>
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="1.5708 0 0"/>
+      <geometry>
+        <cylinder radius="0.47" length="0.30"/>
+      </geometry>
+    </collision>
+  </link>
+
+  <joint name="wheel_bl_joint" type="continuous">
+    <origin xyz="-1.314 0.821 -0.365" rpy="0 0 0"/>
+    <parent link="base_link"/>
+    <child link="wheel_bl"/>
+    <axis xyz="0 1 0"/>
+    <dynamics damping="0.5" friction="1.0"/>
+  </joint>
+
+  <!-- 후방 우측 (BR) -->
+  <link name="wheel_br">
+    <inertial>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <mass value="20"/>
+      <inertia ixx="1.255" ixy="0.0" ixz="0.0"
+               iyy="2.209" iyz="0.0"
+               izz="1.255"/>
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="1.5708 0 0"/>
+      <geometry>
+        <cylinder radius="0.47" length="0.30"/>
+      </geometry>
+      <material name="black"/>
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="1.5708 0 0"/>
+      <geometry>
+        <cylinder radius="0.47" length="0.30"/>
+      </geometry>
+    </collision>
+  </link>
+
+  <joint name="wheel_br_joint" type="continuous">
+    <origin xyz="-1.314 -0.820 -0.365" rpy="0 0 0"/>
+    <parent link="base_link"/>
+    <child link="wheel_br"/>
+    <axis xyz="0 1 0"/>
+    <dynamics damping="0.5" friction="1.0"/>
+  </joint>
+
+
+  <!-- ===================================================== -->
+  <!--  CAB / 상부 선회체 (Turret)                            -->
+  <!--  BoxCollider: Unity {2.32, 0.96, 2.92}                 -->
+  <!--               ROS   {2.92, 2.32, 0.96}                 -->
+  <!--  위치 (local to base):                                  -->
+  <!--    Unity: {-0.897, 0.866, 0.688}                       -->
+  <!--    ROS:   { 0.688, 0.897, 0.866}                       -->
+  <!--  회전축: Unity Y → ROS Z                               -->
+  <!--  제한: Ex_Controller.cabTurnConstraint 시 -180°~0°     -->
+  <!-- ===================================================== -->
+  <link name="cab">
+    <inertial>
+      <origin xyz="0 0 0.48" rpy="0 0 0"/>
+      <mass value="400"/>
+      <!--
+        Box: l_x=2.92, l_y=2.32, l_z=0.96
+        I_xx = 400/12*(2.32^2+0.96^2) = 210.1
+        I_yy = 400/12*(2.92^2+0.96^2) = 314.9
+        I_zz = 400/12*(2.92^2+2.32^2) = 463.6
+      -->
+      <inertia ixx="210.1" ixy="0.0" ixz="0.0"
+               iyy="314.9" iyz="0.0"
+               izz="463.6"/>
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0.48" rpy="0 0 0"/>
+      <geometry>
+        <box size="2.92 2.32 0.96"/>
+      </geometry>
+      <material name="yellow"/>
+    </visual>
+    <collision>
+      <origin xyz="0 0 0.48" rpy="0 0 0"/>
+      <geometry>
+        <box size="2.92 2.32 0.96"/>
+      </geometry>
+    </collision>
+  </link>
+
+  <joint name="cab_joint" type="revolute">
+    <!--
+      Unity Cabin local pos: {-0.897, 0.866, 0.688}
+      ROS: { 0.688, 0.897, 0.866}
+    -->
+    <origin xyz="0.688 0.897 0.866" rpy="0 0 0"/>
+    <parent link="base_link"/>
+    <child link="cab"/>
+    <!-- 선회 회전: ROS Z축 (수직) -->
+    <axis xyz="0 0 1"/>
+    <!--
+      기본: 360° 자유 회전
+      cabTurnConstraint=true 시: -π ~ 0 rad (-180° ~ 0°)
+      속도: speedCab=19.3 deg/s ≈ 0.337 rad/s
+    -->
+    <limit lower="-3.1416" upper="3.1416"
+           effort="15000" velocity="0.337"/>
+    <dynamics damping="5.0" friction="2.0"/>
+  </joint>
+
+
+  <!-- ===================================================== -->
+  <!--  BOOM (붐, Arrow0)                                     -->
+  <!--  위치 (local to cab):                                   -->
+  <!--    Unity: { 0.138, 0.551, 0.518}                       -->
+  <!--    ROS:   { 0.518, -0.138, 0.551}                      -->
+  <!--  회전축: Unity Vector3.left {-1,0,0} → ROS {0,1,0}    -->
+  <!--  제한: minArrow0=-40°, maxArrow0=29.18°               -->
+  <!--  속도: speed=18 deg/s ≈ 0.314 rad/s                    -->
+  <!-- ===================================================== -->
+  <link name="boom">
+    <inertial>
+      <!--
+        붐 길이 추정: Unity Stick joint pos {0,2.185,4.015}
+        → 3D 거리 = sqrt(4.015^2+2.185^2) ≈ 4.57m
+        중심점: {2.008, 0, 1.093} (ROS 붐 로컬 프레임)
+      -->
+      <origin xyz="2.008 0.0 1.093" rpy="0 0 0"/>
+      <mass value="300"/>
+      <!--
+        박스 근사: L=4.57m(붐 축), W=0.5m, H=0.5m
+        I_L  = 300/12*(0.5^2+0.5^2) = 12.5  (붐 축 방향)
+        I_W  = 300/12*(4.57^2+0.5^2) = 528.4
+        I_H  = 528.4
+        (※ 근사값: 붐이 기울어져 있어 실제 텐서와 차이 있음)
+      -->
+      <inertia ixx="528.4" ixy="0.0" ixz="0.0"
+               iyy="12.5"  iyz="0.0"
+               izz="528.4"/>
+    </inertial>
+    <visual>
+      <!--
+        붐을 ROS XZ 평면에서 28.6° 기울어진 직사각 프리즘으로 표현
+        중심: {2.008, 0, 1.093}, 길이: 4.57m
+        기울기: atan2(2.185,4.015) ≈ 0.499 rad (약 28.6°)
+        → Y축 기준 -0.499 rad 회전
+      -->
+      <origin xyz="2.008 0.0 1.093" rpy="0 -0.499 0"/>
+      <geometry>
+        <box size="4.57 0.45 0.45"/>
+      </geometry>
+      <material name="yellow"/>
+    </visual>
+    <collision>
+      <origin xyz="2.008 0.0 1.093" rpy="0 -0.499 0"/>
+      <geometry>
+        <box size="4.57 0.45 0.45"/>
+      </geometry>
+    </collision>
+  </link>
+
+  <joint name="boom_joint" type="revolute">
+    <!--
+      Unity Boom local pos (relative to cab): {0.138, 0.551, 0.518}
+      ROS: {0.518, -0.138, 0.551}
+    -->
+    <origin xyz="0.518 -0.138 0.551" rpy="0 0 0"/>
+    <parent link="cab"/>
+    <child link="boom"/>
+    <!-- 붐 회전: ROS Y축 (좌우 수평축) -->
+    <axis xyz="0 1 0"/>
+    <!--
+      min: -40°  = -0.6981 rad
+      max:  29.18° = 0.5091 rad
+    -->
+    <limit lower="-0.6981" upper="0.5091"
+           effort="50000" velocity="0.314"/>
+    <dynamics damping="10.0" friction="5.0"/>
+  </joint>
+
+
+  <!-- ===================================================== -->
+  <!--  STICK (스틱/암, Arrow1)                               -->
+  <!--  위치 (local to boom):                                  -->
+  <!--    Unity: { 0.0, 2.185, 4.015}                         -->
+  <!--    ROS:   { 4.015, 0.0, 2.185}                         -->
+  <!--  회전축: Unity Vector3.left → ROS {0,1,0}              -->
+  <!--  제한: minArrow1=-40.86°, maxArrow1=70°               -->
+  <!-- ===================================================== -->
+  <link name="stick">
+    <inertial>
+      <!--
+        스틱 끝단 (버킷 관절) 위치 (ROS): {0.515, -0.001, -0.075}
+        → 스틱 실질 길이 ≈ 0.52m (관절간 거리)
+        더 현실적 스틱 길이 추정: ~2.5m (표준 굴착기 기준)
+        중심: {0.26, 0, 0}
+      -->
+      <origin xyz="0.26 0.0 0.0" rpy="0 0 0"/>
+      <mass value="200"/>
+      <!--
+        박스 근사: L=0.52m(스틱 축), W=0.45m, H=0.45m
+        I_L  = 200/12*(0.45^2+0.45^2) = 3.375
+        I_W  = 200/12*(0.52^2+0.45^2) = 7.914
+        I_H  = 7.914
+      -->
+      <inertia ixx="7.914" ixy="0.0" ixz="0.0"
+               iyy="3.375" iyz="0.0"
+               izz="7.914"/>
+    </inertial>
+    <visual>
+      <origin xyz="0.26 0.0 0.0" rpy="0 0 0"/>
+      <geometry>
+        <!-- 스틱 관절간 거리 0.52m 기반 -->
+        <box size="0.52 0.40 0.40"/>
+      </geometry>
+      <material name="dark_yellow"/>
+    </visual>
+    <collision>
+      <origin xyz="0.26 0.0 0.0" rpy="0 0 0"/>
+      <geometry>
+        <box size="0.52 0.40 0.40"/>
+      </geometry>
+    </collision>
+  </link>
+
+  <joint name="stick_joint" type="revolute">
+    <!--
+      Unity Stick local pos (relative to boom): {0.0, 2.185, 4.015}
+      ROS: {4.015, 0.0, 2.185}
+    -->
+    <origin xyz="4.015 0.0 2.185" rpy="0 0 0"/>
+    <parent link="boom"/>
+    <child link="stick"/>
+    <axis xyz="0 1 0"/>
+    <!--
+      min: -40.86° = -0.7131 rad
+      max:  70.00° =  1.2217 rad
+    -->
+    <limit lower="-0.7131" upper="1.2217"
+           effort="40000" velocity="0.314"/>
+    <dynamics damping="8.0" friction="4.0"/>
+  </joint>
+
+
+  <!-- ===================================================== -->
+  <!--  BUCKET (버킷/라들, Ladle)                             -->
+  <!--  위치 (local to stick):                                 -->
+  <!--    Unity: { 0.001, -0.075, 0.515}                      -->
+  <!--    ROS:   { 0.515, -0.001, -0.075}                     -->
+  <!--  BoxCollider: Unity {1.41, 0.33, 0.90}                  -->
+  <!--               ROS   {0.90, 1.41, 0.33}                  -->
+  <!--  회전축: Unity Vector3.left → ROS {0,1,0}              -->
+  <!--  제한: minLadle=-159.5°, maxLadle=5.44°               -->
+  <!-- ===================================================== -->
+  <link name="bucket">
+    <inertial>
+      <origin xyz="0.0 0.0 -0.35" rpy="0 0 0"/>
+      <mass value="150"/>
+      <!--
+        Box: l_x=0.90, l_y=1.41, l_z=0.33
+        I_xx = 150/12*(1.41^2+0.33^2) = 26.3
+        I_yy = 150/12*(0.90^2+0.33^2) = 11.5
+        I_zz = 150/12*(0.90^2+1.41^2) = 34.9
+      -->
+      <inertia ixx="26.3" ixy="0.0" ixz="0.0"
+               iyy="11.5" iyz="0.0"
+               izz="34.9"/>
+    </inertial>
+    <visual>
+      <!--
+        버킷 중심 오프셋: 버킷 관절에서 버킷 중심까지
+        버킷 깊이 약 0.70m 아래 방향
+      -->
+      <origin xyz="0.0 0.0 -0.45" rpy="0 0 0"/>
+      <geometry>
+        <box size="0.90 1.41 0.33"/>
+      </geometry>
+      <material name="dark_grey"/>
+    </visual>
+    <collision>
+      <origin xyz="0.0 0.0 -0.45" rpy="0 0 0"/>
+      <geometry>
+        <box size="0.90 1.41 0.33"/>
+      </geometry>
+    </collision>
+  </link>
+
+  <joint name="bucket_joint" type="revolute">
+    <!--
+      Unity Bucket local pos (relative to stick): {0.001, -0.075, 0.515}
+      ROS: {0.515, -0.001, -0.075}
+    -->
+    <origin xyz="0.515 -0.001 -0.075" rpy="0 0 0"/>
+    <parent link="stick"/>
+    <child link="bucket"/>
+    <axis xyz="0 1 0"/>
+    <!--
+      min: -159.5° = -2.7837 rad
+      max:    5.44° =  0.0950 rad
+    -->
+    <limit lower="-2.7837" upper="0.0950"
+           effort="20000" velocity="0.314"/>
+    <dynamics damping="5.0" friction="2.5"/>
+  </joint>
+
+</robot>

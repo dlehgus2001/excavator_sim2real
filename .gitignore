@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+.env
+.env.*
+!.env.example
+
+# Isaac Sim / logs
+logs/
+outputs/
+*.log
+kit_*.log
+
+# Large / generated
+*.usdc
+runs_*/
+*.ckpt
+*.pt
+
+# OS / editor
+.vscode/
+.idea/
+*.swp
+.DS_Store
+
+# 전달 스냅샷에서 제외하는 대용량/부산물 (실행 시 재생성)
+runs/
+handoff_boulder/
+handoff_boulder.zip
+_backup_scaffold_*/
+*.pptx

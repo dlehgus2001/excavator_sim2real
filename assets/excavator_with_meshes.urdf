@@ -1,0 +1,433 @@
+<?xml version="1.0"?>
+<!--
+  Lunar Surface Excavator URDF (메시 버전)
+  ============================================================
+  이 파일은 excavator.urdf의 박스/실린더 기본 도형을
+  실제 FBX에서 변환된 STL 메시로 대체한 버전입니다.
+
+  좌표계 변환 (Unity → ROS/URDF):
+    Unity: 왼손 좌표계  (X=오른쪽, Y=위, Z=앞)
+    ROS:   오른손 좌표계 (X=앞,    Y=왼쪽, Z=위)
+    변환식: ros_x = unity_z,  ros_y = -unity_x,  ros_z = unity_y
+-->
+<robot name="lunar_excavator">
+
+  <!-- ===================================================== -->
+  <!--  재질 정의                                             -->
+  <!-- ===================================================== -->
+  <material name="grey">
+    <color rgba="0.45 0.45 0.45 1.0"/>
+  </material>
+  <material name="yellow">
+    <color rgba="0.85 0.72 0.10 1.0"/>
+  </material>
+  <material name="dark_yellow">
+    <color rgba="0.70 0.58 0.05 1.0"/>
+  </material>
+  <material name="black">
+    <color rgba="0.10 0.10 0.10 1.0"/>
+  </material>
+  <material name="dark_grey">
+    <color rgba="0.25 0.25 0.25 1.0"/>
+  </material>
+
+
+  <!-- ===================================================== -->
+  <!--  BASE LINK (차체 섀시)                                -->
+  <!--  - 시각: 박스 (base_body.stl는 전체 굴착기 정적 메시  -->
+  <!--    포함으로 이중 붐 발생 → 박스로 대체)               -->
+  <!--  - 질량: 8000 kg (실제 굴착기 하부 차체 + 카운터웨이트 -->
+  <!--    효과 포함, 20톤급 기준)                             -->
+  <!--  - 무게중심: 뒤쪽 하단으로 이동 (-0.5m) → 안정성 확보  -->
+  <!-- ===================================================== -->
+  <link name="base_link">
+    <inertial>
+      <!-- CoM을 뒤쪽(-X)으로 이동: 붐 무게 상쇄 -->
+      <origin xyz="-0.50 0.0 0.10" rpy="0 0 0"/>
+      <mass value="8000"/>
+      <!--
+        Box 3.14 x 2.34 x 0.54, m=8000
+        ixx = 8000/12*(2.34^2+0.54^2) = 3845
+        iyy = 8000/12*(3.14^2+0.54^2) = 6767
+        izz = 8000/12*(3.14^2+2.34^2) = 10223
+      -->
+      <inertia ixx="3845.0" ixy="0.0" ixz="0.0"
+               iyy="6767.0" iyz="0.0"
+               izz="10223.0"/>
+    </inertial>
+    <!-- 시각: base_body.stl (언더캐리지만 포함, Z[-0.835, 0.218]) -->
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <mesh filename="meshes/base_body.stl"/>
+      </geometry>
+      <material name="grey"/>
+    </visual>
+    <!-- 충돌: 실제 섀시 크기에 맞게 조정 (중심: X=0.278, Z=-0.309) -->
+    <collision>
+      <origin xyz="0.278 0.0 -0.309" rpy="0 0 0"/>
+      <geometry>
+        <box size="4.115 2.447 1.053"/>
+      </geometry>
+    </collision>
+  </link>
+
+
+  <!-- ===================================================== -->
+  <!--  휠 (4개) — 실린더 유지 (휠 메시 별도 없음)           -->
+  <!-- ===================================================== -->
+  <link name="wheel_fl">
+    <inertial>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <mass value="20"/>
+      <inertia ixx="1.255" ixy="0.0" ixz="0.0"
+               iyy="2.209" iyz="0.0"
+               izz="1.255"/>
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="1.5708 0 0"/>
+      <geometry>
+        <cylinder radius="0.47" length="0.30"/>
+      </geometry>
+      <material name="black"/>
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="1.5708 0 0"/>
+      <geometry>
+        <cylinder radius="0.47" length="0.30"/>
+      </geometry>
+    </collision>
+  </link>
+
+  <joint name="wheel_fl_joint" type="continuous">
+    <origin xyz="1.322 0.821 -0.365" rpy="0 0 0"/>
+    <parent link="base_link"/>
+    <child link="wheel_fl"/>
+    <axis xyz="0 1 0"/>
+    <dynamics damping="0.5" friction="1.0"/>
+  </joint>
+
+  <link name="wheel_fr">
+    <inertial>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <mass value="20"/>
+      <inertia ixx="1.255" ixy="0.0" ixz="0.0"
+               iyy="2.209" iyz="0.0"
+               izz="1.255"/>
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="1.5708 0 0"/>
+      <geometry>
+        <cylinder radius="0.47" length="0.30"/>
+      </geometry>
+      <material name="black"/>
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="1.5708 0 0"/>
+      <geometry>
+        <cylinder radius="0.47" length="0.30"/>
+      </geometry>
+    </collision>
+  </link>
+
+  <joint name="wheel_fr_joint" type="continuous">
+    <origin xyz="1.322 -0.820 -0.365" rpy="0 0 0"/>
+    <parent link="base_link"/>
+    <child link="wheel_fr"/>
+    <axis xyz="0 1 0"/>
+    <dynamics damping="0.5" friction="1.0"/>
+  </joint>
+
+  <link name="wheel_bl">
+    <inertial>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <mass value="20"/>
+      <inertia ixx="1.255" ixy="0.0" ixz="0.0"
+               iyy="2.209" iyz="0.0"
+               izz="1.255"/>
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="1.5708 0 0"/>
+      <geometry>
+        <cylinder radius="0.47" length="0.30"/>
+      </geometry>
+      <material name="black"/>
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="1.5708 0 0"/>
+      <geometry>
+        <cylinder radius="0.47" length="0.30"/>
+      </geometry>
+    </collision>
+  </link>
+
+  <joint name="wheel_bl_joint" type="continuous">
+    <origin xyz="-1.314 0.821 -0.365" rpy="0 0 0"/>
+    <parent link="base_link"/>
+    <child link="wheel_bl"/>
+    <axis xyz="0 1 0"/>
+    <dynamics damping="0.5" friction="1.0"/>
+  </joint>
+
+  <link name="wheel_br">
+    <inertial>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <mass value="20"/>
+      <inertia ixx="1.255" ixy="0.0" ixz="0.0"
+               iyy="2.209" iyz="0.0"
+               izz="1.255"/>
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="1.5708 0 0"/>
+      <geometry>
+        <cylinder radius="0.47" length="0.30"/>
+      </geometry>
+      <material name="black"/>
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="1.5708 0 0"/>
+      <geometry>
+        <cylinder radius="0.47" length="0.30"/>
+      </geometry>
+    </collision>
+  </link>
+
+  <joint name="wheel_br_joint" type="continuous">
+    <origin xyz="-1.314 -0.820 -0.365" rpy="0 0 0"/>
+    <parent link="base_link"/>
+    <child link="wheel_br"/>
+    <axis xyz="0 1 0"/>
+    <dynamics damping="0.5" friction="1.0"/>
+  </joint>
+
+
+  <!-- ===================================================== -->
+  <!--  CAB / 상부 선회체 — STL 메시 사용                   -->
+  <!-- ===================================================== -->
+  <!-- cab: 카운터웨이트(counterweight) 포함 — CoM을 뒤쪽으로   -->
+  <!-- 실제 굴착기의 카운터웨이트는 붐 반대쪽(-X)에 위치       -->
+  <link name="cab">
+    <inertial>
+      <!-- CoM을 뒤쪽(-X)으로: 카운터웨이트 효과 -->
+      <origin xyz="-0.80 0.0 0.30" rpy="0 0 0"/>
+      <mass value="3000"/>
+      <inertia ixx="1575.0" ixy="0.0" ixz="0.0"
+               iyy="2362.0" iyz="0.0"
+               izz="3477.0"/>
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <mesh filename="meshes/cab.stl"/>
+      </geometry>
+      <material name="yellow"/>
+    </visual>
+    <collision>
+      <origin xyz="0 0 0.48" rpy="0 0 0"/>
+      <geometry>
+        <box size="2.92 2.32 0.96"/>
+      </geometry>
+    </collision>
+  </link>
+
+  <joint name="cab_joint" type="revolute">
+    <!-- 슬루링 위치: 섀시 상단 Z=0.218, Y=0 (중앙) -->
+    <origin xyz="0.688 0.0 0.218" rpy="0 0 0"/>
+    <parent link="base_link"/>
+    <child link="cab"/>
+    <axis xyz="0 0 1"/>
+    <limit lower="-3.1416" upper="3.1416"
+           effort="15000" velocity="0.337"/>
+    <dynamics damping="5.0" friction="2.0"/>
+  </joint>
+
+
+  <!-- ===================================================== -->
+  <!--  BOOM (붐) — STL 메시 사용                            -->
+  <!-- ===================================================== -->
+  <link name="boom">
+    <inertial>
+      <origin xyz="2.008 0.0 1.093" rpy="0 0 0"/>
+      <mass value="300"/>
+      <inertia ixx="528.4" ixy="0.0" ixz="0.0"
+               iyy="12.5"  iyz="0.0"
+               izz="528.4"/>
+    </inertial>
+    <!-- boom_arm.stl: joint bracket 포함, hydraulic cylinder 제거 -->
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <mesh filename="meshes/boom_arm.stl"/>
+      </geometry>
+      <material name="yellow"/>
+    </visual>
+    <collision>
+      <origin xyz="2.008 0.0 1.093" rpy="0 -0.499 0"/>
+      <geometry>
+        <box size="4.57 0.45 0.45"/>
+      </geometry>
+    </collision>
+  </link>
+
+  <joint name="boom_joint" type="revolute">
+    <origin xyz="0.518 -0.138 0.551" rpy="0 0 0"/>
+    <parent link="cab"/>
+    <child link="boom"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-0.6981" upper="0.5091"
+           effort="50000" velocity="0.314"/>
+    <dynamics damping="10.0" friction="5.0"/>
+  </joint>
+
+  <!-- stick_cyl: 렌더링 없음 (boom.stl에 hydraulic 포함됨) -->
+  <link name="stick_cyl">
+    <inertial>
+      <origin xyz="1.5 0.0 1.8" rpy="0 0 0"/>
+      <mass value="30"/>
+      <inertia ixx="10.0" ixy="0.0" ixz="0.0"
+               iyy="10.0" iyz="0.0"
+               izz="2.0"/>
+    </inertial>
+  </link>
+
+  <joint name="stick_cyl_joint" type="fixed">
+    <origin xyz="0 0 0" rpy="0 0 0"/>
+    <parent link="boom"/>
+    <child link="stick_cyl"/>
+  </joint>
+
+
+  <!-- ===================================================== -->
+  <!--  STICK (스틱) — STL 메시 사용                         -->
+  <!-- ===================================================== -->
+  <link name="stick">
+    <inertial>
+      <origin xyz="0.26 0.0 0.0" rpy="0 0 0"/>
+      <mass value="200"/>
+      <inertia ixx="7.914" ixy="0.0" ixz="0.0"
+               iyy="3.375" iyz="0.0"
+               izz="7.914"/>
+    </inertial>
+    <!-- stick_arm.stl: joint bracket 포함, hydraulic cylinder 제거 -->
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <mesh filename="meshes/stick_arm.stl"/>
+      </geometry>
+      <material name="dark_yellow"/>
+    </visual>
+    <collision>
+      <origin xyz="0.26 0.0 0.0" rpy="0 0 0"/>
+      <geometry>
+        <box size="0.52 0.40 0.40"/>
+      </geometry>
+    </collision>
+  </link>
+
+  <joint name="stick_joint" type="revolute">
+    <origin xyz="4.015 0.0 2.185" rpy="0 0 0"/>
+    <parent link="boom"/>
+    <child link="stick"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-0.7131" upper="1.2217"
+           effort="40000" velocity="0.314"/>
+    <dynamics damping="8.0" friction="4.0"/>
+  </joint>
+
+  <!-- bucket_cyl: 렌더링 없음 (stick.stl에 hydraulic 포함됨) -->
+  <link name="bucket_cyl">
+    <inertial>
+      <origin xyz="0.3 0.0 -1.0" rpy="0 0 0"/>
+      <mass value="15"/>
+      <inertia ixx="2.0" ixy="0.0" ixz="0.0"
+               iyy="2.0" iyz="0.0"
+               izz="0.5"/>
+    </inertial>
+  </link>
+
+  <joint name="bucket_cyl_joint" type="fixed">
+    <origin xyz="0 0 0" rpy="0 0 0"/>
+    <parent link="stick"/>
+    <child link="bucket_cyl"/>
+  </joint>
+
+
+  <!-- ===================================================== -->
+  <!--  BUCKET (버킷) — STL 메시 사용                        -->
+  <!-- ===================================================== -->
+  <link name="bucket">
+    <inertial>
+      <!-- 버킷 중심: X=D/2=0.50, Z=-H/2=-0.75  (D=1.0, H=1.5) -->
+      <origin xyz="0.50 0.0 -0.75" rpy="0 0 0"/>
+      <mass value="300"/>
+      <!--
+        Box 1.0x1.9x1.5, m=300
+        ixx = 300/12*(1.9^2+1.5^2) = 146.5
+        iyy = 300/12*(1.0^2+1.5^2) = 81.25
+        izz = 300/12*(1.0^2+1.9^2) = 115.25
+      -->
+      <inertia ixx="146.5" ixy="0.0" ixz="0.0"
+               iyy="81.3" iyz="0.0"
+               izz="115.3"/>
+    </inertial>
+    <visual>
+      <!-- bucket_scoop.stl: 직접 생성한 삽 모양, 개구부 X=0(붐 방향=안쪽) -->
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry>
+        <mesh filename="meshes/bucket_scoop.stl"/>
+      </geometry>
+      <material name="dark_grey"/>
+    </visual>
+    <!--
+      STL 원호 근사 충돌체 (6판):
+        뒷판 직선부: Z=0 ~ -0.50 (X=1.0 수직)
+        원호 중심=(0,-0.5), R=1.0, θ=0°→-90°  3개 chord 판 (30°씩)
+          판1: (1.0,-0.5)→(0.866,-1.0)   midpt=(0.933,-0.75)  θ_rot=105°
+          판2: (0.866,-1.0)→(0.5,-1.366) midpt=(0.683,-1.183) θ_rot=135°
+          판3: (0.5,-1.366)→(0.0,-1.5)   midpt=(0.25,-1.433)  θ_rot=165°
+        좌측/우측 판
+    -->
+    <!-- 직선 뒷판 (Z=0 ~ -0.50) -->
+    <collision>
+      <origin xyz="1.00 0.0 -0.25" rpy="0 0 0"/>
+      <geometry><box size="0.20 1.90 0.50"/></geometry>
+    </collision>
+    <!-- 원호 판1: θ=0°→-30°, rpy Y=105°=1.833rad -->
+    <collision>
+      <origin xyz="0.933 0.0 -0.75" rpy="0 1.833 0"/>
+      <geometry><box size="0.58 1.90 0.20"/></geometry>
+    </collision>
+    <!-- 원호 판2: θ=-30°→-60°, rpy Y=135°=2.356rad -->
+    <collision>
+      <origin xyz="0.683 0.0 -1.183" rpy="0 2.356 0"/>
+      <geometry><box size="0.58 1.90 0.20"/></geometry>
+    </collision>
+    <!-- 원호 판3: θ=-60°→-90°, rpy Y=165°=2.880rad -->
+    <collision>
+      <origin xyz="0.25 0.0 -1.433" rpy="0 2.880 0"/>
+      <geometry><box size="0.58 1.90 0.20"/></geometry>
+    </collision>
+    <!-- 좌측판: 내면 Y=+WT(상단)~+WB(하단), α=16.7° 기울기 (사다리꼴 내벽 일치) -->
+    <collision>
+      <origin xyz="0.45 0.869 -0.707" rpy="-2.851 0 0"/>
+      <geometry><box size="0.90 0.30 1.566"/></geometry>
+    </collision>
+    <!-- 우측판: 내면 Y=-WT(상단)~-WB(하단), α=16.7° 기울기 (사다리꼴 내벽 일치) -->
+    <collision>
+      <origin xyz="0.45 -0.869 -0.707" rpy="-0.291 0 0"/>
+      <geometry><box size="0.90 0.30 1.566"/></geometry>
+    </collision>
+  </link>
+
+  <joint name="bucket_joint" type="revolute">
+    <!-- stick tip(Z=-3.152) 기준 중심: X=0.226, Z=-3.15 -->
+    <origin xyz="0.226 0.0 -3.15" rpy="0 0 0"/>
+    <parent link="stick"/>
+    <child link="bucket"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-0.10" upper="2.78"
+           effort="20000" velocity="0.314"/>
+    <dynamics damping="5.0" friction="2.5"/>
+  </joint>
+
+</robot>
