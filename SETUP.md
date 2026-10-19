@@ -153,7 +153,6 @@ $env:PYTHONIOENCODING = "utf-8"                              # 콘솔 한글 깨
 <ISAAC>\python.bat sim_isaac\scene_bringup.py                # 6-4 (GUI)
 ```
 
-|---|---|
 | | 확인할 것 (2026-10-19, 6.2.0 실측 기대값) |
 |---|---|
 | 6-1 | `ARM_DOF_INDEX = [5, 6, 7, 0]` · `interface.ARM_DOF_INDEX 와 일치` · 관절 4개 모두 `OK` |
