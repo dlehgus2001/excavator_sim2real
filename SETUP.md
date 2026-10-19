@@ -1,61 +1,207 @@
-# 설치 → 실행 (Isaac Sim 6.2.0, Windows 11)
+# 설치 → 실행 step-by-step (Isaac Sim 6.2.0, Windows 11)
 
-> ⚠️ 작성 중: 6.2.0 실측 검증 전이다. 검증이 끝나면 이 줄을 지운다.
+처음 받는 사람 기준으로, 위에서부터 순서대로 따라 하면 된다.
+각 단계 끝의 **✅ 확인**이 나오지 않으면 다음 단계로 넘어가지 않는다.
 
-## 1. 요구사항
-- **Windows 11** (6.2.0 은 Windows 10 미지원)
-- RTX GPU, VRAM 16 GB 이상 (공식 최소 RTX 4080 16 GB)
-- **NVIDIA 드라이버 595.97** (6.2.0 공식 요구값)
-- 디스크 여유 50 GB, Anaconda/Miniconda, Git
+> ⚠️ 2026-10 작성. Step 0~4 는 공식 문서 기준, Step 5~8 의 기대값 중 Isaac 부분은
+> 6.2.0 실측 검증 전이다. 검증되면 이 줄을 지운다.
 
-## 2. 드라이버
-1. 현재 버전 확인: PowerShell 에서 `nvidia-smi`
-2. https://www.nvidia.com/Download/index.aspx 에서 GPU·Windows 11 선택 → **595.97** 내려받기
-   (최신이 아니라 이 버전. 목록에 없으면 "Beta and Older Drivers" 에서 찾는다)
-3. 설치 시 **사용자 정의 설치 → "새로 설치 수행(Clean install)"** 체크 → 재부팅
-4. `nvidia-smi` 로 `595.97` 확인
+| Step | 내용 | 소요 |
+|---|---|---|
+| 0 | 사양 확인 | 5분 |
+| 1 | NVIDIA 드라이버 595.97 | 15분 + 재부팅 |
+| 2 | Isaac Sim 6.2.0 내려받기·압축 해제 | 30분~ (네트워크) |
+| 3 | Isaac Sim 첫 실행 (셰이더 캐시) | 5~10분 |
+| 4 | Git·Conda·저장소 clone | 10분 |
+| 5 | 코어 환경 + 테스트 (Isaac 불필요) | 5분 |
+| 6 | Isaac 위에서 프로젝트 검증 | 15분 |
+| 7 | brick 데모 수집 | - |
+| 8 | 이전 Isaac 버전 정리 | 5분 |
 
-## 3. Isaac Sim 6.2.0 (standalone)
-1. https://docs.isaacsim.omniverse.nvidia.com/6.2.0/installation/download.html 에서 Windows 판 다운로드
-2. 공백 없는 경로에 설치/압축 해제. 예: `C:\isaacsim62` (이하 `<ISAAC>`)
-3. 확인: `<ISAAC>\python.bat -c "import isaacsim; print('ok')"` (첫 실행은 셰이더 컴파일로 수 분)
-- **pip `isaacsim` 과 섞지 않는다.** 번들 `python.bat` 만 쓴다. Isaac Lab 은 필요 없다.
-- 이전 버전(6.0.x/6.1.x)은 6.2.0 검증이 끝난 뒤 지운다.
+---
 
-## 4. 저장소
-```powershell
-git clone https://github.com/gshs18/excavator_sim2real.git
-cd excavator_sim2real
-```
+## Step 0. 사양 확인
 
-## 5. 코어 환경 (Isaac 불필요)
+| 항목 | 요구 (Isaac Sim 6.2.0 공식) | 확인 방법 |
+|---|---|---|
+| OS | **Windows 11** (Windows 10 미지원) | `winver` |
+| GPU | RTX 계열, **VRAM 16 GB 이상** (최소 RTX 4080급) | 작업 관리자 → 성능 → GPU |
+| RAM | 32 GB 이상 | 작업 관리자 → 성능 → 메모리 |
+| 디스크 | SSD 여유 **50 GB 이상** | 파일 탐색기 |
+| 인터넷 | Isaac 기본 에셋을 온라인으로 받는다 | - |
+
+RT 코어 없는 GPU(A100/H100)는 지원 안 된다.
+
+---
+
+## Step 1. NVIDIA 드라이버 595.97 설치
+
+6.2.0 은 Windows 드라이버 **595.97** 에서 테스트됐다. "최신"이 아니라 **이 버전**을 쓴다.
+
+1. **현재 버전 확인.** PowerShell 을 열고:
+   ```powershell
+   nvidia-smi
+   ```
+   오른쪽 위 `Driver Version: xxx.xx` 를 본다. 이미 595.97 이면 Step 2 로.
+2. **내려받기.** 브라우저에서 https://www.nvidia.com/Download/index.aspx
+   - 제품 유형: GeForce (워크스테이션 GPU 면 NVIDIA RTX / Quadro)
+   - 제품 시리즈 / 제품: 자기 GPU (예: RTX 40 Series → RTX 4070 Ti SUPER)
+   - 운영체제: **Windows 11**
+   - 다운로드 유형: Game Ready 또는 Studio (595.97 이 있는 쪽)
+   - 검색 → 목록에서 **595.97** 선택 → 다운로드.
+     맨 위가 다른 버전이면 페이지 하단 **"Beta and Older Drivers"** 에서 찾는다.
+3. **설치.** 받은 `.exe` 실행
+   - "NVIDIA 그래픽 드라이버" (NVIDIA App 은 선택 사항)
+   - **사용자 정의(고급)** 선택 → **"새로 설치 수행(Perform a clean installation)"** 체크
+   - 설치 중 화면이 몇 번 깜빡이는 건 정상
+4. **재부팅.**
+5. **✅ 확인:**
+   ```powershell
+   nvidia-smi
+   ```
+   `Driver Version: 595.97` 이고 GPU 이름·`CUDA Version` 이 보이면 성공.
+
+> 주의: 드라이버를 올리면 이전 Isaac 버전(6.0.x 등)이 제대로 안 돌 수 있다. 6.2.0 으로
+> 옮길 거라 상관없지만, 이전 버전은 Step 6 검증이 끝날 때까지 지우지 않는다.
+
+---
+
+## Step 2. Isaac Sim 6.2.0 내려받기·압축 해제
+
+1. https://docs.isaacsim.omniverse.nvidia.com/6.2.0/installation/download.html
+   에서 **`isaac-sim-standalone-6.2.0-windows-x86_64.zip`** 을 내려받는다.
+   - 같은 페이지의 WebRTC Streaming Client, Assets Complete pack(5분할)은 **받지 않아도 된다.**
+2. **(권장) 무결성 확인.** 다운로드 폴더에서:
+   ```powershell
+   Get-FileHash .\isaac-sim-standalone-6.2.0-windows-x86_64.zip -Algorithm MD5
+   ```
+   다운로드 페이지에 적힌 MD5 와 같아야 한다 (`86dabd127e9e8c225c239b41a8e3909b`).
+3. **설치 폴더를 정한다.** 이하 `<ISAAC>` 라고 부른다.
+   - Isaac 이 처음인 PC: **`C:\isaacsim`** (공식 예시 경로)
+   - 이미 다른 버전이 `C:\isaacsim` 에 있는 PC: **`C:\isaacsim-6.2.0`** 처럼 따로 둔다
+   - 경로에 **공백·한글을 넣지 않는다.**
+4. 폴더를 만들고 zip 을 **그 안에** 푼다. 풀고 나면 `<ISAAC>\isaac-sim.bat`,
+   `<ISAAC>\python.bat` 이 바로 보여야 한다 (한 단계 더 들어가 있으면 내용물을 위로 옮긴다).
+5. `<ISAAC>\post_install.bat` 더블클릭 (튜토리얼 예제 링크 생성).
+
+- ⚠️ **pip 로 `isaacsim` 을 설치하지 않는다.** 이 프로젝트는 번들 `python.bat` 만 쓴다.
+- Isaac Lab 은 설치하지 않는다 (필요 없음).
+
+---
+
+## Step 3. Isaac Sim 첫 실행
+
+1. **호환성 검사:** `<ISAAC>\isaac-sim.compatibility_check.bat` 실행
+   → GPU·드라이버·VRAM·RAM 항목이 통과인지 보고, **Test Kit** 버튼으로 실행 테스트.
+2. **GUI 실행:** `<ISAAC>\isaac-sim.bat`
+   - 첫 실행은 **셰이더 캐시 때문에 5~10분** 걸린다. 창이 멈춘 것처럼 보여도 기다린다.
+   - Omniverse 로그인을 요구하면 로그인한다.
+3. **✅ 확인:** Isaac Sim 창이 뜨고 빈 스테이지가 보이면 닫는다. 그리고 PowerShell 에서:
+   ```powershell
+   <ISAAC>\python.bat -c "import isaacsim; print('isaac ok')"
+   ```
+   `isaac ok` 가 나오면 성공.
+
+---
+
+## Step 4. Git·Conda·저장소
+
+1. 없으면 설치: **Git for Windows** (https://git-scm.com), **Miniconda** (https://docs.conda.io/en/latest/miniconda.html)
+2. GitHub 저장소 초대를 수락한다 (private 저장소).
+3. 원하는 폴더에서 (예: `C:\Projects`):
+   ```powershell
+   git clone https://github.com/gshs18/excavator_sim2real.git
+   cd excavator_sim2real
+   ```
+4. **✅ 확인:** 폴더에 `CLAUDE.md`, `SETUP.md`, `excavator_core\`, `sim_isaac\`, `assets\` 가 있다.
+
+---
+
+## Step 5. 코어 환경 + 테스트 (Isaac 불필요)
+
+**Anaconda Prompt** (또는 conda 가 잡힌 PowerShell) 에서 저장소 루트로 이동 후:
 ```powershell
 conda create -n exc_core python=3.12 numpy pytest -y
 conda activate exc_core
-python -m pytest tests -q          # 기대: 19 passed
-python tools\analyze_demo.py       # 기대: [FK 검증] 잔차 평균 2.71e-06 m
+python -m pytest tests -q
+python tools\analyze_demo.py
 ```
-`exc_core` 는 numpy 전용으로 유지한다(실기 Jetson 대역 = 골든 룰 강제 장치).
+**✅ 확인:**
+- `19 passed`
+- `[FK 검증]  잔차 평균 2.71e-06 m`
 
-## 6. Isaac 검증 (이 순서대로)
+`exc_core` 는 numpy 전용으로 유지한다 (실기 Jetson 대역이자 골든 룰 강제 장치).
+그림 등에 다른 패키지가 필요하면 별도 환경을 만든다.
+
+---
+
+## Step 6. Isaac 위에서 프로젝트 검증
+
+저장소 루트에서, 이 순서대로. (`<ISAAC>` 는 Step 2 의 설치 폴더)
 ```powershell
-<ISAAC>\python.bat sim_isaac\probe_excavator.py         # API·DOF 순서·드라이브 출력, 에러 없으면 OK
-<ISAAC>\python.bat sim_isaac\probe_sensors.py           # IMU·카메라 API 경로 확인
-<ISAAC>\python.bat sim_isaac\view_demo.py --slow 2      # ep_0044 재생(GUI) — 팔이 처지지 않는지 눈으로
-<ISAAC>\python.bat sim_isaac\scene_bringup.py           # brick 더미 + 굴착기 + 센서 → "✅ 센서 로드 확인"
+$env:PYTHONIOENCODING = "utf-8"                              # 콘솔 한글 깨짐 방지
+<ISAAC>\python.bat sim_isaac\probe_excavator.py              # 6-1
+<ISAAC>\python.bat sim_isaac\probe_sensors.py                # 6-2
+<ISAAC>\python.bat sim_isaac\view_demo.py --slow 2           # 6-3 (GUI)
+<ISAAC>\python.bat sim_isaac\scene_bringup.py                # 6-4 (GUI)
 ```
+| | 확인할 것 |
+|---|---|
+| 6-1 | 에러 없이 끝나고 DOF 이름 목록·관절 한계·드라이브 값이 출력된다 |
+| 6-2 | IMU·카메라 API 경로가 잡혔다고 출력된다 |
+| 6-3 | ep_0044 재생. **팔이 중력에 처지지 않고** 데모대로 움직인다 (눈으로 확인) |
+| 6-4 | brick 더미 + 굴착기가 뜨고 마지막에 `✅ 센서 로드 확인` |
 
-## 7. brick 데모 수집
+막히면 콘솔 출력 전체를 Claude Code 에 붙여넣고 물어본다 (`CLAUDE.md` 를 자동으로 읽는다).
+
+---
+
+## Step 7. brick 데모 수집
+
 ```powershell
 <ISAAC>\python.bat sim_isaac\collect_boulder_demo.py               # 균일 brick
 <ISAAC>\python.bat sim_isaac\collect_boulder_demo.py --randomize   # 크기·질량 랜덤 분포
 ```
-조작: `Q/E` boom · `W/S` stick · `A/D` bucket · `U/O` cab · `SPACE` 정지 ·
-`R` 녹화 시작/정지(자동 저장 `demos/boulder_<시각>.npz`) · `B` 더미 리셋 · `X` 마지막 저장 삭제.
-느리면 `--n 250`, brick 이 튀면 `--pack 1.3`. 노브 전체는 스크립트 상단 docstring.
+| 키 | 동작 |
+|---|---|
+| `Q` / `E` | boom ↓ / ↑ |
+| `W` / `S` | stick + / − |
+| `A` / `D` | bucket − / + |
+| `U` / `O` | cab 선회 + / − |
+| `SPACE` | 팔 정지 |
+| `R` | 녹화 시작 → 다시 `R` 로 정지 + 자동 저장 `demos\boulder_<시각>.npz` |
+| `B` | 더미 리셋 (다음 에피소드) |
+| `X` | 마지막 저장 삭제 |
 
-## 8. 문제 해결
-- 콘솔 한글 깨짐 → `$env:PYTHONIOENCODING="utf-8"`
-- API/import 에러 → Isaac 버전 확인(6.2.0), `probe_excavator.py` 출력을 Claude Code 에 보여준다
-- 붐이 주저앉음 → `set_arm_drive_gains()` 가 `world.reset()` **전**에 호출됐는지
-- `import excavator_core` 실패 → 저장소 루트 구조(`excavator_core/`·`sim_isaac/`)가 깨졌는지
+흐름: 더미 쪽에서 퍼기 → `U/O` 로 드롭존(초록 원, 울타리)으로 선회 → 위에서 붓기. 성과 = 배달 수.
+- 느리다 → `--n 250` (brick 개수 줄이기)
+- brick 이 튄다 → `--pack 1.3`
+- 노브 전체 → `sim_isaac\collect_boulder_demo.py` 상단 docstring
+
+---
+
+## Step 8. 이전 Isaac 버전 정리 (해당자만)
+
+Step 6 이 전부 ✅ 인 뒤에만:
+1. 이전 Isaac 폴더(예: `C:\isaacsim` 6.0.x, 6.1.x 폴더)를 삭제한다.
+2. 이전 버전 캐시를 지우려면 지우기 **전에** 그 버전의 `clear_caches.bat` 을 먼저 실행한다.
+3. 6.2.0 을 `C:\isaacsim-6.2.0` 에 뒀다면 그대로 써도 되고, 이름을 `C:\isaacsim` 으로 바꿔도 된다.
+
+---
+
+## 문제 해결
+
+| 증상 | 조치 |
+|---|---|
+| `nvidia-smi` 가 595.97 이 아님 | Step 1 을 clean install 로 다시, 재부팅 |
+| Isaac 창이 몇 분째 안 뜸 | 첫 실행은 5~10분 정상. 그 이상이면 `isaac-sim.compatibility_check.bat` |
+| 설정이 꼬임 | `<ISAAC>\isaac-sim.bat --reset-user` / `<ISAAC>\clear_caches.bat` |
+| 콘솔 한글 깨짐 | `$env:PYTHONIOENCODING = "utf-8"` |
+| API/import 에러 | Isaac 버전이 6.2.0 인지 확인. 6-1 출력을 Claude Code 에 보여준다 |
+| 붐이 주저앉음 | `set_arm_drive_gains()` 가 `world.reset()` **전**에 호출됐는지 |
+| `import excavator_core` 실패 | 저장소 루트에서 실행했는지, 폴더 구조가 그대로인지 |
+| `19 passed` 미만 | `conda activate exc_core` 했는지, python 3.12 인지 |
+
+참고: [Isaac Sim 6.2.0 Requirements](https://docs.isaacsim.omniverse.nvidia.com/6.2.0/installation/requirements.html) ·
+[Download](https://docs.isaacsim.omniverse.nvidia.com/6.2.0/installation/download.html) ·
+[Workstation Installation](https://docs.isaacsim.omniverse.nvidia.com/6.2.0/installation/install_workstation.html)
