@@ -201,9 +201,10 @@ def main() -> int:
     names = list(robot.dof_names)
     arm = [next(i for i, n in enumerate(names) if n.startswith(w)) for w in I.JOINT_NAMES]
 
-    # 안정화 + 렌더 프레임 채우기
+    # 안정화 + 렌더 프레임 채우기. headless 여도 카메라가 있으면 렌더해야 프레임이 찬다
+    # (render=False 면 annotator 가 빈 배열을 돌려준다).
     for _ in range(max(1, args.settle)):
-        world.step(render=not args.headless)
+        world.step(render=(cam is not None) or not args.headless)
 
     # ── 센서 판독 ─────────────────────────────────────────────────────────
     banner("센서 로드 확인")
@@ -239,7 +240,10 @@ def main() -> int:
             hf, vf = cam.actual_fov_deg()
             print(f"  [RGB-D] rgb={fr.rgb.shape} depth={fr.depth.shape} "
                   f"FOV≈{hf:.0f}°×{vf:.0f}°  유효커버리지={cov:.0f}%")
-            ok["RGB-D"] = True
+            # 읽기만 된 게 아니라 실제 depth 가 찍혀야 성공이다 (빈 프레임은 실패)
+            ok["RGB-D"] = fr.depth.size > 0 and cov > 0.0
+            if not ok["RGB-D"]:
+                print("       → 빈 프레임. 렌더 스텝이 돌았는지, 카메라가 더미를 향하는지 확인.")
         except Exception as e:
             print(f"  [RGB-D] read 실패: {type(e).__name__}: {e}")
 

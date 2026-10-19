@@ -3,8 +3,8 @@
 처음 받는 사람 기준으로, 위에서부터 순서대로 따라 하면 된다.
 각 단계 끝의 **✅ 확인**이 나오지 않으면 다음 단계로 넘어가지 않는다.
 
-> ⚠️ 2026-10 작성. Step 0~4 는 공식 문서 기준, Step 5~8 의 기대값 중 Isaac 부분은
-> 6.2.0 실측 검증 전이다. 검증되면 이 줄을 지운다.
+> 2026-10-19 이 PC(RTX 4070 Ti SUPER, Windows 11)에서 Step 1~6 을 실제로 밟았다.
+> 단 Step 3 의 GUI 첫 실행과 Step 6·7 의 GUI(눈으로 확인·키보드 조작)는 아직 확인 전이다.
 
 | Step | 내용 | 소요 |
 |---|---|---|
@@ -83,6 +83,10 @@ RT 코어 없는 GPU(A100/H100)는 지원 안 된다.
 4. 폴더를 만들고 zip 을 **그 안에** 푼다. 풀고 나면 `<ISAAC>\isaac-sim.bat`,
    `<ISAAC>\python.bat` 이 바로 보여야 한다 (한 단계 더 들어가 있으면 내용물을 위로 옮긴다).
 5. `<ISAAC>\post_install.bat` 더블클릭 (튜토리얼 예제 링크 생성).
+   `"Symlink extension_examples created."` 가 나오면 된다.
+6. **Visual C++ 재배포 패키지(x64) 최신판 설치:** https://aka.ms/vs/17/release/vc_redist.x64.exe
+   설치하지 않으면 Isaac 실행 때마다 `Visual C++ runtime version 14.29... is older than build
+   version 14.38...` 경고가 뜬다 (동작은 하지만 없애는 게 좋다).
 
 - ⚠️ **pip 로 `isaacsim` 을 설치하지 않는다.** 이 프로젝트는 번들 `python.bat` 만 쓴다.
 - Isaac Lab 은 설치하지 않는다 (필요 없음).
@@ -91,6 +95,9 @@ RT 코어 없는 GPU(A100/H100)는 지원 안 된다.
 
 ## Step 3. Isaac Sim 첫 실행
 
+0. **(권장) 셰이더 캐시 예열:** `<ISAAC>\warmup.bat` 실행. 창 없이 5~10분 돌고 마지막에
+   `"Shader cache is warmed up."` · `"Python app shader cache is warmed up."` 가 나온다.
+   이걸 해두면 이후 첫 실행이 빨라진다. 도중에 재부팅하면 처음부터 다시 돌린다.
 1. **호환성 검사:** `<ISAAC>\isaac-sim.compatibility_check.bat` 실행
    → GPU·드라이버·VRAM·RAM 항목이 통과인지 보고, **Test Kit** 버튼으로 실행 테스트.
 2. **GUI 실행:** `<ISAAC>\isaac-sim.bat`
@@ -145,12 +152,18 @@ $env:PYTHONIOENCODING = "utf-8"                              # 콘솔 한글 깨
 <ISAAC>\python.bat sim_isaac\view_demo.py --slow 2           # 6-3 (GUI)
 <ISAAC>\python.bat sim_isaac\scene_bringup.py                # 6-4 (GUI)
 ```
-| | 확인할 것 |
+
 |---|---|
-| 6-1 | 에러 없이 끝나고 DOF 이름 목록·관절 한계·드라이브 값이 출력된다 |
-| 6-2 | IMU·카메라 API 경로가 잡혔다고 출력된다 |
-| 6-3 | ep_0044 재생. **팔이 중력에 처지지 않고** 데모대로 움직인다 (눈으로 확인) |
-| 6-4 | brick 더미 + 굴착기가 뜨고 마지막에 `✅ 센서 로드 확인` |
+| | 확인할 것 (2026-10-19, 6.2.0 실측 기대값) |
+|---|---|
+| 6-1 | `ARM_DOF_INDEX = [5, 6, 7, 0]` · `interface.ARM_DOF_INDEX 와 일치` · 관절 4개 모두 `OK` |
+| 6-2 | `IMU 생성 성공` · `\|a\|≈9.8 m/s^2` · `gravity_ok=True` (기울기 ≈7° 는 정상 — base 를 고정하지 않은 자세) |
+| 6-3 | `관절 추종오차 평균 0.0082 최대 0.0197 rad` · `FK vs 시뮬 최대 0.0003 m`. GUI 에서 **팔이 처지지 않는지** 눈으로 |
+| 6-4 | `[RGB-D] rgb=(480, 848, 3) ... 유효커버리지` 가 0% 가 아니고 마지막에 `✅ 센서 로드 확인` |
+
+창 없이 숫자만 보려면 6-3, 6-4 에 `--headless` 를 붙인다.
+첫 줄에 `NativeCommandError` 나 `pxr.Semantics is deprecated` 경고가 보여도 정상이다
+(PowerShell 이 stderr 경고를 그렇게 표시한다).
 
 막히면 콘솔 출력 전체를 Claude Code 에 붙여넣고 물어본다 (`CLAUDE.md` 를 자동으로 읽는다).
 

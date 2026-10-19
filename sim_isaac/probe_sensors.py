@@ -1,9 +1,9 @@
 """
-probe_sensors.py — Isaac Sim 6.0.1 의 IMU 센서 API 를 실측한다.
+probe_sensors.py — 관절각(엔코더 대역)과 IMU 를 실제 코드 경로(sim_sensors)로 읽어본다.
 
-무엇을 찾나: (1) IMUSensor 클래스가 어느 모듈에 사는지, (2) 생성 인자, (3) 읽었을 때
-어떤 키/형식으로 나오는지(accel·ang_vel·quat). 4.5 는 omni.isaac.sensor 였다 — 6.0 은
-네임스페이스가 바뀌었을 수 있어 추측 없이 확인한다. 관절각(엔코더 대역)도 함께 읽어본다.
+IMU 는 `isaacsim.sensors.experimental.physics` 의 IMU/IMUSensor 를 쓴다(6.0.1·6.2.0 동일).
+구 경로 `isaacsim.sensors.physics` 는 6.2.0 에서 deprecated 라 쓰지 않는다.
+정상이면 정지 상태에서 가속도 크기 ≈ 9.81 m/s², 기울기 ≈ 0° 가 나온다.
 
 실행:
     C:\\isaacsim\\python.bat sim_isaac\\probe_sensors.py
@@ -11,9 +11,14 @@ probe_sensors.py — Isaac Sim 6.0.1 의 IMU 센서 API 를 실측한다.
 
 from __future__ import annotations
 
+import argparse
 import sys
 
 from isaacsim import SimulationApp                                    # noqa: E402
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--settle", type=int, default=600, help="IMU 읽기 전 정착 스텝 (base 는 free)")
+args = parser.parse_args()
 
 simulation_app = SimulationApp({"headless": True})
 
@@ -24,19 +29,8 @@ from _bootstrap import (USD_PATH, add_dome_light, banner,            # noqa: E40
                         set_arm_drive_gains)
 
 from excavator_core import interface as I                             # noqa: E402
-
-
-def find_imu():
-    """IMUSensor 클래스를 버전 무관하게 찾는다."""
-    for mod, cls in [("isaacsim.sensors.physics", "IMUSensor"),
-                     ("isaacsim.sensors.physics", "ImuSensor"),
-                     ("omni.isaac.sensor", "IMUSensor")]:
-        try:
-            m = __import__(mod, fromlist=[cls])
-            return getattr(m, cls), f"{mod}.{cls}"
-        except (ImportError, AttributeError):
-            continue
-    return None, None
+from excavator_core.sensors import imu_gravity_ok, imu_tilt_deg       # noqa: E402
+from sim_sensors import ImuSim, read_joints                           # noqa: E402
 
 
 def main() -> int:
@@ -54,60 +48,42 @@ def main() -> int:
     set_arm_drive_gains(get_stage(), I.DRIVE_STIFFNESS, I.DRIVE_DAMPING,
                         I.DRIVE_MAX_FORCE, I.DRIVE_MAX_VELOCITY)
 
-    ImuCls, imu_where = find_imu()
-    print(f"\n  IMUSensor 클래스: {imu_where}")
     imu = None
-    if ImuCls is not None:
-        try:
-            imu = ImuCls(prim_path=f"{pp}/base_link/imu_sensor", name="imu",
-                         frequency=int(I.PHYSICS_HZ),
-                         translation=np.array([0.0, 0.0, 0.0]))
-            print("  IMU 생성 성공 (base_link 부착)")
-        except Exception as ex:
-            print(f"  IMU 생성 실패: {type(ex).__name__}: {ex}")
+    try:
+        imu = ImuSim(f"{pp}/base_link/imu_sensor")     # world.reset() 전에 생성
+        print("\n  IMU 생성 성공 (base_link 부착, isaacsim.sensors.experimental.physics)")
+    except Exception as ex:
+        print(f"\n  IMU 생성 실패: {type(ex).__name__}: {ex}")
 
     robot = world.scene.add(api["Articulation"](prim_path=pp, name="excavator"))
     world.reset()
-    if imu is not None:
-        try:
-            imu.initialize()
-            print("  IMU initialize() 성공")
-        except Exception as ex:
-            print(f"  IMU initialize() 실패: {type(ex).__name__}: {ex}")
 
     names = list(robot.dof_names)
     arm = [next(i for i, n in enumerate(names) if n.startswith(w)) for w in I.JOINT_NAMES]
 
-    for _ in range(60):     # 정착
+    for _ in range(args.settle):     # 정착 — free base 가 바퀴 위에 가라앉을 때까지
         world.step(render=False)
 
     # ── 관절 (엔코더 대역) ──────────────────────────────────────────
     banner("관절 읽기 (AS5048A 대역)")
-    q = np.asarray(robot.get_joint_positions()).ravel()[arm]
-    qd = np.asarray(robot.get_joint_velocities()).ravel()[arm]
-    for n, a, v in zip(I.JOINT_NAMES, q, qd):
+    js = read_joints(robot, arm)
+    for n, a, v in zip(I.JOINT_NAMES, js.q, js.qd):
         print(f"  {n:7s} q={a:+.4f} rad   qd={v:+.4f} rad/s")
 
     # ── IMU 읽기 ────────────────────────────────────────────────────
-    banner("IMU 읽기 — get_current_frame() 형식 확인")
-    if imu is not None:
-        try:
-            f = imu.get_current_frame()
-            print(f"  프레임 타입: {type(f)}")
-            if isinstance(f, dict):
-                for k, v in f.items():
-                    arr = np.asarray(v).ravel() if hasattr(v, "__len__") else v
-                    print(f"    [{k}] = {np.round(arr, 4) if hasattr(arr,'shape') else arr}")
-            else:
-                print(f"    {f}")
-            # 사용 가능한 메서드도 덤프
-            print("  IMU 메서드:", [m for m in dir(imu)
-                                    if not m.startswith("_") and "get" in m.lower()])
-        except Exception as ex:
-            print(f"  get_current_frame() 실패: {type(ex).__name__}: {ex}")
-            print("  IMU 속성/메서드:", [m for m in dir(imu) if not m.startswith("_")])
-    else:
-        print("  IMU 없음 — 클래스 못 찾음")
+    banner("IMU 읽기")
+    if imu is None:
+        print("  IMU 없음 — 생성 실패")
+        return 1
+    try:
+        r = imu.read()
+    except Exception as ex:
+        print(f"  IMU read() 실패: {type(ex).__name__}: {ex}")
+        return 1
+    print(f"  lin_accel {np.round(r.lin_accel, 4)}  |a|={np.linalg.norm(r.lin_accel):.3f} m/s^2")
+    print(f"  ang_vel   {np.round(r.ang_vel, 4)}")
+    print(f"  quat(wxyz){np.round(r.quat, 4)}")
+    print(f"  tilt={imu_tilt_deg(r):.2f} deg   gravity_ok={imu_gravity_ok(r)}")
     return 0
 
 

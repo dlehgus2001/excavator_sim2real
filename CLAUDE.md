@@ -34,26 +34,39 @@ P_BUCKET=(0.226,0,-3.150)  P_TIP_IN_BUCKET=(0.250,0,-1.433)   관절 부호 +1, 
 ```
 URDF FK 가 ep_0044 기록 tip 과 **잔차 2.7e-6 m** 로 일치 (`tools/analyze_demo.py`).
 
-## Isaac Sim 메모 — ⚠️ 6.0.1 실측값, 6.2.0 재확인 대기
+## Isaac Sim 6.2.0 확정 사항 (2026-10-19 실측, `6.2.0-rc.14+release.52805`)
 
-아래는 6.0.1 에서 실측한 것이다. 6.2.0 에서 `probe_excavator.py` 로 다시 확인한 뒤
-이 절을 갱신한다(확인 전까지 `[TODO 6.2.0]`).
+6.0.1 과 같은 스크립트를 양쪽에서 돌려 A/B 로 확인했다. **수치가 소수 넷째 자리까지 같다.**
+
+| 확인 | 결과 (6.2.0) |
+|---|---|
+| `probe_excavator.py` | DOF 순서·관절 한계 4개·드라이브 원본값 모두 6.0.1 과 동일 |
+| `probe_sensors.py` | 관절 읽기 OK, IMU OK (6.0.1 과 동일값) |
+| `view_demo.py --headless` | 추종오차 평균 0.0082 / 최대 0.0197 rad, FK vs 시뮬 최대 0.0003 m |
+| `scene_bringup.py --headless` | 관절·IMU·RGB-D(848×480, 커버리지 65%) 모두 판독 |
+| `collect_boulder_demo.py --headless` | 380 brick 더미·드롭존 생성, 배치 뷰 판독 OK (키보드 조작은 GUI 확인 필요) |
+
+- ⚠️ **deprecated 경고:** 6.2.0 에서 `isaacsim.core.api` · `core.prims` · `core.utils` ·
+  `sensors.camera` · `sensors.rtx` 가 `extsDeprecated/` 로 옮겨졌다. 지금은 그대로 로드된다.
+  후속 버전에서 빠질 수 있다 — 대체는 `isaacsim.core.experimental.*`, `isaacsim.sensors.experimental.rtx`.
+  `_bootstrap.load_api()` 가 후보 경로를 차례로 시도하니 이전 시 거기에 후보를 추가한다.
 - API: `isaacsim.core.api.World`, `isaacsim.core.utils.stage.add_reference_to_stage`,
   `isaacsim.core.prims.SingleArticulation`. 위치 타깃은 `apply_action(ArticulationAction(...))`.
-  `_bootstrap.load_api()` 가 후보 경로를 차례로 시도한다 — 버전차는 여기서 흡수.
+- IMU 는 `isaacsim.sensors.experimental.physics.{IMU, IMUSensor}` (6.0.1 과 동일, 신 API).
+- Ouster 프로파일: `OS1_REV6/REV7_{32,128}ch{10,20}hz{512,1024,2048}res` 있음. **OS1 SR 전용은 없다**
+  → 128ch 프로파일 + SR 거리 스펙으로 클리핑.
 - **DOF 순서는 자연 순서가 아니다** `[cab, wheel×4, boom, stick, bucket]`. 런타임엔 **이름으로 조회**.
 - **회전 드라이브 USD 속성은 degree 기준.** `set_arm_drive_gains()` 가 rad↔deg 변환
   (강성·감쇠 ÷57.296, 속도 ×57.296). 인자는 rad 기준. **`world.reset()` 전에 호출.**
   USD 원본 게인(stiffness 625)은 너무 물러 붐이 중력에 주저앉는다 → 1.6e7 / 2.5e4 사용.
 - base 는 바퀴로 선 free base. 검증·데모 수집 시 `pin_base_to_world()` 로 고정한다.
 - base_link 높이는 씬 배치값(빈 씬 0.7021 m, ep_0044 씬 1.435 m). `K.geom_from_scene()` 으로 읽어 쓴다.
-- IMU 는 `isaacsim.sensors.experimental.physics` — 버전마다 흔들리는 지점. `probe_sensors.py` 로 확인.
 
 ## 세 가지 기능의 현재 상태
 
 | 기능 | 파일 | 상태 |
 |---|---|---|
-| brick(boulder) 상호작용 | `sim_isaac/collect_boulder_demo.py` | 6.0.1 동작. 키보드 텔레옵 scoop→swing→드롭존 dump, 데모 npz 저장 |
+| brick(boulder) 상호작용 | `sim_isaac/collect_boulder_demo.py` | 6.2.0 동작(headless 확인). 키보드 텔레옵 scoop→swing→드롭존 dump, 데모 npz 저장 |
 | 관절 각도 센싱 | `excavator_core/sensors.py`, `sim_isaac/sim_sensors.py` | **흉내 수준으로 고정**(sim 관절값 → `JointState`). 엔코더 모델링은 각자 확장 |
 | 3D LiDAR pile 검출 | `excavator_core/gridmap.py`(검출) + Ouster sim(예정) | 검출 로직 있음. Ouster OS1 RTX LiDAR sim 은 6.2.0 에서 추가 예정 |
 
