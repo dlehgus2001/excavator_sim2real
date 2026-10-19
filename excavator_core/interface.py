@@ -117,9 +117,7 @@ DRIVE_DAMPING: float = 2.5e4           # 4e3 * sqrt(1.6e7/4e5) — 감쇠비 유
 DRIVE_MAX_FORCE: float = 2.0e5
 #   = 작동기(유압) 토크 한계. 200 kN·m 는 kinematic replay 검증용 stiff 기본값이다.
 #   **twin 충실도용 실제값은 [TODO]**: 실기 PC-490 유압 권한(실린더력×모멘트암, 1:14.5 환산).
-#   soil_dig 권한 스윕(RESEARCH_LOG [35]): full-scale USD·seed 물성·관입 0.73 m 에서 붐 굴착
-#   토크 수요 ≈90 kN·m. 권한 > 수요 → 팔이 지반을 뚫음, 권한 < 수요 → 관절 멈칫(지반 우세).
-#   전이 ≈ 굴착토크 수요. 이 값을 현상이 나오게 역튜닝하지 말 것 — 실기 스펙으로 정한다.
+#   이 값을 원하는 현상이 나오게 역튜닝하지 말 것 — 실기 스펙으로 정한다.
 DRIVE_MAX_VELOCITY: float = 5.0        # rad/s. 데모 최대 요구 1.35 rad/s 이므로 여유 있다.
 #   USD 원본 maxJointVelocity 17.99 는 **deg/s** 이며 = 0.314 rad/s —
 #   v1 이 겪은 "0.314 rad/s 고착" 이 정확히 이 값이다. rad 로 읽으면 안 된다.
@@ -199,29 +197,8 @@ DEMO_OBS_LAYOUT: dict[str, slice] = {    # v1 22D obs 의 구성
 }
 
 
-# ─────────────────────────────────────────────────────────────────────
-#  토양 저항 surrogate (track 2) — plant 파라미터. ⚠️ 전부 보정 대상이다.
-# ─────────────────────────────────────────────────────────────────────
-# 노선: 굴착 *동작*은 데모에서 유도하지만 저항 *힘*은 데모에 없다(ep_0044 는 kinematic,
-#   유압 압력센서 부재). 그래서 저항만은 구조적 prior(FEE/RFT)를 쓰고 그 파라미터를
-#   실물 힘 로그에 맞춘다(RESEARCH_LOG [33] 결정 ②). 아래는 **문헌 seed** — 확정값 아님.
-# ⚠️ 스케일: v1 USD 는 실물 크기(1:1), 실기는 1:14.5. FEE 힘은 depth²(무게)·depth(점착)로
-#   스케일에 강하게 의존한다. seed 는 full-scale 기준 — 실물 보정 시 파라미터가 흡수한다.
+# [SPEC] 중력가속도 — sim 씬 중력 설정에 쓴다.
 G_ACCEL: float = 9.81
-SOIL_DENSITY_KG_M3: float = 1600.0      # [SEED] 건조 모래 벌크밀도
-SOIL_PHI_DEG: float = 30.0              # [SEED] 내부마찰각
-SOIL_DELTA_DEG: float = 20.0            # [SEED] 토양-강재 마찰각
-SOIL_COHESION_PA: float = 0.0           # [SEED] 점착(무점착 모래=0)
-SOIL_ADHESION_PA: float = 0.0           # [SEED] 토양-강재 점착
-SOIL_SURCHARGE_N_M: float = 0.0         # [SEED] 날 앞 적재하중(서차지)/폭
-# RFT 축소 커널: 저항응력 σ ≈ ZETA·depth 규모, 법선/접선 이방성 k_n,k_t. [SEED] 보정 대상.
-#   ⚠️ 이 (k_n·(v̂·n̂)₊·n̂ + k_t·v̂_tan) 커널은 Agarwal/Kamrin/Goldman 3D-RFT 의 **축소형**이다.
-#   완전한 generic α(β,γ,ψ) Fourier 표가 여기 자리에 꽂힌다 — 계수는 실물 보정으로 확정.
-SOIL_RFT_ZETA_N_M3: float = 2.0e5       # [SEED] granular RFT 스케일 계수(응력/깊이)
-SOIL_RFT_KN: float = 1.0                # [SEED] 법선(압력) 가중
-SOIL_RFT_KT: float = 0.3                # [SEED] 접선(스킨마찰) 가중
-BUCKET_WIDTH_M: float = 1.5             # [TODO URDF] 버킷 절삭날 폭(full-scale). 실측 대기
-BUCKET_BLADE_LEN_M: float = 0.4         # [SEED] 유효 절삭면 길이(버킷 안쪽). RFT 요소화용
 
 
 @dataclass(frozen=True)

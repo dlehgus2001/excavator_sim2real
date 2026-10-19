@@ -24,9 +24,6 @@ runs_*/
 *.swp
 .DS_Store
 
-# 전달 스냅샷에서 제외하는 대용량/부산물 (실행 시 재생성)
+# 실행 산출물 (각자 생성)
 runs/
-handoff_boulder/
-handoff_boulder.zip
-_backup_scaffold_*/
-*.pptx
+demos/boulder_*.npz

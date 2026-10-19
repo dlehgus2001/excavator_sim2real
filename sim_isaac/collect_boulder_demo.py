@@ -14,7 +14,7 @@ collect_boulder_demo.py — **키보드로 파일에서 brick 을 퍼서 드롭�
 
 sim 껍데기만 여기 있고(씬·강체·키보드·물리), 판단·기하는 전부 `excavator_core`.
 base 는 고정한다(재생·검증과 같은 지그). 저장 포맷은 **ep_0044 와 동일**이라
-`view_demo.py`·`analyze_demo.py`·`trajectory.load_reference` 가 그대로 읽는다.
+`view_demo.py`·`analyze_demo.py` 가 그대로 읽는다.
 
 조작
   팔:   Q/E boom↓↑   W/S stick+-   A/D bucket-+   U/O cab+-   SPACE 팔정지
