@@ -1,46 +1,214 @@
 # excavator_sim2real
 
-SNU 토목 HRG Lab — 굴착기 Isaac Sim **6.2.0** 공용 토대.
-brick(boulder) 상호작용 · 관절 각도 센싱 · 3D LiDAR(Ouster OS1) pile 검출을 이 위에서 시작한다.
+Shared **Isaac Sim 6.2.0** foundation for excavator research at SNU Civil & Environmental
+Engineering (HRG Lab). A full-scale excavator model (boom 4.571 m) runs in Isaac Sim with
+three starting capabilities that each researcher builds on:
 
-## 시작하기 (요약 — 자세한 단계는 [`SETUP.md`](SETUP.md))
+| Capability | What you get | Entry point |
+|---|---|---|
+| **Brick (boulder) interaction** | Keyboard teleop: scoop from a brick pile → swing → dump into a fenced drop zone. Episodes are saved as demonstrations. Brick size/mass/friction distributions are configurable. | `sim_isaac/collect_boulder_demo.py` |
+| **3D LiDAR pile detection** | Simulated Ouster OS1 128-channel RTX LiDAR on a fixed tripod facing the machine (or cab-mounted). Self-filtering of the machine, an accumulated height map, and pile detection compared against ground truth. | `collect_boulder_demo.py --lidar` |
+| **Joint-angle sensing** | Joint angles read from the simulator into a hardware-style sensor contract (`JointState`). Kept at an *emulation* level on purpose — model your own encoder on top. | `excavator_core/sensors.py`, `sim_isaac/sim_sensors.py` |
 
-1. **NVIDIA 드라이버 595.97** 설치 (clean install → 재부팅 → `nvidia-smi` 확인)
-2. **Isaac Sim 6.2.0** standalone zip(`isaac-sim-standalone-6.2.0-windows-x86_64.zip`)을
-   `C:\isaacsim` 에 풀고 `post_install.bat` → `isaac-sim.bat` 첫 실행(5~10분)
-3. 저장소 clone
-   ```powershell
-   git clone https://github.com/gshs18/excavator_sim2real.git
-   cd excavator_sim2real
-   ```
-4. 코어 테스트 (Isaac 불필요)
-   ```powershell
-   conda create -n exc_core python=3.12 numpy pytest -y
-   conda activate exc_core
-   python -m pytest tests -q        # 24 passed
-   ```
-5. Isaac 검증
-   ```powershell
-   C:\isaacsim\python.bat sim_isaac\probe_excavator.py
-   C:\isaacsim\python.bat sim_isaac\scene_bringup.py      # ✅ 센서 로드 확인
-   ```
-6. brick 데모: `C:\isaacsim\python.bat sim_isaac\collect_boulder_demo.py --randomize`
-7. LiDAR: `C:\isaacsim\python.bat sim_isaac\collect_boulder_demo.py --lidar` (Ouster OS1 점군 + pile 검출,
-   기체 정면 고정. 스캔 모드·표시 점 수는 `--lidar-res`·`--lidar-show`)
+> **Step-by-step installation guide: [`SETUP.md`](SETUP.md)** (Korean, with screenshots).
+> Follow it from Step 0; every step ends with a ✅ check.
 
-요구 사양: Windows 11 · RTX GPU VRAM 16 GB+ · RAM 32 GB+ · SSD 여유 50 GB+
+---
 
-## 구조
+## Requirements
+
+| Item | Requirement |
+|---|---|
+| OS | Windows 11 (Windows 10 is not supported by Isaac Sim 6.2.0) |
+| GPU | NVIDIA RTX with **16 GB+ VRAM** (GPUs without RT cores, e.g. A100/H100, are not supported) |
+| Driver | **595.97** exactly (the version Isaac Sim 6.2.0 was tested on) |
+| RAM / Disk | 32 GB+ / 50 GB+ free on SSD |
+| Network | Required — Isaac default assets and the Ouster sensor profile are fetched online |
+| Software | Isaac Sim **6.2.0** standalone zip, Git, Miniconda |
+
+Different GPUs are fine as long as they meet the above. Tested on an RTX 4070 Ti SUPER.
+
+## Quick start
+
+`<ISAAC>` is the folder you unzipped Isaac Sim into (e.g. `C:\isaacsim` or `C:\isaacsim-6.2.0`).
+
+```powershell
+# 1. Clone
+git clone https://github.com/gshs18/excavator_sim2real.git
+cd excavator_sim2real
+
+# 2. Core tests — no Isaac needed
+conda create -n exc_core python=3.12 numpy pytest -y
+conda activate exc_core
+python -m pytest tests -q                 # expect: 24 passed
+python tools\analyze_demo.py              # expect: FK residual mean 2.71e-06 m
+
+# 3. Isaac checks (bundled Python — never pip-install isaacsim)
+$env:PYTHONIOENCODING = "utf-8"           # avoid garbled Korean console output
+<ISAAC>\python.bat sim_isaac\probe_excavator.py
+<ISAAC>\python.bat sim_isaac\probe_sensors.py
+<ISAAC>\python.bat sim_isaac\view_demo.py --slow 2 --loops 3
+<ISAAC>\python.bat sim_isaac\scene_bringup.py
+
+# 4. Brick demo collection (GUI)
+<ISAAC>\python.bat sim_isaac\collect_boulder_demo.py
+<ISAAC>\python.bat sim_isaac\collect_boulder_demo.py --randomize
+
+# 5. LiDAR point cloud + pile detection
+<ISAAC>\python.bat sim_isaac\collect_boulder_demo.py --headless --lidar   # numbers only, ~2-3 min
+<ISAAC>\python.bat sim_isaac\collect_boulder_demo.py --lidar              # GUI
+```
+
+Expected values for each step are listed in `SETUP.md` (Steps 5–7-L).
+
+### Teleop keys (`collect_boulder_demo.py`)
+
+Click the viewport once so the Isaac window has keyboard focus.
+
+| Key | Action |
+|---|---|
+| `Q` / `E` | boom down / up |
+| `W` / `S` | stick + / − |
+| `D` / `A` | bucket curl / open |
+| `U` / `O` | cab swing left / right |
+| `SPACE` | hold to freeze the arm |
+| `R` | press **once** to start recording, once again to stop and save (`demos/boulder_<time>.npz`) |
+| `B` | reset the brick pile (new episode; ignored while recording) |
+| `X` | delete the last saved file |
+| `L` | (with `--lidar`) save a LiDAR snapshot (`runs/lidar_<time>.npz`) |
+
+The same commands are available as buttons in the **Excavator Teleop** panel, which also shows
+the recording state and the live LiDAR detection result.
+
+### LiDAR options
+
+| Option | Meaning | Default |
+|---|---|---|
+| `--lidar-res 512\|1024\|2048`, `--lidar-hz 10\|20` | Scan density = a real OS1 operating mode (512/1024/2048 × 10 Hz, 512/1024 × 20 Hz). Points per scan ≈ 128 × resolution. | 512 × 10 Hz (~24k points) |
+| `--lidar-show N` | Maximum points drawn in the GUI. **Display only** — detection always uses every point. `0` = draw all. | 8000 (within 25 m) |
+| `--lidar-mount front\|cab` | Fixed tripod facing the machine / mounted on the cab (rotates with it) | `front` |
+| `--lidar-front X Y H` | Tripod position: X, Y relative to the cab rotation axis (m); H = height above ground | `12 0 3` |
+| `--lidar-pitch DEG` | Downward tilt | front 10°, cab 40° |
+
+In the GUI, **magenta** = terrain points used for detection and **gray** = points removed as
+machine body/arm/bucket.
+
+---
+
+## Repository layout
 
 ```
-excavator_core/   순수 numpy — FK/IK·센서 계약·격자/LiDAR pile 검출. Isaac import 금지
-sim_isaac/        Isaac Sim 전용 — 씬·센서·brick 데모 수집
-tools/ tests/     분석 · 테스트 (Isaac 불필요)
-assets/ demos/    굴착기 USD/URDF · 참조 데모 ep_0044
+excavator_sim2real/
+├── README.md                  this file
+├── SETUP.md                   installation → run, step by step (Korean, screenshots)
+├── CLAUDE.md                  project rules + verified facts (read automatically by Claude Code)
+├── pyproject.toml             makes excavator_core installable (numpy only)
+│
+├── excavator_core/            PURE Python + numpy. Shared by simulation and real hardware.
+│   ├── interface.py           the single place for every constant (tagged [URDF]/[SPEC]/[SIM]/[FIT]/[TODO])
+│   ├── kinematics.py          URDF forward/inverse kinematics, link chain, scene geometry
+│   ├── sensors.py             sensor contracts: JointState, ImuReading, RgbdFrame, LidarScan, SensorFrame
+│   ├── gridmap.py             point cloud / depth → height grid → pile detection
+│   └── lidar.py               LiDAR pose, range clip, machine self-filter, accumulated LidarMap, pile detection
+│
+├── sim_isaac/                 Isaac Sim 6.2.0 only. Scenes, sensors, physics.
+│   ├── _bootstrap.py          API loading across Isaac versions, drive gains (rad↔deg), base pinning, lights
+│   ├── sim_sensors.py         simulated joint/IMU/RGB-D readers and OusterSim (RTX LiDAR)
+│   ├── probe_excavator.py     prints DOF order, joint limits, drive values from USD
+│   ├── probe_sensors.py       joint + IMU read check
+│   ├── view_demo.py           replays demos/ep_0044.npz, reports tracking error vs FK
+│   ├── scene_bringup.py       loads the robot with joint/IMU/RGB-D sensors
+│   └── collect_boulder_demo.py  brick pile + drop zone + keyboard teleop + recording (+ --lidar)
+│
+├── tools/
+│   └── analyze_demo.py        analyses the reference demo and re-verifies FK (no Isaac)
+├── tests/
+│   └── test_core.py           24 tests; must pass WITHOUT Isaac
+│
+├── assets/                    robot model (see below)
+├── demos/
+│   └── ep_0044.npz            reference demonstration (56 steps @ 10 Hz): acts (56,4), obs (56,22)
+└── docs/img/                  screenshots used by SETUP.md
 ```
 
-## 문서
+Generated at run time and **not** committed (`.gitignore`): `demos/boulder_*.npz` (your
+recorded episodes), `runs/` (LiDAR snapshots), logs.
 
-- [`SETUP.md`](SETUP.md) — 설치부터 실행까지 step-by-step
-- [`CLAUDE.md`](CLAUDE.md) — 규칙·확정 사실 (Claude Code 가 자동으로 읽는다)
-- 이전 연구 과정 전체 — git tag `archive-v2-6.0.1`
+### What is in `assets/`
+
+Everything needed to load the excavator is in the repository. No Nucleus server or external
+files are required.
+
+| File | Role | Used by the code? |
+|---|---|---|
+| `excavator/excavator.usd` (10.8 MB) | **The robot.** Self-contained: 11 meshes, 146 prims, default prim `/lunar_excavator`, articulation with 8 DOF. Its only external dependency is Isaac's built-in `OmniPBR.mdl` material. | **Yes** — `_bootstrap.USD_PATH` |
+| `excavator/configuration/*.usd` | By-products of the URDF→USD converter (base / physics / sensor layers). `excavator.usd` does not reference them. | No |
+| `excavator/config.yaml` | Converter settings at conversion time (2026-05). Paths inside point to the original machine. Kept for provenance. | No |
+| `excavator_with_meshes.urdf` | Source of the kinematic constants in `interface.py` (`[URDF]` tags). It references `meshes/*.stl`, which are **not** included — use it as a kinematics reference, not for loading. | Reference only |
+| `excavator.urdf` | Same kinematic tree with primitive geometry | Reference only |
+
+**Robot structure** (identical in USD and URDF):
+
+```
+base_link ─┬─ wheel_fl / wheel_fr / wheel_bl / wheel_br   (continuous)
+           └─ cab ──(z)── boom ──(y)── stick ──(y)── bucket   (revolute)
+
+Joint limits [rad]: cab ±π, boom [-0.6981, 0.5091], stick [-0.7131, 1.2217], bucket [-0.1000, 2.7800]
+Link lengths: boom 4.571 m, stick 3.158 m, bucket 1.455 m   (full scale)
+```
+
+The DOF order in the articulation is **not** the natural order: `[cab, wheel×4, boom, stick,
+bucket]`. Always look joints up **by name** at run time.
+
+---
+
+## Architecture rules
+
+```
+excavator_core/   pure Python + numpy. Never imports isaacsim / omni / pxr / carb / torch.
+sim_isaac/        depends on Isaac Sim only. Fills the sensor contracts, applies commands.
+tests/            must pass without Isaac Sim.
+```
+
+1. `excavator_core` never imports Isaac. The same code must run on the real robot's computer.
+   `test_no_isaac_imports` enforces this.
+2. All constants live in `excavator_core/interface.py`, each tagged with its source.
+   `[TODO]` marks values that must be confirmed on real hardware — do not treat them as final.
+3. Decisions and geometry (FK/IK, grids, detection) belong in the core. The simulation is a
+   thin shell that produces sensor data.
+4. Keep the `exc_core` conda environment numpy-only. Create a separate environment for plotting or learning.
+
+## Verified facts (Isaac Sim 6.2.0, 2026-10)
+
+| Check | Result |
+|---|---|
+| Kinematics | URDF FK matches the recorded tip of `ep_0044` with a **mean residual of 2.7e-6 m** |
+| Replay (`view_demo.py`) | Joint tracking error mean 0.0082 / max 0.0197 rad; FK vs sim max 0.0003 m |
+| Brick demo | 380 bricks, drop zone, teleop and recording verified in the GUI |
+| LiDAR | Front tripod (512 × 10 Hz): ~24k points/scan, pile-centre error **0.39 m**. The fixed sensor sees only the near face of the pile. Cab mount (1024 res, 4 s swing, 60 scans): 0.27 m |
+
+Pitfalls already solved (details in `CLAUDE.md`):
+- Revolute drive attributes in USD are in **degrees**. `set_arm_drive_gains()` converts them
+  from radians and must be called **before** `world.reset()`.
+- The original USD drive gains are too soft, so the boom sags under gravity. The code sets
+  stiffness 1.6e7 / damping 2.5e4.
+- The base is a free body on wheels. Demo and replay scripts pin it with `pin_base_to_world()`.
+- Isaac's built-in `draw-point-cloud` writer applies the sensor pose a second time to
+  world-frame points. The project draws its own points with `debug_draw` instead.
+- Several Isaac APIs moved to `extsDeprecated/` in 6.2.0. They still load. Replacements are
+  `isaacsim.core.experimental.*` and `isaacsim.sensors.experimental.rtx`.
+
+## Open items (`[TODO]` in `interface.py`)
+
+- Ouster **OS1 SR** specific specs (max range) — the public OS1 Rev7 datasheet values are used for now.
+- LiDAR placement (tripod position/height, tilt) — set to match the real test site.
+- Machine body boxes for self-filtering — measure on the real machine.
+
+## Working on top of this
+
+- Start your own branch: `git checkout -b <name>/<topic>`.
+- If you get stuck, paste the full console output into Claude Code. It reads `CLAUDE.md`
+  automatically and knows the project context.
+- The full earlier research history (soil surrogate, BC dataset, autonomous dig cycle,
+  research log) is preserved in git tag **`archive-v2-6.0.1`**. Code comments that say
+  `RESEARCH_LOG [n]` refer to documents in that tag.
