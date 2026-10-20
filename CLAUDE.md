@@ -44,7 +44,7 @@ URDF FK 가 ep_0044 기록 tip 과 **잔차 2.7e-6 m** 로 일치 (`tools/analyz
 | `probe_sensors.py` | 관절 읽기 OK, IMU OK (6.0.1 과 동일값) |
 | `view_demo.py --headless` | 추종오차 평균 0.0082 / 최대 0.0197 rad, FK vs 시뮬 최대 0.0003 m |
 | `scene_bringup.py --headless` | 관절·IMU·RGB-D(848×480, 커버리지 65%) 모두 판독 |
-| `collect_boulder_demo.py --headless` | 380 brick 더미·드롭존 생성, 배치 뷰 판독 OK (키보드 조작은 GUI 확인 필요) |
+| `collect_boulder_demo.py` (GUI) | 380 brick 더미·드롭존·키보드 조작 OK (10-20). R·B·X 는 키 이벤트 구독 + `Excavator Teleop` 패널 |
 
 - ⚠️ **deprecated 경고:** 6.2.0 에서 `isaacsim.core.api` · `core.prims` · `core.utils` ·
   `sensors.camera` · `sensors.rtx` 가 `extsDeprecated/` 로 옮겨졌다. 지금은 그대로 로드된다.
@@ -66,7 +66,7 @@ URDF FK 가 ep_0044 기록 tip 과 **잔차 2.7e-6 m** 로 일치 (`tools/analyz
 
 | 기능 | 파일 | 상태 |
 |---|---|---|
-| brick(boulder) 상호작용 | `sim_isaac/collect_boulder_demo.py` | 6.2.0 동작(headless 확인). 키보드 텔레옵 scoop→swing→드롭존 dump, 데모 npz 저장 |
+| brick(boulder) 상호작용 | `sim_isaac/collect_boulder_demo.py` | 6.2.0 동작(GUI 확인). 키보드 텔레옵 scoop→swing→드롭존 dump, 데모 npz 저장 |
 | 관절 각도 센싱 | `excavator_core/sensors.py`, `sim_isaac/sim_sensors.py` | **흉내 수준으로 고정**(sim 관절값 → `JointState`). 엔코더 모델링은 각자 확장 |
 | 3D LiDAR pile 검출 | `excavator_core/gridmap.py`(검출) + Ouster sim(예정) | 검출 로직 있음. Ouster OS1 RTX LiDAR sim 은 6.2.0 에서 추가 예정 |
 

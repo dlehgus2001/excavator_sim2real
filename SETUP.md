@@ -3,8 +3,8 @@
 처음 받는 사람 기준으로, 위에서부터 순서대로 따라 하면 된다.
 각 단계 끝의 **✅ 확인**이 나오지 않으면 다음 단계로 넘어가지 않는다.
 
-> 2026-10-19 이 PC(RTX 4070 Ti SUPER, Windows 11)에서 Step 1~6 을 실제로 밟았다.
-> 단 Step 3 의 GUI 첫 실행과 Step 6·7 의 GUI(눈으로 확인·키보드 조작)는 아직 확인 전이다.
+> 2026-10-19~20 RTX 4070 Ti SUPER · Windows 11 PC 에서 Step 1~7 을 실제로 밟았다(GUI 포함).
+> GPU 는 PC 마다 달라도 된다. Step 0 사양만 넘으면 같은 결과가 나와야 한다.
 
 | Step | 내용 | 소요 |
 |---|---|---|
@@ -100,8 +100,14 @@ RT 코어 없는 GPU(A100/H100)는 지원 안 된다.
    이걸 해두면 이후 첫 실행이 빨라진다. 도중에 재부팅하면 처음부터 다시 돌린다.
 1. **호환성 검사:** `<ISAAC>\isaac-sim.compatibility_check.bat` 실행
    → GPU·드라이버·VRAM·RAM 항목이 통과인지 보고, **Test Kit** 버튼으로 실행 테스트.
+   초록 = 통과, **주황 = 권장치 미달 경고(실행은 된다)**, 빨강 = 미달. 예시(RAM 32 GB 는 주황):
+
+   <img src="docs/img/compat_check.png" width="360">
 2. **GUI 실행:** `<ISAAC>\isaac-sim.bat`
-   - 첫 실행은 **셰이더 캐시 때문에 5~10분** 걸린다. 창이 멈춘 것처럼 보여도 기다린다.
+   - 첫 실행은 **셰이더 캐시 때문에 2~10분** 걸린다. 창이 멈춘 것처럼 보여도 기다린다.
+     콘솔 마지막에 `Isaac Sim Full App is loaded.` · `app ready` 가 나오면 다 뜬 것이다.
+   - 그 전에 나오는 `[Warning]` 줄(`omniclient ... empty URL`, `fabric ... version incompatibility`,
+     `mdl_list_cache is not complete`)은 무시해도 된다.
    - Omniverse 로그인을 요구하면 로그인한다.
 3. **✅ 확인:** Isaac Sim 창이 뜨고 빈 스테이지가 보이면 닫는다. 그리고 PowerShell 에서:
    ```powershell
@@ -149,7 +155,7 @@ python tools\analyze_demo.py
 $env:PYTHONIOENCODING = "utf-8"                              # 콘솔 한글 깨짐 방지
 <ISAAC>\python.bat sim_isaac\probe_excavator.py              # 6-1
 <ISAAC>\python.bat sim_isaac\probe_sensors.py                # 6-2
-<ISAAC>\python.bat sim_isaac\view_demo.py --slow 2           # 6-3 (GUI)
+<ISAAC>\python.bat sim_isaac\view_demo.py --slow 2 --loops 3 # 6-3 (GUI)
 <ISAAC>\python.bat sim_isaac\scene_bringup.py                # 6-4 (GUI)
 ```
 
@@ -157,7 +163,7 @@ $env:PYTHONIOENCODING = "utf-8"                              # 콘솔 한글 깨
 |---|---|
 | 6-1 | `ARM_DOF_INDEX = [5, 6, 7, 0]` · `interface.ARM_DOF_INDEX 와 일치` · 관절 4개 모두 `OK` |
 | 6-2 | `IMU 생성 성공` · `\|a\|≈9.8 m/s^2` · `gravity_ok=True` (기울기 ≈7° 는 정상 — base 를 고정하지 않은 자세) |
-| 6-3 | `관절 추종오차 평균 0.0082 최대 0.0197 rad` · `FK vs 시뮬 최대 0.0003 m`. GUI 에서 **팔이 처지지 않는지** 눈으로 |
+| 6-3 | `관절 추종오차 평균 0.0082 최대 0.0197 rad` · `FK vs 시뮬 최대 0.0003 m`. GUI 에서 노란 굴착기가 밝게 보이고, ep_0044 를 3번 재생하는 동안 **팔이 처지지 않는지** 눈으로. 재생이 끝나도 창은 남는다 — 닫으면 종료 |
 | 6-4 | `[RGB-D] rgb=(480, 848, 3) ... 유효커버리지` 가 0% 가 아니고 마지막에 `✅ 센서 로드 확인` |
 
 창 없이 숫자만 보려면 6-3, 6-4 에 `--headless` 를 붙인다.
@@ -174,18 +180,40 @@ $env:PYTHONIOENCODING = "utf-8"                              # 콘솔 한글 깨
 <ISAAC>\python.bat sim_isaac\collect_boulder_demo.py               # 균일 brick
 <ISAAC>\python.bat sim_isaac\collect_boulder_demo.py --randomize   # 크기·질량 랜덤 분포
 ```
+창이 뜨고 brick 더미가 가라앉으면(30초~1분) 아래 화면이 된다. 오른쪽 위에
+**`Excavator Teleop` 패널**(녹화 상태 + 버튼 + 키 안내)이 따로 뜬다. 안 보이면 메뉴 `Window` 에서 찾는다.
+
+<img src="docs/img/brick_demo.png" width="640">
+
+**키는 Isaac 창에 포커스가 있어야 먹는다.** 먼저 뷰포트(3D 화면)를 마우스로 한 번 클릭한다.
+관절 키는 **누르고 있는 동안** 움직인다.
+
 | 키 | 동작 |
 |---|---|
-| `Q` / `E` | boom ↓ / ↑ |
+| `Q` / `E` | boom 내림 / 올림 |
 | `W` / `S` | stick + / − |
-| `A` / `D` | bucket − / + |
-| `U` / `O` | cab 선회 + / − |
-| `SPACE` | 팔 정지 |
-| `R` | 녹화 시작 → 다시 `R` 로 정지 + 자동 저장 `demos\boulder_<시각>.npz` |
-| `B` | 더미 리셋 (다음 에피소드) |
-| `X` | 마지막 저장 삭제 |
+| `D` / `A` | bucket 말기 / 펴기 |
+| `U` / `O` | cab 좌 / 우 선회 |
+| `SPACE` | **누르고 있는 동안** 팔 정지 (녹화와 무관) |
+| `R` | **한 번** 누르면 녹화 시작, 다시 **한 번** 누르면 정지 + 자동 저장 |
+| `B` | 더미 원위치 리셋 = 새 에피소드 (녹화 중에는 안 먹는다) |
+| `X` | 방금 저장한 파일 삭제 (실수 취소) |
 
-흐름: 더미 쪽에서 퍼기 → `U/O` 로 드롭존(초록 원, 울타리)으로 선회 → 위에서 붓기. 성과 = 배달 수.
+`R`·`B`·`X` 는 패널 버튼으로 눌러도 같다. **연타하지 않는다** — `R` 은 누를 때마다
+시작/정지가 번갈아 걸리고, 0.3초 미만 녹화는 저장하지 않는다.
+
+**에피소드 하나 = 이 순서:**
+1. (두 번째부터) `B` → 더미 리셋, 패널이 `○ 대기` 인지 본다
+2. `R` 한 번 → 패널이 `● 녹화 중  0.0 s` 로 바뀌고 초가 올라간다
+3. 더미 쪽에서 퍼기(`Q`·`D`) → 들기(`E`) → `U`/`O` 로 드롭존(초록 원, 울타리)으로 선회 → 펴서 붓기(`A`)
+4. `R` 한 번 → 콘솔에 `■ 저장 boulder_<시각>.npz (… step) 배달 N · 담김 최대 M` , 패널 `마지막 저장:` 갱신
+5. 확인 (exc_core 환경, 저장소 루트):
+   ```powershell
+   python -c "import numpy as np,glob; f=sorted(glob.glob('demos/boulder_*.npz'))[-1]; d=np.load(f); print(f, d['acts'].shape, d['obs'].shape, 'delivered', d['delivered'])"
+   ```
+   → `(T, 4) (T, 22) delivered N` 이면 ep_0044 와 같은 포맷으로 저장된 것이다.
+
+성과 = 배달 수. 저장 위치는 `demos\` (git 에는 안 올라간다 — `.gitignore`).
 - 느리다 → `--n 250` (brick 개수 줄이기)
 - brick 이 튄다 → `--pack 1.3`
 - 노브 전체 → `sim_isaac\collect_boulder_demo.py` 상단 docstring

@@ -20,6 +20,9 @@ base 는 고정한다(재생·검증과 같은 지그). 저장 포맷은 **ep_00
   팔:   Q/E boom↓↑   W/S stick+-   A/D bucket-+   U/O cab+-   SPACE 팔정지
   R: 녹화 시작 → 다시 R: 정지 **+ 자동 저장**(demos/boulder_<시각>.npz) + 담긴 돌 수 보고
   B: 돌더미 원위치로 리셋(다음 에피소드)      X: 마지막 저장 파일 삭제(실수 취소)
+  R·B·X 는 한 번만 톡 누른다(연타하면 시작·정지가 번갈아 걸린다). 같은 버튼과 녹화 상태
+  (● 녹화 중 / ○ 대기)가 GUI 의 'Excavator Teleop' 패널에도 있다.
+  키가 안 먹으면 뷰포트를 한 번 클릭해 Isaac 창에 포커스를 준다.
 
 저장 포맷 (ep_0044 호환)
   acts (T,4)  명령 관절각 [boom,stick,bucket,cab] @10Hz
@@ -217,6 +220,39 @@ def add_drop_zone(stage, x, y, radius, wall_h=0.8, n_seg=48, path="/World/DropZo
         xf.AddOrientOp().Set(Gf.Quatf(math.cos(yaw / 2), Gf.Vec3f(0, 0, math.sin(yaw / 2))))
         xf.AddScaleOp().Set(Gf.Vec3f(chord * 0.6, 0.03, float(wall_h) / 2))  # 접선길이·두께·높이
         UsdPhysics.CollisionAPI.Apply(panel.GetPrim())   # RigidBody 없음 = 정적 벽
+
+
+def make_panel(pending):
+    """GUI 조작 패널: 키 안내 + 녹화 상태 + 버튼. 버튼은 키와 같은 명령을 pending 에 넣는다.
+    콘솔을 안 봐도 녹화 중인지 알 수 있게 하려는 것. 실패하면 None (콘솔 HUD 만 쓴다).
+    반환값 update(status, detail) 로 표시를 갱신한다."""
+    try:
+        import omni.ui as ui
+    except Exception as ex:
+        print(f"  조작 패널 생성 실패(무시): {type(ex).__name__}: {ex}")
+        return None
+    win = ui.Window("Excavator Teleop", width=340, height=430)
+    labels = {}
+    with win.frame:
+        with ui.VStack(spacing=6):
+            labels["status"] = ui.Label("○ 대기 (R = 녹화 시작)", height=28,
+                                        style={"font_size": 20})
+            labels["detail"] = ui.Label("", height=40, word_wrap=True)
+            ui.Button("R  녹화 시작 / 정지+저장", height=34, clicked_fn=lambda: pending.append("R"))
+            ui.Button("B  돌더미 리셋 (새 에피소드)", height=30, clicked_fn=lambda: pending.append("B"))
+            ui.Button("X  마지막 저장 삭제", height=30, clicked_fn=lambda: pending.append("X"))
+            ui.Label("키를 누르고 있는 동안 관절이 움직인다\n"
+                     "(키가 안 먹으면 뷰포트를 한 번 클릭)\n\n"
+                     "Q / E   boom 내림 / 올림\n"
+                     "W / S   stick + / -\n"
+                     "D / A   bucket 말기 / 펴기\n"
+                     "U / O   cab 좌 / 우 선회\n"
+                     "SPACE   누르는 동안 팔 정지", word_wrap=True)
+
+    def update(status, detail):
+        labels["status"].text = status
+        labels["detail"].text = detail
+    return update
 
 
 def set_start_view(pile_xy, drop_xy, axis_xy, back=7.5, up=9.5):
@@ -556,6 +592,25 @@ def main() -> int:
     def down(name):
         return inp.get_keyboard_value(kbd, getattr(carb.input.KeyboardInput, name)) > 0.5
 
+    # R/B/X 는 '한 번 누름' 이벤트로 받는다. 매 스텝 폴링하면 brick 이 많아 sim 이 느릴 때
+    # 짧게 톡 친 키를 놓친다. 이벤트 구독이 안 되면 폴링 엣지 검출로 물러난다.
+    pending = []                                        # 처리 대기 명령: "R" | "B" | "X"
+
+    def _on_key(e, *_):
+        if e.type == carb.input.KeyboardEventType.KEY_PRESS:
+            for n in ("R", "B", "X"):
+                if e.input == getattr(carb.input.KeyboardInput, n):
+                    pending.append(n)
+        return True
+
+    kbd_sub = None
+    try:
+        kbd_sub = inp.subscribe_to_keyboard_events(kbd, _on_key)
+    except Exception as ex:
+        print(f"  키 이벤트 구독 실패 → 폴링으로 대체: {type(ex).__name__}: {ex}")
+
+    panel = make_panel(pending) if not args.headless else None
+
     banner("데모 수집 — 파일에서 퍼서 → 스윙(cab) → 초록 드롭존에 붓기")
     print("  팔:   Q/E boom↓↑   W/S stick+-   A/D bucket-+   U/O cab+-   SPACE 팔정지")
     print("  R: 녹화 시작 → R: 정지+저장    B: 돌더미 리셋    X: 마지막 저장 삭제")
@@ -629,26 +684,29 @@ def main() -> int:
 
         q_now = np.asarray(robot.get_joint_positions()).ravel()[arm]
 
-        # R: 녹화 토글
-        r_now = down("R")
-        if r_now and not prev["R"]:
-            start_rec() if not rec["on"] else stop_and_save(q_now)
-        prev["R"] = r_now
-        # B: 더미 리셋 (녹화 중이 아닐 때만)
-        b_now = down("B")
-        if b_now and not prev["B"] and not rec["on"]:
-            respawn()
-        prev["B"] = b_now
-        # X: 마지막 저장 삭제
-        x_now = down("X")
-        if x_now and not prev["X"] and last_saved["path"] is not None:
-            try:
-                last_saved["path"].unlink()
-                print(f"\n  🗑 삭제 {last_saved['path'].name}")
-                last_saved["path"] = None
-            except Exception as ex:
-                print(f"  삭제 실패: {ex}")
-        prev["X"] = x_now
+        # 단발 명령 수집: 이벤트(키·패널 버튼) 또는 폴링 엣지
+        if kbd_sub is None:
+            for n in ("R", "B", "X"):
+                now = down(n)
+                if now and not prev[n]:
+                    pending.append(n)
+                prev[n] = now
+        cmds, pending[:] = list(pending), []
+        for c in cmds:
+            if c == "R":                                  # 녹화 토글
+                start_rec() if not rec["on"] else stop_and_save(q_now)
+            elif c == "B":                                # 더미 리셋 (녹화 중엔 무시)
+                if rec["on"]:
+                    print("\n  녹화 중에는 리셋 안 함 — R 로 먼저 정지")
+                else:
+                    respawn()
+            elif c == "X" and last_saved["path"] is not None:   # 마지막 저장 삭제
+                try:
+                    last_saved["path"].unlink()
+                    print(f"\n  🗑 삭제 {last_saved['path'].name}")
+                    last_saved["path"] = None
+                except Exception as ex:
+                    print(f"  삭제 실패: {ex}")
 
         # 녹화 프레임(10Hz): acts + obs(v1 레이아웃) 채워 넣기
         if rec["on"] and (step - rec["last"]) >= rec_every:
@@ -679,6 +737,11 @@ def main() -> int:
             cap_live = count_captured(q_now, pos_live)
             deliv_live = count_delivered(pos_live)
             state = f"●REC {len(rec['acts'])}f" if rec["on"] else "정지"
+            if panel is not None:
+                saved = last_saved["path"].name if last_saved["path"] is not None else "-"
+                panel(f"● 녹화 중  {len(rec['acts']) / I.CONTROL_HZ:5.1f} s" if rec["on"]
+                      else "○ 대기 (R = 녹화 시작)",
+                      f"담김 {cap_live}  ·  배달 {deliv_live}/{args.n}\n마지막 저장: {saved}")
             print(f"  [{state}] boom{arm_tgt[0]:+.2f} stick{arm_tgt[1]:+.2f} "
                   f"bkt{arm_tgt[2]:+.2f} cab{np.degrees(arm_tgt[3]):+5.0f}°   "
                   f"담김 {cap_live} · 배달 {deliv_live}/{args.n}")

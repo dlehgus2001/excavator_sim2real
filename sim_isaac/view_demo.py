@@ -37,6 +37,7 @@ parser.add_argument("--stiffness", type=float, default=None,
                     help="드라이브 강성 (rad 기준). 기본 interface.DRIVE_STIFFNESS")
 parser.add_argument("--damping", type=float, default=None,
                     help="드라이브 감쇠 (rad 기준). 생략하면 강성비의 sqrt 로 스케일")
+parser.add_argument("--light", type=float, default=2000.0, help="돔 라이트 세기")
 args = parser.parse_args()
 
 from isaacsim import SimulationApp                                    # noqa: E402
@@ -45,9 +46,9 @@ simulation_app = SimulationApp({"headless": args.headless})
 
 import numpy as np                                                    # noqa: E402
 
-from _bootstrap import (ROOT, USD_PATH, align_base_z, banner,        # noqa: E402
-                        get_stage, load_api, pin_base_to_world,
-                        set_arm_drive_gains)
+from _bootstrap import (ROOT, USD_PATH, _try, add_dome_light,        # noqa: E402
+                        align_base_z, banner, get_stage, load_api,
+                        pin_base_to_world, set_arm_drive_gains)
 
 from excavator_core import interface as I                             # noqa: E402
 from excavator_core import kinematics as K                            # noqa: E402
@@ -81,6 +82,7 @@ def main() -> int:
                          physics_dt=1.0 / I.PHYSICS_HZ,
                          rendering_dt=1.0 / I.PHYSICS_HZ)
     world.scene.add_default_ground_plane()
+    add_dome_light(get_stage(), intensity=args.light)   # 없으면 GUI 에서 기체가 거의 안 보인다
 
     prim_path = "/World/excavator"
     api["add_reference_to_stage"](usd_path=str(USD_PATH), prim_path=prim_path)
@@ -122,6 +124,16 @@ def main() -> int:
         print("  base_link 프림 조회 실패 — USD 기본값 사용")
     geom = K.geom_from_scene(base_p)
     print(f"  base_link 월드 위치 {np.round(base_p, 4)}  -> geom.base_z={geom.base_z:.4f}")
+
+    if not args.headless:
+        # 뷰 카메라: 기체 왼쪽 뒤 위에서 팔 작업영역(전방 ~5 m)을 본다
+        try:
+            sc, _ = _try([("isaacsim.core.utils.viewports", "set_camera_view"),
+                          ("omni.isaac.core.utils.viewports", "set_camera_view")])
+            sc(eye=base_p + np.array([-6.0, -11.0, 7.0]),
+               target=base_p + np.array([4.0, 0.0, 0.5]))
+        except Exception as ex:
+            print(f"  뷰 카메라 설정 실패(무시): {type(ex).__name__}: {ex}")
 
     repeat = int(round(I.ACTION_REPEAT * max(1.0, args.slow)))
     q_full = np.asarray(robot.get_joint_positions()).ravel().copy()
