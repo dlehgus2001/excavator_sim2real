@@ -190,19 +190,42 @@ GRID_ORIGIN_XY = np.array([1.0, -3.0])                   # 격자 (0,0) 셀의 w
 #   → [TODO] 연구실 실물 데이터시트로 최대거리 등을 교정.
 LIDAR_CHANNELS: int = 128
 LIDAR_VFOV_DEG: tuple[float, float] = (-22.5, 22.5)
-LIDAR_H_RES: int = 1024
-LIDAR_HZ: float = 10.0
+# [SPEC] 동작 모드(수평 해상도 × 회전 Hz). OS1 이 지원하는 조합만: 512·1024·2048 ×10 Hz,
+#   512·1024 ×20 Hz. 실물 설정에 맞춰 바꾼다. 점 수 ≈ 128 × 해상도 (512 → 약 2.8만/회전).
+LIDAR_MODES: tuple[tuple[int, int], ...] = ((512, 10), (1024, 10), (2048, 10), (512, 20), (1024, 20))
+LIDAR_H_RES: int = 512
+LIDAR_HZ: int = 10
 LIDAR_RANGE_M: tuple[float, float] = (0.5, 90.0)    # (최소 [SPEC], 최대 [TODO] SR 실값)
-# [SIM] Isaac Sim 6.2.0 에 OS1 SR 전용 프로파일은 없다 → 가장 가까운 128ch 프로파일을 쓰고
-#   거리는 LIDAR_RANGE_M 으로 클리핑한다.
-LIDAR_ISAAC_VARIANT: str = "OS1_REV7_128ch10hz1024res"
-# [TODO] 장착 위치 — cab 프레임(cab 회전축 원점, cab 과 같이 돈다), 운전실 위 좌전방 마스트.
-#   v1 교훈: 외부 고정 센서는 팔이 가려 centroid 가 +3 m 빗나갔다 → cab 위에 단다.
+
+
+def lidar_isaac_variant(h_res: int = LIDAR_H_RES, hz: int = LIDAR_HZ) -> str:
+    """[SIM] Isaac 6.2.0 Ouster 프로파일 이름. OS1 SR 전용 프로파일은 없다 → 같은 128ch
+    OS1 Rev7 프로파일을 쓰고 거리는 LIDAR_RANGE_M 으로 클리핑한다."""
+    if (int(h_res), int(hz)) not in LIDAR_MODES:
+        raise ValueError(f"OS1 에 없는 모드 {h_res}×{hz}Hz — 가능: {LIDAR_MODES}")
+    return f"OS1_REV7_128ch{int(hz)}hz{int(h_res)}res"
+
+
+LIDAR_ISAAC_VARIANT: str = lidar_isaac_variant()
+# [SIM] 장착 방식 — "front"(기본) | "cab".
+# front: 기체 정면 고정 삼각대. 파일·드롭존 대칭축(cab 축 기준 +x) 위, 두 구역보다 멀리서
+#   기체를 마주 본다(사용자 결정 2026-10-20). (x, y, h): x·y = cab 회전축 기준 base 프레임
+#   수평 위치, h = 지면 위 높이 (m). 숙임 10° 면 수직 FOV −32.5~+12.5° 라 지면은 센서 앞
+#   4.7 m 부터, 기체 쪽은 높이 ~5.7 m 까지 본다.
+#   ⚠️ v1 교훈: 고정 외부 센서는 굴착 중 팔이 더미를 가린다(centroid +3 m) — 검출은 팔이
+#   비킨 순간(스윙·하역 중)의 scan 으로 갱신되게 지도에 누적한다. [TODO] 실험장 배치로 확정.
+LIDAR_MOUNT: str = "front"
+LIDAR_MOUNT_FRONT: tuple[float, float, float] = (12.0, 0.0, 3.0)
+LIDAR_FRONT_PITCH_DEG: float = 10.0
+# cab: cab 프레임(cab 과 같이 돈다), 운전실 위 좌전방 마스트. [TODO]
 LIDAR_MOUNT_CAB: tuple[float, float, float] = (1.0, 0.9, 3.1)
-# [SIM] 앞으로 숙이는 각(도). 수평 장착이면 수직 FOV ±22.5° 때문에 높이 4.7 m 에서 지면이
-#   11.9 m 밖에서야 보여 r≈4.5 m 의 파일이 안 보인다(2026-10-20 6.2.0 실측). 40° 면
+# [SIM] cab 장착 시 앞으로 숙이는 각(도). 수평 장착이면 수직 FOV ±22.5° 때문에 높이 4.7 m 에서
+#   지면이 11.9 m 밖에서야 보여 r≈4.5 m 의 파일이 안 보인다(2026-10-20 6.2.0 실측). 40° 면
 #   전방 지면 ≈2.4~15 m 를 본다. [TODO] 실기 마운트 설계 시 확정.
 LIDAR_PITCH_DEG: float = 40.0
+# [SIM] GUI 점군 표시 상한(점) · 표시 거리(m). **표시만** 줄인다 — 검출은 전체 점을 쓴다.
+LIDAR_SHOW_MAX_POINTS: int = 8000
+LIDAR_SHOW_RANGE_M: float = 25.0
 
 # [SIM] 기체 자기 몸 박스 — LiDAR self-filter. 6.2.0 USD 링크 bbox 실측(2026-10-20) + 여유 0.2 m.
 #   (중심 xyz, 반치수 xyz). 하부(섀시+바퀴)는 base_link 프레임, 상부(운전실·카운터웨이트)는

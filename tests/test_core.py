@@ -324,6 +324,24 @@ def test_lidar_pose_follows_cab():
     assert np.allclose(p90 - LD.cab_origin(g), [-m[1], m[0], m[2]], atol=1e-9)
 
 
+def test_lidar_fixed_front_faces_machine():
+    g = K.GEOM_V1
+    co = LD.cab_origin(g)
+    p, r = LD.lidar_pose_fixed(g)
+    m = np.array(I.LIDAR_MOUNT_FRONT)
+    assert np.allclose(p, [co[0] + m[0], co[1] + m[1], m[2]]), "x·y 는 cab 축 기준, z 는 지면 위 높이"
+    fwd = r[:, 0]                                 # 센서 전방 = 열 0
+    to_axis = (co - p)[:2] / np.linalg.norm((co - p)[:2])
+    assert np.allclose(fwd[:2] / np.linalg.norm(fwd[:2]), to_axis, atol=1e-9), "기체를 마주 봐야 한다"
+    assert np.isclose(np.degrees(np.arcsin(-fwd[2])), I.LIDAR_FRONT_PITCH_DEG), "숙임 각"
+    assert I.lidar_isaac_variant(512, 10) == "OS1_REV7_128ch10hz512res"
+    try:
+        I.lidar_isaac_variant(2048, 20)           # OS1 에 없는 모드
+        raise AssertionError("없는 모드는 거부해야 한다")
+    except ValueError:
+        pass
+
+
 def test_lidar_body_filter_removes_machine_only():
     g = K.GEOM_V1
     co = LD.cab_origin(g)

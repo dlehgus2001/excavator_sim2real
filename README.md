@@ -17,7 +17,7 @@ brick(boulder) 상호작용 · 관절 각도 센싱 · 3D LiDAR(Ouster OS1) pile
    ```powershell
    conda create -n exc_core python=3.12 numpy pytest -y
    conda activate exc_core
-   python -m pytest tests -q        # 23 passed
+   python -m pytest tests -q        # 24 passed
    ```
 5. Isaac 검증
    ```powershell
@@ -25,7 +25,8 @@ brick(boulder) 상호작용 · 관절 각도 센싱 · 3D LiDAR(Ouster OS1) pile
    C:\isaacsim\python.bat sim_isaac\scene_bringup.py      # ✅ 센서 로드 확인
    ```
 6. brick 데모: `C:\isaacsim\python.bat sim_isaac\collect_boulder_demo.py --randomize`
-7. LiDAR: `C:\isaacsim\python.bat sim_isaac\collect_boulder_demo.py --lidar` (Ouster OS1 점군 + pile 검출)
+7. LiDAR: `C:\isaacsim\python.bat sim_isaac\collect_boulder_demo.py --lidar` (Ouster OS1 점군 + pile 검출,
+   기체 정면 고정. 스캔 모드·표시 점 수는 `--lidar-res`·`--lidar-show`)
 
 요구 사양: Windows 11 · RTX GPU VRAM 16 GB+ · RAM 32 GB+ · SSD 여유 50 GB+
 

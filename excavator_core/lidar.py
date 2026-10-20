@@ -12,8 +12,9 @@ import 하지 않는다(골든 룰). 점군은 `sensors.LidarScan`(world 프레�
     ── gridmap.heightmap ──▶ cab 축 중심 높이격자(셀당 최대 z) + 1칸 메우기(듬성한 점 잇기)
     ── gridmap.detect_pile ──▶ Pile(중심 xy, 최고점, r, θ)
 
-센서 자세는 FK 로 안다: cab 회전축 원점 + Rz(q_cab)·LIDAR_MOUNT_CAB, 그리고
-LIDAR_PITCH_DEG 만큼 앞으로 숙임. 실기는 같은 값을 마운트 실측으로 채운다.
+센서 자세: 기본은 기체 정면 고정(`lidar_pose_fixed`, LIDAR_MOUNT_FRONT — 기체를 마주 봄),
+또는 cab 장착(`lidar_pose`, cab 회전축 원점 + Rz(q_cab)·LIDAR_MOUNT_CAB, LIDAR_PITCH_DEG
+앞숙임). 실기는 같은 값을 마운트 실측으로 채운다. 어느 쪽이든 self-filter 는 FK 로 한다.
 """
 
 from __future__ import annotations
@@ -25,8 +26,8 @@ import numpy as np
 from . import gridmap as G
 from .interface import (BODY_BOX_BASE, BODY_BOX_CAB, LIDAR_ARM_FILTER_R_M,
                         LIDAR_BUCKET_FILTER_R_M, LIDAR_GRID_EXTENT_M,
-                        LIDAR_GRID_FILL_ITERS, LIDAR_GRID_RES_M, LIDAR_MOUNT_CAB,
-                        LIDAR_PITCH_DEG, LIDAR_RANGE_M)
+                        LIDAR_FRONT_PITCH_DEG, LIDAR_GRID_FILL_ITERS, LIDAR_GRID_RES_M,
+                        LIDAR_MOUNT_CAB, LIDAR_MOUNT_FRONT, LIDAR_PITCH_DEG, LIDAR_RANGE_M)
 from .kinematics import ArmGeometry, arm_joint_positions
 from .sensors import LidarScan
 
@@ -53,6 +54,19 @@ def lidar_pose(q_cab: float, geom: ArmGeometry, base_yaw: float = 0.0,
     rot_cab = _rz(base_yaw + q_cab)
     pos = cab_origin(geom) + rot_cab @ np.asarray(mount, dtype=np.float64)
     return pos, rot_cab @ _ry(np.radians(pitch_deg))
+
+
+def lidar_pose_fixed(geom: ArmGeometry, base_yaw: float = 0.0, mount=LIDAR_MOUNT_FRONT,
+                     pitch_deg: float = LIDAR_FRONT_PITCH_DEG, ground_z: float = 0.0):
+    """기체 밖 고정 센서(삼각대)의 world 위치·자세. mount=(x, y, h): x·y 는 cab 회전축 기준
+    base 프레임 수평 위치, h 는 **지면 위 높이**. 센서 전방(x)은 수평으로 cab 회전축을 향하고
+    pitch_deg>0 이면 아래로 숙는다."""
+    axis = cab_origin(geom)
+    m = np.asarray(mount, dtype=np.float64)
+    pos = axis + _rz(base_yaw) @ np.array([m[0], m[1], 0.0])
+    pos[2] = ground_z + m[2]
+    yaw = np.arctan2(axis[1] - pos[1], axis[0] - pos[0])
+    return pos, _rz(yaw) @ _ry(np.radians(pitch_deg))
 
 
 def clip_range(pts, sensor_pos, near: float = LIDAR_RANGE_M[0],

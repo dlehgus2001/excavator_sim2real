@@ -102,23 +102,42 @@ class D435ifSim:
         return RgbdFrame(rgb=rgb, depth=depth, hfov_deg=h, vfov_deg=v, t=t)
 
 
+def _rot_to_quat_wxyz(R):
+    """회전행렬 → 단위 쿼터니언 (w, x, y, z). 가장 큰 성분으로 나눠 180° 회전에도 안정."""
+    tr = R[0, 0] + R[1, 1] + R[2, 2]
+    if tr > 0:
+        s = 2.0 * np.sqrt(1.0 + tr)
+        q = (s / 4, (R[2, 1] - R[1, 2]) / s, (R[0, 2] - R[2, 0]) / s, (R[1, 0] - R[0, 1]) / s)
+    elif R[0, 0] > R[1, 1] and R[0, 0] > R[2, 2]:
+        s = 2.0 * np.sqrt(1.0 + R[0, 0] - R[1, 1] - R[2, 2])
+        q = ((R[2, 1] - R[1, 2]) / s, s / 4, (R[0, 1] + R[1, 0]) / s, (R[0, 2] + R[2, 0]) / s)
+    elif R[1, 1] > R[2, 2]:
+        s = 2.0 * np.sqrt(1.0 + R[1, 1] - R[0, 0] - R[2, 2])
+        q = ((R[0, 2] - R[2, 0]) / s, (R[0, 1] + R[1, 0]) / s, s / 4, (R[1, 2] + R[2, 1]) / s)
+    else:
+        s = 2.0 * np.sqrt(1.0 + R[2, 2] - R[0, 0] - R[1, 1])
+        q = ((R[1, 0] - R[0, 1]) / s, (R[0, 2] + R[2, 0]) / s, (R[1, 2] + R[2, 1]) / s, s / 4)
+    return tuple(float(v) for v in q)
+
+
 class OusterSim:
-    """Ouster OS1 128ch RTX LiDAR 를 cab 에 달아 LidarScan(world 점군)으로 읽는다.
+    """Ouster OS1 128ch RTX LiDAR 를 달아 LidarScan(world 점군)으로 읽는다.
 
     Isaac 6.2.0 (2026-10-20 실측):
       isaacsim.sensors.experimental.rtx.{Lidar, LidarSensor, parse_generic_model_output_data}
-      Lidar.create(path, config="OS1", variant=I.LIDAR_ISAAC_VARIANT) — OS1 SR 전용 프로파일은
-      없어 128ch 프로파일을 쓰고 거리는 core(lidar.clip_range)에서 LIDAR_RANGE_M 으로 자른다.
-      출력은 CARTESIAN·WORLD 로 받아 world 점군 그대로 쓴다. 센서 에셋은 Isaac 온라인
-      에셋 서버에서 받는다(인터넷 필요).
-    - prim_path 를 **cab 링크 하위**로 주면 cab 과 같이 돈다. 생성은 world.reset() 전.
+      Lidar.create(path, config="OS1", variant=I.lidar_isaac_variant(res, hz)) — OS1 SR 전용
+      프로파일은 없어 128ch 프로파일을 쓰고 거리는 core(lidar.clip_range)에서 LIDAR_RANGE_M
+      으로 자른다. 출력은 CARTESIAN·WORLD 로 받아 world 점군 그대로 쓴다. 센서 에셋은 Isaac
+      온라인 에셋 서버에서 받는다(인터넷 필요).
+    - translation·rot 는 **부모 프림 기준** 위치 (3,)·회전행렬 (3,3). 부모가 cab 링크면 cab 과
+      같이 돌고, /World 아래면 고정 센서다. 생성은 world.reset() 전.
     - draw=True 면 show() 로 뷰포트에 점군을 그린다(GUI).
     - ⚠️ 내장 `draw-point-cloud` writer 는 쓰지 않는다. `doTransform=True` 로 등록돼 점에 센서
       자세를 곱하는데, WORLD 출력 점에 또 곱해져 지면이 기울어진 벽처럼 그려졌다(10-20 GUI).
       대신 검출이 실제로 쓰는 world 점을 debug_draw 로 직접 그린다 — 보이는 것 = 계산하는 것.
     """
 
-    def __init__(self, prim_path, mount=I.LIDAR_MOUNT_CAB, pitch_deg=I.LIDAR_PITCH_DEG,
+    def __init__(self, prim_path, translation, rot, variant=I.LIDAR_ISAAC_VARIANT,
                  draw=False, point_size=3.0):
         from isaacsim.core.experimental.utils.app import enable_extension
         enable_extension("isaacsim.sensors.rtx.nodes")         # GMO annotator 노드
@@ -126,14 +145,15 @@ class OusterSim:
                                                        parse_generic_model_output_data)
         self._parse = parse_generic_model_output_data
         self.prim_path = prim_path
+        self.variant = variant
         self.point_size = float(point_size)                    # 픽셀
         self._draw = None
         self.lidar = Lidar.create(
-            prim_path, config="OS1", variant=I.LIDAR_ISAAC_VARIANT,
-            translations=np.array([list(map(float, mount))]),
+            prim_path, config="OS1", variant=variant,
+            translations=np.array([list(map(float, translation))]),
             attributes={"omni:sensor:Core:elementsCoordsType": "CARTESIAN",
                         "omni:sensor:Core:outputFrameOfReference": "WORLD"})
-        self._set_local_pitch(prim_path, pitch_deg)
+        self._set_local_rot(prim_path, rot)
         self.sensor = LidarSensor(self.lidar, annotators=["generic-model-output"])
         if draw:
             try:
@@ -143,31 +163,35 @@ class OusterSim:
             except Exception as ex:                          # 표시 실패해도 검출은 돈다
                 print(f"  점군 표시 실패(무시): {type(ex).__name__}: {ex}")
 
-    def show(self, kept, removed=None, max_removed=20000):
+    def show(self, kept, removed=None, sensor_pos=None, max_points=I.LIDAR_SHOW_MAX_POINTS,
+             max_range_m=I.LIDAR_SHOW_RANGE_M):
         """world 점군을 뷰포트에 다시 그린다. kept=검출에 쓰는 점(자홍), removed=몸·팔로
-        걸러낸 점(회색, 많으면 솎음). draw=False 면 아무것도 안 한다."""
+        걸러낸 점(회색). **표시만 줄인다**: sensor_pos 에서 max_range_m 밖은 안 그리고, 둘을
+        합쳐 max_points 가 넘으면 같은 비율로 솎는다. draw=False 면 아무것도 안 한다."""
         if self._draw is None:
             return
+        sets = [np.empty((0, 3)) if p is None else np.asarray(p, dtype=np.float64)
+                for p in (kept, removed)]
+        if sensor_pos is not None and max_range_m:
+            sp = np.asarray(sensor_pos, dtype=np.float64)
+            sets = [p[np.linalg.norm(p - sp, axis=1) <= max_range_m] for p in sets]
+        total = sum(len(p) for p in sets)
+        step = max(1, int(np.ceil(total / max_points))) if max_points else 1
         self._draw.clear_points()
-        if removed is not None and len(removed):
-            if len(removed) > max_removed:
-                removed = removed[::int(np.ceil(len(removed) / max_removed))]
-            n = len(removed)
-            self._draw.draw_points([tuple(p) for p in removed.tolist()],
-                                   [(0.55, 0.55, 0.6, 1.0)] * n, [self.point_size] * n)
-        if kept is not None and len(kept):
-            n = len(kept)
-            self._draw.draw_points([tuple(p) for p in kept.tolist()],
-                                   [(1.0, 0.1, 0.9, 1.0)] * n, [self.point_size] * n)
+        for pts, color in zip(sets, [(1.0, 0.1, 0.9, 1.0), (0.55, 0.55, 0.6, 1.0)]):
+            pts = pts[::step]
+            if len(pts):
+                n = len(pts)
+                self._draw.draw_points([tuple(p) for p in pts.tolist()],
+                                       [color] * n, [self.point_size] * n)
 
     @staticmethod
-    def _set_local_pitch(prim_path, pitch_deg):
-        """에셋 루트(prim_path)의 로컬 회전을 y축 pitch 로. 앞(+x)이 아래로 숙는다."""
+    def _set_local_rot(prim_path, rot):
+        """에셋 루트(prim_path)의 로컬 회전을 회전행렬 rot (열 = 센서 x/y/z 축) 로."""
         import omni.usd
         from pxr import Gf, UsdGeom
         prim = omni.usd.get_context().get_stage().GetPrimAtPath(prim_path)
-        half = np.radians(pitch_deg) / 2.0
-        q = (float(np.cos(half)), 0.0, float(np.sin(half)), 0.0)
+        q = _rot_to_quat_wxyz(np.asarray(rot, dtype=np.float64))
         for op in UsdGeom.Xformable(prim).GetOrderedXformOps():
             if op.GetOpType() == UsdGeom.XformOp.TypeOrient:
                 qt = Gf.Quatd if op.GetPrecision() == UsdGeom.XformOp.PrecisionDouble else Gf.Quatf

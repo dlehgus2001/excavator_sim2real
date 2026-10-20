@@ -141,7 +141,7 @@ python -m pytest tests -q
 python tools\analyze_demo.py
 ```
 **✅ 확인:**
-- `23 passed`
+- `24 passed`
 - `[FK 검증]  잔차 평균 2.71e-06 m`
 
 `exc_core` 는 numpy 전용으로 유지한다 (실기 Jetson 대역이자 골든 룰 강제 장치).
@@ -226,20 +226,32 @@ $env:PYTHONIOENCODING = "utf-8"                              # 콘솔 한글 깨
 <ISAAC>\python.bat sim_isaac\collect_boulder_demo.py --lidar              # GUI
 ```
 - 센서 에셋을 Isaac 온라인 에셋 서버에서 받는다 → **인터넷 연결 필요.**
-- **✅ headless 확인:** cab 을 4초 훑은 뒤 마지막 줄들이 대략
-  `LiDAR 57xxx점 (몸·팔 제거 후 4xxxx, 지도 9xxx칸·60scan) | 파일 (4.3,-3.1) h 1.5 m … 오차 0.2~0.3 m`
+- **센서 위치:** 기본은 **기체 정면의 고정 삼각대**(회색 기둥). 더미(world 4,−3)와 드롭존(4,3)의
+  대칭축 위, 두 구역보다 먼 world (12.7, 0) 높이 3 m 에서 기체를 마주 보고 10° 숙여 있다.
+  `--lidar-mount cab` 이면 운전실 위에 달려 cab 과 같이 돈다(이전 방식).
+- **✅ headless 확인 (기본 front):** 마지막 줄들이 대략
+  `LiDAR 24xxx점 (몸·팔 제거 후 22xxx, 지도 64xx칸·60scan) | 파일 (4.4,-2.8) h 1.5 m … 오차 0.4 m`
   그리고 `◆ LiDAR 스냅샷 lidar_<시각>.npz` (저장 위치 `runs\`, git 제외).
+  - 오차 0.4 m 는 고정 센서가 **더미의 앞면만** 보기 때문이다(중심이 센서 쪽으로 치우침).
+    cab 장착(`--lidar-mount cab`)은 cab 을 돌려 여러 방향에서 보므로 0.27 m.
 - **GUI:** 1초마다 점군이 다시 그려진다. **자홍 = 검출에 쓰는 지형 점**(지면·더미), **회색 = 기체
-  몸·팔·버킷이라 걸러낸 점.** 더미가 자홍 언덕으로, 지면이 cab 이 향한 쪽 부채꼴로 바닥에 깔려야
-  정상이다(공중에 뜬 벽 같은 면이 보이면 이상). 패널 아래에 검출 결과(파일 위치·높이·정답과의
-  오차)가 함께 갱신된다.
+  몸·팔·버킷이라 걸러낸 점.** 지면이 센서 앞 부채꼴로 바닥에 깔리고, 더미가 자홍 언덕, 굴착기가
+  회색으로 보여야 정상이다(공중에 뜬 벽 같은 면이 보이면 이상). 패널 아래에 검출 결과(파일 위치·
+  높이·정답과의 오차)가 함께 갱신된다.
   - 하단 경고 `MotionBVH for lidar model not enabled` 는 무시해도 된다 — 센서가 빨리 움직일 때의
-    회전 중 왜곡을 넣지 않는다는 뜻이고, cab 을 천천히 돌리는 이 데모엔 영향이 작다.
-  - 센서는 앞으로 40° 숙여 달려 있어 **cab 이 향한 쪽만** 가까이 본다. `U`/`O` 로 cab 을 천천히
-    돌려 더미를 훑으면 지도가 차면서 오차가 줄어든다.
+    회전 중 왜곡을 넣지 않는다는 뜻이고, 고정 센서·느린 cab 에는 영향이 작다.
+  - 퍼는 동안 팔이 더미를 가리면 그 부분은 갱신이 멈추고, 팔이 비키면(스윙·하역) 다시 채워진다.
   - `L` (또는 패널 버튼): 지금 점군·누적 지도·검출 결과를 `runs\lidar_<시각>.npz` 로 저장.
   - `B` 로 더미를 리셋하면 지도도 새로 시작한다.
-- 장착 위치·숙임 각·최대거리는 `excavator_core\interface.py` 의 `LIDAR_*` (`[TODO]` 표시 = 실물로 확정할 값).
+- **바꿀 수 있는 것** (기본값은 `excavator_core\interface.py` 의 `LIDAR_*`, `[TODO]` = 실물로 확정할 값):
+
+  | 옵션 | 뜻 | 기본 |
+  |---|---|---|
+  | `--lidar-res 512\|1024\|2048` · `--lidar-hz 10\|20` | **스캔 밀도 = OS1 동작 모드.** 512·1024·2048×10 Hz, 512·1024×20 Hz 만 있다(실물 설정과 맞춘다). 점 수 ≈ 128×해상도 | 512 × 10 Hz (약 2.4만 점) |
+  | `--lidar-show N` | GUI 에 그릴 최대 점 수 — **표시만** 줄이고 검출은 전체 점을 쓴다. 0 = 전부. 느리면 낮춘다 | 8000 (센서 25 m 안) |
+  | `--lidar-mount front\|cab` | 정면 고정 삼각대 / 운전실 위 | front |
+  | `--lidar-front X Y H` | front 위치: X·Y 는 cab 회전축 기준(m), H 는 지면 위 높이 | 12 0 3 |
+  | `--lidar-pitch 도` | 아래로 숙이는 각 | front 10 · cab 40 |
 
 ---
 
@@ -263,7 +275,7 @@ Step 6 이 전부 ✅ 인 뒤에만:
 | API/import 에러 | Isaac 버전이 6.2.0 인지 확인. 6-1 출력을 Claude Code 에 보여준다 |
 | 붐이 주저앉음 | `set_arm_drive_gains()` 가 `world.reset()` **전**에 호출됐는지 |
 | `import excavator_core` 실패 | 저장소 루트에서 실행했는지, 폴더 구조가 그대로인지 |
-| `23 passed` 미만 | `conda activate exc_core` 했는지, python 3.12 인지 |
+| `24 passed` 미만 | `conda activate exc_core` 했는지, python 3.12 인지 |
 
 참고: [Isaac Sim 6.2.0 Requirements](https://docs.isaacsim.omniverse.nvidia.com/6.2.0/installation/requirements.html) ·
 [Download](https://docs.isaacsim.omniverse.nvidia.com/6.2.0/installation/download.html) ·

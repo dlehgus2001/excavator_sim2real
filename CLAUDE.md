@@ -19,7 +19,7 @@ demos/            ep_0044.npz = 참조 데모(운동학 기준).
 
 ### 골든 룰
 1. **`excavator_core/` 는 Isaac 계열을 절대 import 하지 않는다.** `test_no_isaac_imports` 가 검사.
-2. **`tests/` 는 Isaac 없이 전부 통과한다.** 현재 기준선 **23 passed**.
+2. **`tests/` 는 Isaac 없이 전부 통과한다.** 현재 기준선 **24 passed**.
 3. 상수는 **`excavator_core/interface.py` 한 곳**에서만 정의. sim 은 이걸 읽는다.
 4. 상수에는 출처 태그: `[URDF]` `[SPEC]` `[SIM]` `[FIT]` `[TODO]`. 추정값을 확정처럼 두지 않는다.
 5. 판단·기하(FK/IK·격자·pile 검출)는 core, sim 은 센서값을 채우는 껍데기.
@@ -45,7 +45,7 @@ URDF FK 가 ep_0044 기록 tip 과 **잔차 2.7e-6 m** 로 일치 (`tools/analyz
 | `view_demo.py --headless` | 추종오차 평균 0.0082 / 최대 0.0197 rad, FK vs 시뮬 최대 0.0003 m |
 | `scene_bringup.py --headless` | 관절·IMU·RGB-D(848×480, 커버리지 65%) 모두 판독 |
 | `collect_boulder_demo.py` (GUI) | 380 brick 더미·드롭존·키보드 조작 OK (10-20). R·B·X 는 키 이벤트 구독 + `Excavator Teleop` 패널 |
-| `collect_boulder_demo.py --headless --lidar` | OS1 128ch scan 약 5.7만 점/회전, 몸·팔 제거 후 약 4.1만. cab 4 초 훑기(60 scan) 누적 지도에서 파일 중심 오차 **0.27 m**, 높이 1.54 m (10-20) |
+| `collect_boulder_demo.py --headless --lidar` | 기본 = 정면 고정 삼각대(world 12.7,0, 높이 3 m, 숙임 10°), 512×10 Hz: 약 2.4만 점/회전, 파일 중심 오차 **0.39 m**(앞면만 보여 센서 쪽 치우침), 높이 1.54 m. `--lidar-mount cab --lidar-res 1024`: 5.7만 점, cab 4 초 훑기 60 scan 누적 **0.27 m** (10-20) |
 
 - ⚠️ **deprecated 경고:** 6.2.0 에서 `isaacsim.core.api` · `core.prims` · `core.utils` ·
   `sensors.camera` · `sensors.rtx` 가 `extsDeprecated/` 로 옮겨졌다. 지금은 그대로 로드된다.
@@ -62,7 +62,10 @@ URDF FK 가 ep_0044 기록 tip 과 **잔차 2.7e-6 m** 로 일치 (`tools/analyz
   `sim_sensors.OusterSim`. ⚠️ 내장 `draw-point-cloud` writer 는 `doTransform=True` 라 WORLD 점에 센서
   자세를 한 번 더 곱해 지면이 기울어진 벽으로 그려진다(10-20 GUI 실측) → 쓰지 않고 `OusterSim.show()` 가
   검출에 쓰는 점을 `isaacsim.util.debug_draw` 로 직접 그린다(자홍=지형, 회색=몸·팔 제거분).
-- ⚠️ **LiDAR 를 수평으로 달면 가까운 파일이 안 보인다.** 수직 FOV ±22.5° 라 높이 4.7 m 에서 지면이
+- LiDAR 장착 기본은 **기체 정면 고정**(`LIDAR_MOUNT="front"`, 사용자 결정 10-20 — 파일·드롭존
+  대칭축 위, 두 구역보다 멀리서 기체를 마주 봄). 스캔 밀도는 OS1 실제 모드만(`LIDAR_MODES`,
+  `lidar_isaac_variant()`), GUI 표시는 `LIDAR_SHOW_MAX_POINTS` 로 솎는다(검출엔 전체 점).
+- ⚠️ (cab 장착 시) **LiDAR 를 수평으로 달면 가까운 파일이 안 보인다.** 수직 FOV ±22.5° 라 높이 4.7 m 에서 지면이
   11.9 m 밖에서야 잡힌다(실측). 그래서 앞으로 40° 숙여 단다(`LIDAR_PITCH_DEG`). 그 대신 cab 이 향한
   쪽만 가까이 보므로 **한 scan 으론 파일 반쪽만 보여 중심이 치우친다**(실측 0.77 m) → cab 을 돌리며
   `LidarMap` 에 누적한다(0.27 m). 버킷(폭 1.9 m)은 팔 선분 반경 0.8 m 로 안 지워져 파일 높이가
@@ -80,7 +83,7 @@ URDF FK 가 ep_0044 기록 tip 과 **잔차 2.7e-6 m** 로 일치 (`tools/analyz
 |---|---|---|
 | brick(boulder) 상호작용 | `sim_isaac/collect_boulder_demo.py` | 6.2.0 동작(GUI 확인). 키보드 텔레옵 scoop→swing→드롭존 dump, 데모 npz 저장 |
 | 관절 각도 센싱 | `excavator_core/sensors.py`, `sim_isaac/sim_sensors.py` | **흉내 수준으로 고정**(sim 관절값 → `JointState`). 엔코더 모델링은 각자 확장 |
-| 3D LiDAR pile 검출 | `excavator_core/lidar.py`(self-filter·누적 지도·검출) + `gridmap.py`, `sim_sensors.OusterSim`, `collect_boulder_demo.py --lidar` | 6.2.0 동작(headless 확인). 장착 위치·앞숙임·SR 최대거리는 `[TODO]` — 실물 마운트·데이터시트로 확정 |
+| 3D LiDAR pile 검출 | `excavator_core/lidar.py`(self-filter·누적 지도·검출) + `gridmap.py`, `sim_sensors.OusterSim`, `collect_boulder_demo.py --lidar` | 6.2.0 동작(GUI 확인 10-20). 정면 고정(기본)/cab 장착 선택. 장착 위치·숙임·SR 최대거리는 `[TODO]` — 실험장 배치·데이터시트로 확정 |
 
 brick 특성: 직육면체 5종(analytic box collider → 수백 개도 실시간), HCP 원뿔 더미 world(4,−3),
 드롭존 world(4,3) r 1.5 m + 울타리 0.8 m. `--randomize` 로 최장변 분포(normal/rosin_rammler/

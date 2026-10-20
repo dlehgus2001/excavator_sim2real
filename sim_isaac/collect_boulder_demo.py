@@ -25,12 +25,16 @@ base 는 고정한다(재생·검증과 같은 지그). 저장 포맷은 **ep_00
   키가 안 먹으면 뷰포트를 한 번 클릭해 Isaac 창에 포커스를 준다.
 
 LiDAR (`--lidar`)
-  Ouster OS1 128ch RTX LiDAR 를 cab 위(interface.LIDAR_MOUNT_CAB, 앞숙임 LIDAR_PITCH_DEG)에
-  달고 점군을 그린다(자홍=검출에 쓰는 지형 점, 회색=몸·팔로 뺀 점). 1 초마다 scan 을 core(`excavator_core.lidar`)로 self-filter
-  해 누적 지도(LidarMap)에 넣고 파일을 검출, 정답(드롭존 밖 brick 중심)과의 오차를 콘솔·
-  패널에 낸다. 숙여 단 센서는 cab 이 향한 쪽만 보므로 **U/O 로 cab 을 돌려 훑을수록 지도가
-  차고 오차가 준다.** L: 점군·지도·검출 스냅샷 → runs/lidar_<시각>.npz. B 리셋 시 지도도 초기화.
-  `--headless --lidar` 는 cab 을 4 초간 훑어 검출·저장하고 종료(검증용).
+  Ouster OS1 128ch RTX LiDAR 를 기본으로 **기체 정면 고정 삼각대**(파일·드롭존 대칭축 위, 두
+  구역보다 멀리 — interface.LIDAR_MOUNT_FRONT)에 세워 기체를 마주 보게 한다.
+  `--lidar-mount cab` 이면 운전실 위(LIDAR_MOUNT_CAB, 앞숙임 LIDAR_PITCH_DEG)에 달아 같이 돈다.
+  점군을 그린다(자홍=검출에 쓰는 지형 점, 회색=몸·팔로 뺀 점). 표시는 LIDAR_SHOW_MAX_POINTS·
+  LIDAR_SHOW_RANGE_M 으로 솎는다(검출엔 전체 점). 스캔 밀도는 OS1 모드(`--lidar-res`·`--lidar-hz`).
+  1 초마다 scan 을 core(`excavator_core.lidar`)로 self-filter 해 누적 지도(LidarMap)에 넣고
+  파일을 검출, 정답(드롭존 밖 brick 중심)과의 오차를 콘솔·패널에 낸다. 지도는 셀마다 최신
+  관측으로 덮어써 팔이 가렸던 곳은 팔이 비키면 다시 채워진다.
+  L: 점군·지도·검출 스냅샷 → runs/lidar_<시각>.npz. B 리셋 시 지도도 초기화.
+  `--headless --lidar` 는 cab 을 4 초간 돌리며 scan 을 모아 검출·저장하고 종료(검증용).
 
 저장 포맷 (ep_0044 호환)
   acts (T,4)  명령 관절각 [boom,stick,bucket,cab] @10Hz
@@ -113,10 +117,23 @@ parser.add_argument("--rec-hz", type=float, default=10.0, help="녹화 프레임
 parser.add_argument("--light", type=float, default=2000.0)
 parser.add_argument("--headless", action="store_true", help="(디버그용) 화면 없이 — 수집엔 부적합")
 parser.add_argument("--lidar", action="store_true",
-                    help="Ouster OS1 128ch LiDAR 를 cab 위에 달고 점군 표시 + pile 검출 (L: 스냅샷 저장)")
+                    help="Ouster OS1 128ch LiDAR 점군 표시 + pile 검출 (L: 스냅샷 저장)")
+parser.add_argument("--lidar-mount", choices=["front", "cab"], default=None,
+                    help="front=기체 정면 고정 삼각대(기본), cab=운전실 위(같이 돈다). "
+                         "기본 interface.LIDAR_MOUNT")
+parser.add_argument("--lidar-front", type=float, nargs=3, default=None, metavar=("X", "Y", "Z"),
+                    help="[front] 위치 — cab 회전축 기준 (m). 기본 interface.LIDAR_MOUNT_FRONT")
+parser.add_argument("--lidar-res", type=int, choices=[512, 1024, 2048], default=None,
+                    help="수평 해상도(점/회전/채널). OS1 모드: 512·1024·2048×10Hz, 512·1024×20Hz. "
+                         "기본 interface.LIDAR_H_RES")
+parser.add_argument("--lidar-hz", type=int, choices=[10, 20], default=None,
+                    help="회전 Hz. 기본 interface.LIDAR_HZ")
+parser.add_argument("--lidar-show", type=int, default=None,
+                    help="GUI 에 그릴 최대 점 수(표시만, 검출엔 무관). 0=전부. "
+                         "기본 interface.LIDAR_SHOW_MAX_POINTS")
 parser.add_argument("--lidar-every", type=float, default=1.0, help="pile 검출 주기(s)")
 parser.add_argument("--lidar-pitch", type=float, default=None,
-                    help="LiDAR 앞숙임 각(도). 기본 interface.LIDAR_PITCH_DEG")
+                    help="LiDAR 숙임 각(도). 기본 front=LIDAR_FRONT_PITCH_DEG, cab=LIDAR_PITCH_DEG")
 args = parser.parse_args()
 
 from isaacsim import SimulationApp                                    # noqa: E402
@@ -236,6 +253,21 @@ def add_drop_zone(stage, x, y, radius, wall_h=0.8, n_seg=48, path="/World/DropZo
         xf.AddOrientOp().Set(Gf.Quatf(math.cos(yaw / 2), Gf.Vec3f(0, 0, math.sin(yaw / 2))))
         xf.AddScaleOp().Set(Gf.Vec3f(chord * 0.6, 0.03, float(wall_h) / 2))  # 접선길이·두께·높이
         UsdPhysics.CollisionAPI.Apply(panel.GetPrim())   # RigidBody 없음 = 정적 벽
+
+
+def add_lidar_stand(sensor_pos, radius=0.06, path="/World/LidarStand"):
+    """고정 LiDAR 아래 삼각대 기둥(보이기만 — 콜라이더 없음). 센서 바로 아래라 수직 FOV
+    (±22.5°+숙임)에 거의 안 걸리고, 걸려도 최소거리 0.5 m 안이라 잘린다."""
+    from pxr import Gf, Sdf, UsdGeom
+    h = float(sensor_pos[2]) - 0.12                     # 센서 몸체 아래까지
+    cyl = UsdGeom.Cylinder.Define(get_stage(), Sdf.Path(path))
+    cyl.CreateRadiusAttr(float(radius))
+    cyl.CreateHeightAttr(h)
+    cyl.CreateAxisAttr("Z")
+    cyl.CreateDisplayColorAttr([Gf.Vec3f(0.25, 0.25, 0.28)])
+    xf = UsdGeom.Xformable(cyl.GetPrim())
+    xf.ClearXformOpOrder()
+    xf.AddTranslateOp().Set(Gf.Vec3d(float(sensor_pos[0]), float(sensor_pos[1]), h / 2))
 
 
 def make_panel(pending, lidar=False):
@@ -554,14 +586,35 @@ def main() -> int:
     if not args.headless:
         set_start_view(pile_xy, drop_center[:2], axis_xy)
 
-    ouster, pitch = None, I.LIDAR_PITCH_DEG
+    ouster = None
+    mount = args.lidar_mount or I.LIDAR_MOUNT
+    front = tuple(args.lidar_front) if args.lidar_front else I.LIDAR_MOUNT_FRONT
+    pitch = args.lidar_pitch if args.lidar_pitch is not None else (
+        I.LIDAR_FRONT_PITCH_DEG if mount == "front" else I.LIDAR_PITCH_DEG)
+    variant = I.lidar_isaac_variant(args.lidar_res or I.LIDAR_H_RES, args.lidar_hz or I.LIDAR_HZ)
+    show_max = I.LIDAR_SHOW_MAX_POINTS if args.lidar_show is None else args.lidar_show
+
+    def sensor_pose(q_cab):
+        """센서 world 위치·자세 (FK). front 는 고정, cab 은 cab 과 같이 돈다."""
+        if mount == "front":
+            return LD.lidar_pose_fixed(geom, mount=front, pitch_deg=pitch)
+        return LD.lidar_pose(q_cab, geom, pitch_deg=pitch)
+
     if args.lidar:                                       # 프림 생성은 reset 전
         from sim_sensors import OusterSim
-        if args.lidar_pitch is not None:
-            pitch = args.lidar_pitch
-        ouster = OusterSim(f"{pp}/cab/os1", pitch_deg=pitch, draw=not args.headless)
-        print(f"  LiDAR: Ouster OS1 {I.LIDAR_ISAAC_VARIANT} @ cab{I.LIDAR_MOUNT_CAB} "
-              f"앞숙임 {pitch:.0f}°  (점군: 자홍=검출에 쓰는 점, 회색=몸·팔로 뺀 점)")
+        if mount == "front":
+            sp0, R0 = sensor_pose(0.0)
+            ouster = OusterSim("/World/os1_front", translation=sp0, rot=R0, variant=variant,
+                               draw=not args.headless)
+            add_lidar_stand(sp0)
+            where = f"기체 정면 world({sp0[0]:.1f},{sp0[1]:.1f},{sp0[2]:.1f}) 기체를 마주 봄"
+        else:
+            ouster = OusterSim(f"{pp}/cab/os1", translation=I.LIDAR_MOUNT_CAB,
+                               rot=LD._ry(math.radians(pitch)), variant=variant,
+                               draw=not args.headless)
+            where = f"cab{I.LIDAR_MOUNT_CAB}"
+        print(f"  LiDAR: Ouster OS1 {variant} @ {where}, 숙임 {pitch:.0f}°  "
+              f"(점군: 자홍=검출에 쓰는 점, 회색=몸·팔로 뺀 점, 표시 최대 {show_max or '전부'}점)")
 
     robot = world.scene.add(api["Articulation"](prim_path=pp, name="excavator"))
     world.reset()
@@ -674,14 +727,15 @@ def main() -> int:
         return pos[ok, :2].mean(0) if ok.any() else None
 
     def lidar_update(q_now, pos, t=0.0, verbose=True):
-        sp, _ = LD.lidar_pose(q_now[3], geom, pitch_deg=pitch)
+        sp, _ = sensor_pose(q_now[3])
         scan = ouster.read(sp, t=t)
         if scan is None:
             lid["text"] = "LiDAR: 아직 데이터 없음"
             return None
         pts, st = lmap.add(scan, q_now, geom)
         if not args.headless:                            # 자홍=검출에 쓰는 점, 회색=몸·팔로 뺀 점
-            ouster.show(pts, rows_not_in(LD.clip_range(scan.points, scan.sensor_pos), pts))
+            ouster.show(pts, rows_not_in(LD.clip_range(scan.points, scan.sensor_pos), pts),
+                        sensor_pos=scan.sensor_pos, max_points=show_max)
         pile = lmap.detect(geom)
         lid.update(scan=scan, pts=pts, q=q_now.copy(), pile=pile, stats=st)
         truth = pile_truth(pos)
@@ -717,8 +771,9 @@ def main() -> int:
             pile_centroid_xy=p.centroid_xy if p else np.full(2, np.nan),
             pile_peak_xyz=p.peak_xyz if p else np.full(3, np.nan),
             pile_truth_xy=truth if truth is not None else np.full(2, np.nan),
-            stats=np.array(json.dumps(lid["stats"])), variant=np.array(I.LIDAR_ISAAC_VARIANT),
-            mount_cab=np.array(I.LIDAR_MOUNT_CAB), pitch_deg=pitch)
+            stats=np.array(json.dumps(lid["stats"])), variant=np.array(variant),
+            mount=np.array(mount), mount_xyz=np.array(front if mount == "front" else I.LIDAR_MOUNT_CAB),
+            pitch_deg=pitch)
         print(f"\n  ◆ LiDAR 스냅샷 {path.name}  (이번 scan {len(scan)}점 · 지도 {lmap.n_scans}scan)")
         return path
 
