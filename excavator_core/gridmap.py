@@ -157,11 +157,14 @@ def heightmap(points_world, spec: GridSpec, agg: str = "max"):
     ij = spec.world_to_cell(pts[:, :2])
     inb = (ij[:, 0] >= 0) & (ij[:, 0] < n) & (ij[:, 1] >= 0) & (ij[:, 1] < n)
     ij = ij[inb]; z = pts[inb, 2]
-    for (i, j), zz in zip(ij, z):
-        count[i, j] += 1
-        if np.isnan(grid[i, j]) or (agg == "max" and zz > grid[i, j]) \
-                or (agg == "min" and zz < grid[i, j]):
-            grid[i, j] = zz
+    # 벡터화(ufunc.at) — LiDAR 한 scan(수만 점)을 매 프레임 넣어도 빠르다.
+    idx = (ij[:, 0], ij[:, 1])
+    np.add.at(count, idx, 1)
+    if agg == "min":
+        acc = np.full((n, n), np.inf); np.minimum.at(acc, idx, z)
+    else:
+        acc = np.full((n, n), -np.inf); np.maximum.at(acc, idx, z)
+    grid = np.where(count > 0, acc, np.nan)
     return grid, count
 
 

@@ -22,6 +22,7 @@ from excavator_core import interface as I           # noqa: E402
 from excavator_core import kinematics as K          # noqa: E402
 from excavator_core import sensors as S             # noqa: E402
 from excavator_core import gridmap as GM             # noqa: E402
+from excavator_core import lidar as LD              # noqa: E402
 
 FORBIDDEN = ("isaacsim", "isaaclab", "omni", "pxr", "carb", "torch")
 
@@ -311,16 +312,86 @@ def test_heightmap_to_mesh_matches_grid():
 
 
 # ─────────────────────────────────────────────────────────────────────
-#  토양 저항 surrogate (track 2) — FEE / RFT plant
+#  lidar.py — Ouster OS1 점군 → pile 검출
 # ─────────────────────────────────────────────────────────────────────
+def test_lidar_pose_follows_cab():
+    g = K.GEOM_V1
+    p0, r0 = LD.lidar_pose(0.0, g)
+    assert np.allclose(p0, LD.cab_origin(g) + np.array(I.LIDAR_MOUNT_CAB))
+    assert r0[2, 0] < -0.5, "pitch>0 이면 센서 전방(x)이 아래를 향해야 한다"
+    p90, _ = LD.lidar_pose(np.pi / 2, g)          # cab 90° → 마운트 (x,y) 가 (-y,x) 로
+    m = np.array(I.LIDAR_MOUNT_CAB)
+    assert np.allclose(p90 - LD.cab_origin(g), [-m[1], m[0], m[2]], atol=1e-9)
 
 
-# ─────────────────────────────────────────────────────────────────────
-#  gap.py — sim-real gap 지표 (논문 평가축 M1/M2/M3 + 무릎)
-# ─────────────────────────────────────────────────────────────────────
+def test_lidar_body_filter_removes_machine_only():
+    g = K.GEOM_V1
+    co = LD.cab_origin(g)
+    body = np.array([g.base_xyz + [0.3, 0.0, -0.5],          # 섀시
+                     co + [-1.5, 0.0, 2.5]])                  # 카운터웨이트 위
+    far = np.array([[4.0, -3.0, 0.5], [-6.0, 0.0, 0.2]])
+    kept = LD.drop_body_points(np.vstack([body, far]), 0.0, g)
+    assert len(kept) == 2 and np.allclose(kept, far)
+    # 상부 박스는 cab 과 같이 돈다: 카운터웨이트 끝(-1.9) 점은 cab 0° 에선 몸, 180° 에선 아님
+    rear = co + [-1.9, 0.0, 2.5]
+    front = co + [1.9, 0.0, 2.5]
+    assert len(LD.drop_body_points(rear[None], 0.0, g)) == 0
+    assert len(LD.drop_body_points(front[None], 0.0, g)) == 1
+    assert len(LD.drop_body_points(rear[None], np.pi, g)) == 1
+    assert len(LD.drop_body_points(front[None], np.pi, g)) == 0
 
 
-# ─────────────────────────────────────────────────────────────────────
+def test_lidar_pile_detection_synthetic():
+    g = K.GEOM_V1
+    rng = np.random.default_rng(0)
+    q = np.array([-0.5, 0.25, 0.9, 0.8])                    # 팔은 드롭존 쪽(파일을 안 덮음)
+    # 지면 + 원뿔 파일(world (4,-3), 높이 1.5, 반경 2.5)
+    xy = rng.uniform(-11, 12, (40000, 2))
+    d = np.hypot(xy[:, 0] - 4.0, xy[:, 1] + 3.0)
+    z = np.clip(1.5 * (1 - d / 2.5), 0.0, None)
+    terrain = np.column_stack([xy, z])
+    # 기체 몸 점(박스 안) + 팔 점(체인 선분 위) — 둘 다 지워져야 한다
+    c_b, h_b = (np.array(v) for v in I.BODY_BOX_BASE)
+    body = g.base_xyz + c_b + rng.uniform(-1, 1, (3000, 3)) * h_b * 0.95
+    chain = K.arm_joint_positions(q, g)
+    t = rng.uniform(0, 1, (3000, 1))
+    k = rng.integers(0, len(chain) - 1, 3000)
+    arm = chain[k] + t * (chain[k + 1] - chain[k])
+    sensor, _ = LD.lidar_pose(q[3], g)
+    scan = S.LidarScan(np.vstack([terrain, body, arm]), sensor)
+    res = LD.detect_pile_lidar(scan, q, g)
+    st = res.stats
+    assert st["raw"] >= st["in_range"] >= st["no_body"] >= st["no_arm"]
+    assert st["raw"] - st["no_arm"] >= 5000, f"몸·팔 점이 안 지워졌다 {st}"
+    assert res.pile is not None
+    err = np.linalg.norm(res.pile.centroid_xy - [4.0, -3.0])
+    assert err < 0.3, f"파일 중심 오차 {err:.2f} m"
+    assert abs(res.pile.height - 1.5) < 0.15
+
+
+def test_lidar_map_fuses_partial_views_and_updates():
+    g = K.GEOM_V1
+    rng = np.random.default_rng(1)
+    q = np.array([-0.5, 0.25, 0.9, 0.8])
+    xy = rng.uniform(-11, 12, (60000, 2))
+    d = np.hypot(xy[:, 0] - 4.0, xy[:, 1] + 3.0)
+    terrain = np.column_stack([xy, np.clip(1.5 * (1 - d / 2.5), 0.0, None)])
+    sensor, _ = LD.lidar_pose(q[3], g)
+    half_a = terrain[terrain[:, 1] < -3.0]            # 한 번에 파일 반쪽씩만 보인다
+    half_b = terrain[terrain[:, 1] >= -3.0]
+    m = LD.LidarMap.for_machine(g)
+    m.add(S.LidarScan(half_a, sensor), q, g)
+    p1 = m.detect(g)
+    assert np.linalg.norm(p1.centroid_xy - [4.0, -3.0]) > 0.5, "반쪽만 보면 치우쳐야 정상"
+    m.add(S.LidarScan(half_b, sensor), q, g)
+    p2 = m.detect(g)
+    assert np.linalg.norm(p2.centroid_xy - [4.0, -3.0]) < 0.3
+    # 최근 관측이 덮어쓴다: 파일을 평평하게 다시 보면 파일이 사라져야 한다
+    flat = terrain.copy(); flat[:, 2] = 0.0
+    m.add(S.LidarScan(flat, sensor), q, g)
+    assert m.detect(g) is None
+
+
 if __name__ == "__main__":
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     fails = 0

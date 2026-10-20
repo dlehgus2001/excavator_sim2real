@@ -24,6 +24,14 @@ base 는 고정한다(재생·검증과 같은 지그). 저장 포맷은 **ep_00
   (● 녹화 중 / ○ 대기)가 GUI 의 'Excavator Teleop' 패널에도 있다.
   키가 안 먹으면 뷰포트를 한 번 클릭해 Isaac 창에 포커스를 준다.
 
+LiDAR (`--lidar`)
+  Ouster OS1 128ch RTX LiDAR 를 cab 위(interface.LIDAR_MOUNT_CAB, 앞숙임 LIDAR_PITCH_DEG)에
+  달고 점군을 자홍색으로 그린다. 1 초마다 scan 을 core(`excavator_core.lidar`)로 self-filter
+  해 누적 지도(LidarMap)에 넣고 파일을 검출, 정답(드롭존 밖 brick 중심)과의 오차를 콘솔·
+  패널에 낸다. 숙여 단 센서는 cab 이 향한 쪽만 보므로 **U/O 로 cab 을 돌려 훑을수록 지도가
+  차고 오차가 준다.** L: 점군·지도·검출 스냅샷 → runs/lidar_<시각>.npz. B 리셋 시 지도도 초기화.
+  `--headless --lidar` 는 cab 을 4 초간 훑어 검출·저장하고 종료(검증용).
+
 저장 포맷 (ep_0044 호환)
   acts (T,4)  명령 관절각 [boom,stick,bucket,cab] @10Hz
   obs  (T,22) v1 레이아웃(interface.DEMO_OBS_LAYOUT): joint_pos/vel·tip_world·pile_rel·
@@ -42,6 +50,7 @@ base 는 고정한다(재생·검증과 같은 지그). 저장 포맷은 **ep_00
     C:\\isaacsim\\python.bat sim_isaac\\collect_boulder_demo.py --randomize        # 4배 크기·질량 랜덤
     C:\\isaacsim\\python.bat sim_isaac\\collect_boulder_demo.py --randomize --size-min 0.1 --size-max 0.4
     C:\\isaacsim\\python.bat sim_isaac\\collect_boulder_demo.py --randomize --friction 0.4 --seed 3
+    C:\\isaacsim\\python.bat sim_isaac\\collect_boulder_demo.py --lidar            # Ouster 점군 + pile 검출
 """
 
 from __future__ import annotations
@@ -103,6 +112,11 @@ parser.add_argument("--seed", type=int, default=42, help="더미 배치 난수 �
 parser.add_argument("--rec-hz", type=float, default=10.0, help="녹화 프레임율(=CONTROL_HZ)")
 parser.add_argument("--light", type=float, default=2000.0)
 parser.add_argument("--headless", action="store_true", help="(디버그용) 화면 없이 — 수집엔 부적합")
+parser.add_argument("--lidar", action="store_true",
+                    help="Ouster OS1 128ch LiDAR 를 cab 위에 달고 점군 표시 + pile 검출 (L: 스냅샷 저장)")
+parser.add_argument("--lidar-every", type=float, default=1.0, help="pile 검출 주기(s)")
+parser.add_argument("--lidar-pitch", type=float, default=None,
+                    help="LiDAR 앞숙임 각(도). 기본 interface.LIDAR_PITCH_DEG")
 args = parser.parse_args()
 
 from isaacsim import SimulationApp                                    # noqa: E402
@@ -117,12 +131,14 @@ from _bootstrap import (ROOT, USD_PATH, _try, add_dome_light,        # noqa: E40
 
 from excavator_core import interface as I                            # noqa: E402
 from excavator_core import kinematics as K                           # noqa: E402
+from excavator_core import lidar as LD                               # noqa: E402
 
 # 시작 팔 자세 — 팔은 뻗고 버킷만 적당히 말린 '작업 대기' 자세(FK 검증: tip r≈3.3·z≈1.75).
 # 기본 heap(spread 10) near flank r≈2.70 이라 tip 이 앞비탈 안쪽 ~1.3m 위에 떠 있다 →
 # 내리면 바로 파진다. cab 은 더미를 향하므로 스윙 불필요. 접힌 자세와 달리 펴기 쉽다.
 START_ARM = np.array([-0.50, 0.25, 0.90])            # boom, stick, bucket (뻗은 작업대기 자세)
 DEMO_DIR = ROOT / "demos"
+RUNS_DIR = ROOT / "runs"                             # LiDAR 스냅샷 (git 제외)
 N_TYPES = 5
 # v1 collect_demos.py 의 'Brick' 박스 치수(직육면체, 전체변). layout_scale 배수.
 # 박스 콜라이더는 analytic 이라 convex-hull 메시보다 GPU 부담이 훨씬 작다 → 600개 OK.
@@ -222,7 +238,7 @@ def add_drop_zone(stage, x, y, radius, wall_h=0.8, n_seg=48, path="/World/DropZo
         UsdPhysics.CollisionAPI.Apply(panel.GetPrim())   # RigidBody 없음 = 정적 벽
 
 
-def make_panel(pending):
+def make_panel(pending, lidar=False):
     """GUI 조작 패널: 키 안내 + 녹화 상태 + 버튼. 버튼은 키와 같은 명령을 pending 에 넣는다.
     콘솔을 안 봐도 녹화 중인지 알 수 있게 하려는 것. 실패하면 None (콘솔 HUD 만 쓴다).
     반환값 update(status, detail) 로 표시를 갱신한다."""
@@ -231,7 +247,7 @@ def make_panel(pending):
     except Exception as ex:
         print(f"  조작 패널 생성 실패(무시): {type(ex).__name__}: {ex}")
         return None
-    win = ui.Window("Excavator Teleop", width=340, height=430)
+    win = ui.Window("Excavator Teleop", width=340, height=520 if lidar else 430)
     labels = {}
     with win.frame:
         with ui.VStack(spacing=6):
@@ -241,6 +257,10 @@ def make_panel(pending):
             ui.Button("R  녹화 시작 / 정지+저장", height=34, clicked_fn=lambda: pending.append("R"))
             ui.Button("B  돌더미 리셋 (새 에피소드)", height=30, clicked_fn=lambda: pending.append("B"))
             ui.Button("X  마지막 저장 삭제", height=30, clicked_fn=lambda: pending.append("X"))
+            if lidar:
+                ui.Button("L  LiDAR 점군 스냅샷 저장", height=30,
+                          clicked_fn=lambda: pending.append("L"))
+                labels["lidar"] = ui.Label("LiDAR: 대기", height=40, word_wrap=True)
             ui.Label("키를 누르고 있는 동안 관절이 움직인다\n"
                      "(키가 안 먹으면 뷰포트를 한 번 클릭)\n\n"
                      "Q / E   boom 내림 / 올림\n"
@@ -249,9 +269,11 @@ def make_panel(pending):
                      "U / O   cab 좌 / 우 선회\n"
                      "SPACE   누르는 동안 팔 정지", word_wrap=True)
 
-    def update(status, detail):
+    def update(status, detail, lidar_text=None):
         labels["status"].text = status
         labels["detail"].text = detail
+        if lidar_text is not None and "lidar" in labels:
+            labels["lidar"].text = lidar_text
     return update
 
 
@@ -532,6 +554,15 @@ def main() -> int:
     if not args.headless:
         set_start_view(pile_xy, drop_center[:2], axis_xy)
 
+    ouster, pitch = None, I.LIDAR_PITCH_DEG
+    if args.lidar:                                       # 프림 생성은 reset 전
+        from sim_sensors import OusterSim
+        if args.lidar_pitch is not None:
+            pitch = args.lidar_pitch
+        ouster = OusterSim(f"{pp}/cab/os1", pitch_deg=pitch, draw=not args.headless)
+        print(f"  LiDAR: Ouster OS1 {I.LIDAR_ISAAC_VARIANT} @ cab{I.LIDAR_MOUNT_CAB} "
+              f"앞숙임 {pitch:.0f}°  (점군=자홍색)")
+
     robot = world.scene.add(api["Articulation"](prim_path=pp, name="excavator"))
     world.reset()
     bio = BoulderIO([f"/World/Boulders/b{i:03d}" for i in range(len(init_pos))])
@@ -609,7 +640,7 @@ def main() -> int:
 
     def _on_key(e, *_):
         if e.type == carb.input.KeyboardEventType.KEY_PRESS:
-            for n in ("R", "B", "X"):
+            for n in ("R", "B", "X", "L"):
                 if e.input == getattr(carb.input.KeyboardInput, n):
                     pending.append(n)
         return True
@@ -620,11 +651,92 @@ def main() -> int:
     except Exception as ex:
         print(f"  키 이벤트 구독 실패 → 폴링으로 대체: {type(ex).__name__}: {ex}")
 
-    panel = make_panel(pending) if not args.headless else None
+    panel = make_panel(pending, lidar=ouster is not None) if not args.headless else None
+
+    # ── LiDAR pile 검출 (core 파이프라인) ───────────────────────────
+    # scan 마다 self-filter 후 world 높이격자(LidarMap)에 누적 → 누적 지도에서 파일 검출.
+    # 앞으로 숙인 센서는 cab 이 향한 부채꼴만 가까이 보므로 cab 을 돌려 훑을수록 지도가 찬다.
+    lmap = LD.LidarMap.for_machine(geom) if ouster is not None else None
+    lid = {"scan": None, "pts": None, "q": None, "pile": None, "stats": None, "text": None}
+
+    def pile_truth(pos):
+        """정답 = 드롭존 밖 brick 들의 중심 xy (퍼낸 뒤에도 남은 더미 기준)."""
+        if pos is None:
+            return None
+        ok = np.isfinite(pos).all(1) & ~in_zone(pos)
+        return pos[ok, :2].mean(0) if ok.any() else None
+
+    def lidar_update(q_now, pos, t=0.0, verbose=True):
+        sp, _ = LD.lidar_pose(q_now[3], geom, pitch_deg=pitch)
+        scan = ouster.read(sp, t=t)
+        if scan is None:
+            lid["text"] = "LiDAR: 아직 데이터 없음"
+            return None
+        pts, st = lmap.add(scan, q_now, geom)
+        pile = lmap.detect(geom)
+        lid.update(scan=scan, pts=pts, q=q_now.copy(), pile=pile, stats=st)
+        truth = pile_truth(pos)
+        cov = f"지도 {st['cells_total']}칸·{lmap.n_scans}scan"
+        if pile is None:
+            lid["text"] = f"LiDAR {st['raw']}점 ({cov}) → 파일 못 찾음"
+        else:
+            err = (f"  오차 {np.linalg.norm(pile.centroid_xy - truth):.2f} m"
+                   if truth is not None else "")
+            lid["text"] = (f"LiDAR {st['raw']}점 (몸·팔 제거 후 {st['no_arm']}, {cov})\n"
+                           f"파일 ({pile.centroid_xy[0]:.2f},{pile.centroid_xy[1]:.2f}) "
+                           f"h {pile.height:.2f} m  r {pile.r:.2f} θ {np.degrees(pile.theta):+.0f}°{err}")
+        if verbose:
+            tail = (f"  [정답 brick 중심 ({truth[0]:.2f},{truth[1]:.2f})]"
+                    if truth is not None else "")
+            print("  " + lid["text"].replace("\n", " | ") + tail)
+        return pile
+
+    def save_lidar_snapshot():
+        if lid["scan"] is None:
+            print("\n  LiDAR 데이터가 아직 없다 — 잠시 후 다시 L")
+            return None
+        RUNS_DIR.mkdir(parents=True, exist_ok=True)
+        scan, p = lid["scan"], lid["pile"]
+        truth = pile_truth(bio.positions())
+        path = RUNS_DIR / f"lidar_{datetime.now().strftime('%Y%m%d_%H%M%S')}.npz"
+        np.savez_compressed(
+            path, points_raw=scan.points.astype(np.float32),
+            points_filtered=lid["pts"].astype(np.float32), sensor_pos=scan.sensor_pos,
+            q=lid["q"], joint_order=np.array(I.JOINT_NAMES), base_xyz=geom.base_xyz,
+            map_grid=lmap.grid.astype(np.float32), grid_origin_xy=lmap.spec.origin_xy,
+            grid_res_m=lmap.spec.res_m, map_scans=lmap.n_scans,
+            pile_centroid_xy=p.centroid_xy if p else np.full(2, np.nan),
+            pile_peak_xyz=p.peak_xyz if p else np.full(3, np.nan),
+            pile_truth_xy=truth if truth is not None else np.full(2, np.nan),
+            stats=np.array(json.dumps(lid["stats"])), variant=np.array(I.LIDAR_ISAAC_VARIANT),
+            mount_cab=np.array(I.LIDAR_MOUNT_CAB), pitch_deg=pitch)
+        print(f"\n  ◆ LiDAR 스냅샷 {path.name}  (이번 scan {len(scan)}점 · 지도 {lmap.n_scans}scan)")
+        return path
+
+    if ouster is not None and args.headless:
+        # headless 검증 = survey: cab 을 파일 방위 너머까지 돌리며 scan 을 지도에 누적.
+        q_now = np.asarray(robot.get_joint_positions()).ravel()[arm]
+        sweep_to = pile_az + math.radians(60)                # 파일 방위 +60° 까지
+        n_steps = int(4.0 * I.PHYSICS_HZ)                     # 4 초 동안
+        cab0 = float(arm_tgt[3])
+        for k in range(n_steps + 120):
+            arm_tgt[3] = cab0 + (sweep_to - cab0) * min(1.0, k / n_steps)
+            q_full[arm] = arm_tgt
+            robot.apply_action(AA(joint_positions=q_full))
+            world.step(render=True)
+            if k % 6 == 0:                                    # 10 Hz = 회전 1번
+                q_now = np.asarray(robot.get_joint_positions()).ravel()[arm]
+                lidar_update(q_now, bio.positions(), t=k / I.PHYSICS_HZ,
+                             verbose=(k % 60 == 0))
+        lidar_update(q_now, bio.positions())
+        save_lidar_snapshot()
+        return 0
 
     banner("데모 수집 — 파일에서 퍼서 → 스윙(cab) → 초록 드롭존에 붓기")
     print("  팔:   Q/E boom↓↑   W/S stick+-   A/D bucket-+   U/O cab+-   SPACE 팔정지")
     print("  R: 녹화 시작 → R: 정지+저장    B: 돌더미 리셋    X: 마지막 저장 삭제")
+    if ouster is not None:
+        print(f"  L: LiDAR 점군 스냅샷 → runs/lidar_<시각>.npz   (검출은 {args.lidar_every:.1f}s 마다)")
     print(f"  목표: 초록 드롭존(초록 원반)에 벽돌을 최대한 많이 배달. 배달 수가 성과 지표.")
     print(f"  녹화 {args.rec_hz:.0f}Hz, 저장 → {DEMO_DIR}\\boulder_<시각>.npz  (ep_0044 포맷)\n")
 
@@ -632,7 +744,7 @@ def main() -> int:
     rec_every = max(1, int(round(I.PHYSICS_HZ / max(1e-6, args.rec_hz))))
     hud_every = int(I.PHYSICS_HZ // 2)
     step = 0
-    prev = {n: False for n in ("R", "B", "X")}
+    prev = {n: False for n in ("R", "B", "X", "L")}
     last_saved = {"path": None}
     prev_q = arm_tgt.copy()
     rec = {"on": False, "acts": [], "obs": [], "cap_max": 0, "init": None, "last": 0}
@@ -677,6 +789,9 @@ def main() -> int:
         for _ in range(150):
             robot.apply_action(AA(joint_positions=q_full)); world.step(render=not args.headless)
         print(f"\n  ↺ 돌더미 리셋 {'완료' if ok else '실패(API 시그니처 확인 필요)'}")
+        if lmap is not None:                             # 지형이 바뀌었으니 지도도 새로
+            lmap.grid[:] = np.nan
+            lmap.n_scans = 0
 
     while simulation_app.is_running():
         # 팔 증분 조작
@@ -697,7 +812,7 @@ def main() -> int:
 
         # 단발 명령 수집: 이벤트(키·패널 버튼) 또는 폴링 엣지
         if kbd_sub is None:
-            for n in ("R", "B", "X"):
+            for n in ("R", "B", "X", "L"):
                 now = down(n)
                 if now and not prev[n]:
                     pending.append(n)
@@ -711,6 +826,8 @@ def main() -> int:
                     print("\n  녹화 중에는 리셋 안 함 — R 로 먼저 정지")
                 else:
                     respawn()
+            elif c == "L" and ouster is not None:          # LiDAR 스냅샷
+                save_lidar_snapshot()
             elif c == "X" and last_saved["path"] is not None:   # 마지막 저장 삭제
                 try:
                     last_saved["path"].unlink()
@@ -742,6 +859,11 @@ def main() -> int:
             rec["obs"].append(o)
             prev_q = q_now.copy()
 
+        # LiDAR pile 검출 (주기)
+        if ouster is not None and step % max(1, int(args.lidar_every * I.PHYSICS_HZ)) == 0:
+            lidar_update(q_now, bio.positions(), t=step / I.PHYSICS_HZ,
+                         verbose=(step % int(5 * I.PHYSICS_HZ) == 0))
+
         # HUD
         if step % hud_every == 0:
             pos_live = bio.positions()
@@ -752,7 +874,8 @@ def main() -> int:
                 saved = last_saved["path"].name if last_saved["path"] is not None else "-"
                 panel(f"● 녹화 중  {len(rec['acts']) / I.CONTROL_HZ:5.1f} s" if rec["on"]
                       else "○ 대기 (R = 녹화 시작)",
-                      f"담김 {cap_live}  ·  배달 {deliv_live}/{args.n}\n마지막 저장: {saved}")
+                      f"담김 {cap_live}  ·  배달 {deliv_live}/{args.n}\n마지막 저장: {saved}",
+                      lid["text"])
             print(f"  [{state}] boom{arm_tgt[0]:+.2f} stick{arm_tgt[1]:+.2f} "
                   f"bkt{arm_tgt[2]:+.2f} cab{np.degrees(arm_tgt[3]):+5.0f}°   "
                   f"담김 {cap_live} · 배달 {deliv_live}/{args.n}")

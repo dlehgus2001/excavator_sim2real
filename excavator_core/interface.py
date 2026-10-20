@@ -183,6 +183,48 @@ GRID_N: int = int(round(GRID_EXTENT_M / GRID_RES_M))     # 120
 GRID_ORIGIN_XY = np.array([1.0, -3.0])                   # 격자 (0,0) 셀의 world xy
 
 # ─────────────────────────────────────────────────────────────────────
+#  3D LiDAR — Ouster OS1 SR 128 (연구실 보유)
+# ─────────────────────────────────────────────────────────────────────
+# [SPEC] OS1 Rev7 데이터시트: 128ch, 수직 FOV 45°(+22.5~−22.5°), 수평 360°, 1024×10Hz,
+#   최소거리 0.5 m, 10% 반사율 90 m. 'SR' 모델 고유 사양은 공개 자료로 확인하지 못했다
+#   → [TODO] 연구실 실물 데이터시트로 최대거리 등을 교정.
+LIDAR_CHANNELS: int = 128
+LIDAR_VFOV_DEG: tuple[float, float] = (-22.5, 22.5)
+LIDAR_H_RES: int = 1024
+LIDAR_HZ: float = 10.0
+LIDAR_RANGE_M: tuple[float, float] = (0.5, 90.0)    # (최소 [SPEC], 최대 [TODO] SR 실값)
+# [SIM] Isaac Sim 6.2.0 에 OS1 SR 전용 프로파일은 없다 → 가장 가까운 128ch 프로파일을 쓰고
+#   거리는 LIDAR_RANGE_M 으로 클리핑한다.
+LIDAR_ISAAC_VARIANT: str = "OS1_REV7_128ch10hz1024res"
+# [TODO] 장착 위치 — cab 프레임(cab 회전축 원점, cab 과 같이 돈다), 운전실 위 좌전방 마스트.
+#   v1 교훈: 외부 고정 센서는 팔이 가려 centroid 가 +3 m 빗나갔다 → cab 위에 단다.
+LIDAR_MOUNT_CAB: tuple[float, float, float] = (1.0, 0.9, 3.1)
+# [SIM] 앞으로 숙이는 각(도). 수평 장착이면 수직 FOV ±22.5° 때문에 높이 4.7 m 에서 지면이
+#   11.9 m 밖에서야 보여 r≈4.5 m 의 파일이 안 보인다(2026-10-20 6.2.0 실측). 40° 면
+#   전방 지면 ≈2.4~15 m 를 본다. [TODO] 실기 마운트 설계 시 확정.
+LIDAR_PITCH_DEG: float = 40.0
+
+# [SIM] 기체 자기 몸 박스 — LiDAR self-filter. 6.2.0 USD 링크 bbox 실측(2026-10-20) + 여유 0.2 m.
+#   (중심 xyz, 반치수 xyz). 하부(섀시+바퀴)는 base_link 프레임, 상부(운전실·카운터웨이트)는
+#   cab 프레임(cab 회전축 원점) 기준. [TODO] 실기는 실측 치수로.
+BODY_BOX_BASE: tuple[tuple[float, float, float], tuple[float, float, float]] = (
+    (0.275, 0.0, -0.525), (2.255, 1.42, 0.975))
+BODY_BOX_CAB: tuple[tuple[float, float, float], tuple[float, float, float]] = (
+    (-0.188, 0.07, 1.54), (1.79, 1.51, 1.74))
+# [SIM] 팔 self-filter 반경 — FK 체인 선분에서 이 거리 안의 점을 버린다. 버킷은 폭 1.9 m 라
+#   마지막 구간(버킷 피벗→tip)만 키운다. 0.8 m 에선 버킷 옆면이 남아 파일 높이 2.57 m·
+#   중심오차 1.1 m 로 오염됐다(2026-10-20 6.2.0 scan 실측) → 1.0 / 1.3 에서 잔여 0점.
+LIDAR_ARM_FILTER_R_M: float = 1.0
+LIDAR_BUCKET_FILTER_R_M: float = 1.3
+
+# [SIM] LiDAR 높이격자 — cab 축 중심 24 m × 24 m (팔 도달 7.5 m 를 넉넉히 덮는다).
+#   LiDAR 점은 거리에 따라 듬성해 10 cm 셀이면 파일이 조각나 엉뚱한 조각을 잡는다(합성 점군
+#   75 점/m² 에서 중심 오차 1.2 m). 20 cm 셀 + 1칸 메우기에서 오차 ~1 cm (2026-10-20).
+LIDAR_GRID_EXTENT_M: float = 24.0
+LIDAR_GRID_RES_M: float = 0.20
+LIDAR_GRID_FILL_ITERS: int = 1
+
+# ─────────────────────────────────────────────────────────────────────
 #  참조 데모
 # ─────────────────────────────────────────────────────────────────────
 REFERENCE_DEMO: str = "ep_0044"          # demos/ep_0044.npz — 56 step, 5.6 s

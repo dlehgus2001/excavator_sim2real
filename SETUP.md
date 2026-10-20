@@ -16,6 +16,7 @@
 | 5 | 코어 환경 + 테스트 (Isaac 불필요) | 5분 |
 | 6 | Isaac 위에서 프로젝트 검증 | 15분 |
 | 7 | brick 데모 수집 | - |
+| 7-L | LiDAR 점군 + pile 검출 | 10분 |
 | 8 | 이전 Isaac 버전 정리 | 5분 |
 
 ---
@@ -140,7 +141,7 @@ python -m pytest tests -q
 python tools\analyze_demo.py
 ```
 **✅ 확인:**
-- `19 passed`
+- `23 passed`
 - `[FK 검증]  잔차 평균 2.71e-06 m`
 
 `exc_core` 는 numpy 전용으로 유지한다 (실기 Jetson 대역이자 골든 룰 강제 장치).
@@ -218,6 +219,24 @@ $env:PYTHONIOENCODING = "utf-8"                              # 콘솔 한글 깨
 - brick 이 튄다 → `--pack 1.3`
 - 노브 전체 → `sim_isaac\collect_boulder_demo.py` 상단 docstring
 
+### Step 7-L. LiDAR 점군 + pile 검출 (Ouster OS1 SR 128 대역)
+
+```powershell
+<ISAAC>\python.bat sim_isaac\collect_boulder_demo.py --headless --lidar   # 숫자 검증 (창 없음, 2~3분)
+<ISAAC>\python.bat sim_isaac\collect_boulder_demo.py --lidar              # GUI
+```
+- 센서 에셋을 Isaac 온라인 에셋 서버에서 받는다 → **인터넷 연결 필요.**
+- **✅ headless 확인:** cab 을 4초 훑은 뒤 마지막 줄들이 대략
+  `LiDAR 57xxx점 (몸·팔 제거 후 4xxxx, 지도 9xxx칸·60scan) | 파일 (4.3,-3.1) h 1.5 m … 오차 0.2~0.3 m`
+  그리고 `◆ LiDAR 스냅샷 lidar_<시각>.npz` (저장 위치 `runs\`, git 제외).
+- **GUI:** cab 위 센서의 점군이 **자홍색 점**으로 뷰포트에 그려진다. 패널 아래에 검출 결과
+  (파일 위치·높이·정답과의 오차)가 1초마다 갱신된다.
+  - 센서는 앞으로 40° 숙여 달려 있어 **cab 이 향한 쪽만** 가까이 본다. `U`/`O` 로 cab 을 천천히
+    돌려 더미를 훑으면 지도가 차면서 오차가 줄어든다.
+  - `L` (또는 패널 버튼): 지금 점군·누적 지도·검출 결과를 `runs\lidar_<시각>.npz` 로 저장.
+  - `B` 로 더미를 리셋하면 지도도 새로 시작한다.
+- 장착 위치·숙임 각·최대거리는 `excavator_core\interface.py` 의 `LIDAR_*` (`[TODO]` 표시 = 실물로 확정할 값).
+
 ---
 
 ## Step 8. 이전 Isaac 버전 정리 (해당자만)
@@ -240,7 +259,7 @@ Step 6 이 전부 ✅ 인 뒤에만:
 | API/import 에러 | Isaac 버전이 6.2.0 인지 확인. 6-1 출력을 Claude Code 에 보여준다 |
 | 붐이 주저앉음 | `set_arm_drive_gains()` 가 `world.reset()` **전**에 호출됐는지 |
 | `import excavator_core` 실패 | 저장소 루트에서 실행했는지, 폴더 구조가 그대로인지 |
-| `19 passed` 미만 | `conda activate exc_core` 했는지, python 3.12 인지 |
+| `23 passed` 미만 | `conda activate exc_core` 했는지, python 3.12 인지 |
 
 참고: [Isaac Sim 6.2.0 Requirements](https://docs.isaacsim.omniverse.nvidia.com/6.2.0/installation/requirements.html) ·
 [Download](https://docs.isaacsim.omniverse.nvidia.com/6.2.0/installation/download.html) ·

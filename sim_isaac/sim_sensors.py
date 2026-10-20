@@ -17,7 +17,7 @@ from __future__ import annotations
 import numpy as np
 
 from excavator_core import interface as I
-from excavator_core.sensors import ImuReading, JointState, RgbdFrame
+from excavator_core.sensors import ImuReading, JointState, LidarScan, RgbdFrame
 
 
 def read_joints(robot, arm_idx, t: float = 0.0) -> JointState:
@@ -100,3 +100,69 @@ class D435ifSim:
         depth = np.where((depth >= self._near) & (depth <= self._far), depth, np.nan)
         h, v = self.actual_fov_deg()
         return RgbdFrame(rgb=rgb, depth=depth, hfov_deg=h, vfov_deg=v, t=t)
+
+
+class OusterSim:
+    """Ouster OS1 128ch RTX LiDAR 를 cab 에 달아 LidarScan(world 점군)으로 읽는다.
+
+    Isaac 6.2.0 (2026-10-20 실측):
+      isaacsim.sensors.experimental.rtx.{Lidar, LidarSensor, parse_generic_model_output_data}
+      Lidar.create(path, config="OS1", variant=I.LIDAR_ISAAC_VARIANT) — OS1 SR 전용 프로파일은
+      없어 128ch 프로파일을 쓰고 거리는 core(lidar.clip_range)에서 LIDAR_RANGE_M 으로 자른다.
+      출력은 CARTESIAN·WORLD 로 받아 world 점군 그대로 쓴다. 센서 에셋은 Isaac 온라인
+      에셋 서버에서 받는다(인터넷 필요).
+    - prim_path 를 **cab 링크 하위**로 주면 cab 과 같이 돈다. 생성은 world.reset() 전.
+    - draw=True 면 뷰포트에 점군을 그린다(GUI).
+    """
+
+    def __init__(self, prim_path, mount=I.LIDAR_MOUNT_CAB, pitch_deg=I.LIDAR_PITCH_DEG,
+                 draw=False, point_size=0.04):
+        from isaacsim.core.experimental.utils.app import enable_extension
+        enable_extension("isaacsim.sensors.rtx.nodes")         # GMO·draw writer 노드
+        from isaacsim.sensors.experimental.rtx import (Lidar, LidarSensor,
+                                                       parse_generic_model_output_data)
+        self._parse = parse_generic_model_output_data
+        self.prim_path = prim_path
+        self.lidar = Lidar.create(
+            prim_path, config="OS1", variant=I.LIDAR_ISAAC_VARIANT,
+            translations=np.array([list(map(float, mount))]),
+            attributes={"omni:sensor:Core:elementsCoordsType": "CARTESIAN",
+                        "omni:sensor:Core:outputFrameOfReference": "WORLD"})
+        self._set_local_pitch(prim_path, pitch_deg)
+        self.sensor = LidarSensor(self.lidar, annotators=["generic-model-output"])
+        if draw:
+            try:
+                self.sensor.attach_writer("draw-point-cloud", size=float(point_size),
+                                          color=[1.0, 0.1, 0.9, 1.0])
+            except Exception as ex:                          # 표시 실패해도 검출은 돈다
+                print(f"  점군 표시 writer 실패(무시): {type(ex).__name__}: {ex}")
+
+    @staticmethod
+    def _set_local_pitch(prim_path, pitch_deg):
+        """에셋 루트(prim_path)의 로컬 회전을 y축 pitch 로. 앞(+x)이 아래로 숙는다."""
+        import omni.usd
+        from pxr import Gf, UsdGeom
+        prim = omni.usd.get_context().get_stage().GetPrimAtPath(prim_path)
+        half = np.radians(pitch_deg) / 2.0
+        q = (float(np.cos(half)), 0.0, float(np.sin(half)), 0.0)
+        for op in UsdGeom.Xformable(prim).GetOrderedXformOps():
+            if op.GetOpType() == UsdGeom.XformOp.TypeOrient:
+                qt = Gf.Quatd if op.GetPrecision() == UsdGeom.XformOp.PrecisionDouble else Gf.Quatf
+                op.Set(qt(q[0], q[1], q[2], q[3]))
+                return
+        UsdGeom.Xformable(prim).AddOrientOp().Set(Gf.Quatf(*q))
+
+    def read(self, sensor_pos, t: float = 0.0) -> LidarScan | None:
+        """최근 한 회전 점군. 아직 데이터가 없으면 None. sensor_pos 는 FK(lidar.lidar_pose)."""
+        data, _ = self.sensor.get_data("generic-model-output")
+        if data is None or getattr(data, "shape", (1,))[0] == 0:
+            return None
+        g = self._parse(data)
+        if g.numElements == 0:
+            return None
+        pts = np.column_stack((np.asarray(g.x), np.asarray(g.y), np.asarray(g.z)))
+        inten = getattr(g, "scalar", None)
+        inten = np.asarray(inten, dtype=np.float64) if inten is not None else None
+        if inten is not None and len(inten) != len(pts):
+            inten = None
+        return LidarScan(points=pts, sensor_pos=sensor_pos, t=t, intensity=inten)

@@ -100,11 +100,36 @@ class RgbdFrame:
 
 
 @dataclass
+class LidarScan:
+    """3D LiDAR 한 회전(scan). 실물 Ouster OS1 / sim Isaac RTX LiDAR.
+
+    points     : (N,3) float64, **world 프레임** 미터. 반사 없는 빔은 넣지 않는다.
+    sensor_pos : (3,) 스캔 시점 센서 원점 world 좌표 (거리 클리핑 기준).
+    intensity  : (N,) 선택. 없으면 빈 배열.
+    """
+    points: np.ndarray
+    sensor_pos: np.ndarray
+    t: float = 0.0
+    intensity: np.ndarray | None = None
+
+    def __post_init__(self):
+        self.points = np.asarray(self.points, dtype=np.float64).reshape(-1, 3)
+        self.sensor_pos = np.asarray(self.sensor_pos, dtype=np.float64).reshape(3)
+        self.t = float(self.t)
+        self.intensity = (np.zeros(0) if self.intensity is None
+                          else np.asarray(self.intensity, dtype=np.float64).ravel())
+
+    def __len__(self) -> int:
+        return len(self.points)
+
+
+@dataclass
 class SensorFrame:
     """한 시점의 센서 묶음. 로깅·정책이 받는 단위."""
     joints: JointState
     imu: ImuReading | None = None
     rgbd: RgbdFrame | None = None
+    lidar: LidarScan | None = None
     t: float = 0.0
 
 
