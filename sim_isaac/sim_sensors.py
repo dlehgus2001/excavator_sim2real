@@ -112,17 +112,22 @@ class OusterSim:
       출력은 CARTESIAN·WORLD 로 받아 world 점군 그대로 쓴다. 센서 에셋은 Isaac 온라인
       에셋 서버에서 받는다(인터넷 필요).
     - prim_path 를 **cab 링크 하위**로 주면 cab 과 같이 돈다. 생성은 world.reset() 전.
-    - draw=True 면 뷰포트에 점군을 그린다(GUI).
+    - draw=True 면 show() 로 뷰포트에 점군을 그린다(GUI).
+    - ⚠️ 내장 `draw-point-cloud` writer 는 쓰지 않는다. `doTransform=True` 로 등록돼 점에 센서
+      자세를 곱하는데, WORLD 출력 점에 또 곱해져 지면이 기울어진 벽처럼 그려졌다(10-20 GUI).
+      대신 검출이 실제로 쓰는 world 점을 debug_draw 로 직접 그린다 — 보이는 것 = 계산하는 것.
     """
 
     def __init__(self, prim_path, mount=I.LIDAR_MOUNT_CAB, pitch_deg=I.LIDAR_PITCH_DEG,
-                 draw=False, point_size=0.04):
+                 draw=False, point_size=3.0):
         from isaacsim.core.experimental.utils.app import enable_extension
-        enable_extension("isaacsim.sensors.rtx.nodes")         # GMO·draw writer 노드
+        enable_extension("isaacsim.sensors.rtx.nodes")         # GMO annotator 노드
         from isaacsim.sensors.experimental.rtx import (Lidar, LidarSensor,
                                                        parse_generic_model_output_data)
         self._parse = parse_generic_model_output_data
         self.prim_path = prim_path
+        self.point_size = float(point_size)                    # 픽셀
+        self._draw = None
         self.lidar = Lidar.create(
             prim_path, config="OS1", variant=I.LIDAR_ISAAC_VARIANT,
             translations=np.array([list(map(float, mount))]),
@@ -132,10 +137,28 @@ class OusterSim:
         self.sensor = LidarSensor(self.lidar, annotators=["generic-model-output"])
         if draw:
             try:
-                self.sensor.attach_writer("draw-point-cloud", size=float(point_size),
-                                          color=[1.0, 0.1, 0.9, 1.0])
+                enable_extension("isaacsim.util.debug_draw")
+                from isaacsim.util.debug_draw import _debug_draw
+                self._draw = _debug_draw.acquire_debug_draw_interface()
             except Exception as ex:                          # 표시 실패해도 검출은 돈다
-                print(f"  점군 표시 writer 실패(무시): {type(ex).__name__}: {ex}")
+                print(f"  점군 표시 실패(무시): {type(ex).__name__}: {ex}")
+
+    def show(self, kept, removed=None, max_removed=20000):
+        """world 점군을 뷰포트에 다시 그린다. kept=검출에 쓰는 점(자홍), removed=몸·팔로
+        걸러낸 점(회색, 많으면 솎음). draw=False 면 아무것도 안 한다."""
+        if self._draw is None:
+            return
+        self._draw.clear_points()
+        if removed is not None and len(removed):
+            if len(removed) > max_removed:
+                removed = removed[::int(np.ceil(len(removed) / max_removed))]
+            n = len(removed)
+            self._draw.draw_points([tuple(p) for p in removed.tolist()],
+                                   [(0.55, 0.55, 0.6, 1.0)] * n, [self.point_size] * n)
+        if kept is not None and len(kept):
+            n = len(kept)
+            self._draw.draw_points([tuple(p) for p in kept.tolist()],
+                                   [(1.0, 0.1, 0.9, 1.0)] * n, [self.point_size] * n)
 
     @staticmethod
     def _set_local_pitch(prim_path, pitch_deg):

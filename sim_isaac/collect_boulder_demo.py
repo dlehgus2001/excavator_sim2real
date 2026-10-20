@@ -26,7 +26,7 @@ base 는 고정한다(재생·검증과 같은 지그). 저장 포맷은 **ep_00
 
 LiDAR (`--lidar`)
   Ouster OS1 128ch RTX LiDAR 를 cab 위(interface.LIDAR_MOUNT_CAB, 앞숙임 LIDAR_PITCH_DEG)에
-  달고 점군을 자홍색으로 그린다. 1 초마다 scan 을 core(`excavator_core.lidar`)로 self-filter
+  달고 점군을 그린다(자홍=검출에 쓰는 지형 점, 회색=몸·팔로 뺀 점). 1 초마다 scan 을 core(`excavator_core.lidar`)로 self-filter
   해 누적 지도(LidarMap)에 넣고 파일을 검출, 정답(드롭존 밖 brick 중심)과의 오차를 콘솔·
   패널에 낸다. 숙여 단 센서는 cab 이 향한 쪽만 보므로 **U/O 로 cab 을 돌려 훑을수록 지도가
   차고 오차가 준다.** L: 점군·지도·검출 스냅샷 → runs/lidar_<시각>.npz. B 리셋 시 지도도 초기화.
@@ -561,7 +561,7 @@ def main() -> int:
             pitch = args.lidar_pitch
         ouster = OusterSim(f"{pp}/cab/os1", pitch_deg=pitch, draw=not args.headless)
         print(f"  LiDAR: Ouster OS1 {I.LIDAR_ISAAC_VARIANT} @ cab{I.LIDAR_MOUNT_CAB} "
-              f"앞숙임 {pitch:.0f}°  (점군=자홍색)")
+              f"앞숙임 {pitch:.0f}°  (점군: 자홍=검출에 쓰는 점, 회색=몸·팔로 뺀 점)")
 
     robot = world.scene.add(api["Articulation"](prim_path=pp, name="excavator"))
     world.reset()
@@ -659,6 +659,13 @@ def main() -> int:
     lmap = LD.LidarMap.for_machine(geom) if ouster is not None else None
     lid = {"scan": None, "pts": None, "q": None, "pile": None, "stats": None, "text": None}
 
+    def rows_not_in(a, b):
+        """a 의 행 중 b 에 없는 것 (filter 는 점을 고르기만 하므로 값이 정확히 같다)."""
+        if len(b) == 0:
+            return a
+        v = lambda x: np.ascontiguousarray(x, dtype=np.float64).view([("", np.float64)] * 3).ravel()
+        return a[~np.isin(v(a), v(b))]
+
     def pile_truth(pos):
         """정답 = 드롭존 밖 brick 들의 중심 xy (퍼낸 뒤에도 남은 더미 기준)."""
         if pos is None:
@@ -673,6 +680,8 @@ def main() -> int:
             lid["text"] = "LiDAR: 아직 데이터 없음"
             return None
         pts, st = lmap.add(scan, q_now, geom)
+        if not args.headless:                            # 자홍=검출에 쓰는 점, 회색=몸·팔로 뺀 점
+            ouster.show(pts, rows_not_in(LD.clip_range(scan.points, scan.sensor_pos), pts))
         pile = lmap.detect(geom)
         lid.update(scan=scan, pts=pts, q=q_now.copy(), pile=pile, stats=st)
         truth = pile_truth(pos)

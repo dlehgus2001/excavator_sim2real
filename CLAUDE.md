@@ -59,7 +59,9 @@ URDF FK 가 ep_0044 기록 tip 과 **잔차 2.7e-6 m** 로 일치 (`tools/analyz
 - LiDAR API: `isaacsim.sensors.experimental.rtx.{Lidar, LidarSensor, parse_generic_model_output_data}`
   (신 API). `Lidar.create(path, config="OS1", variant=...)` 의 센서 에셋은 **온라인 에셋 서버**에서
   받는다(인터넷 필요). `CARTESIAN`·`WORLD` 출력으로 받아 world 점군을 그대로 쓴다. 래퍼는
-  `sim_sensors.OusterSim`. 점군 표시는 `draw-point-cloud` writer(`isaacsim.sensors.rtx.nodes` 활성화).
+  `sim_sensors.OusterSim`. ⚠️ 내장 `draw-point-cloud` writer 는 `doTransform=True` 라 WORLD 점에 센서
+  자세를 한 번 더 곱해 지면이 기울어진 벽으로 그려진다(10-20 GUI 실측) → 쓰지 않고 `OusterSim.show()` 가
+  검출에 쓰는 점을 `isaacsim.util.debug_draw` 로 직접 그린다(자홍=지형, 회색=몸·팔 제거분).
 - ⚠️ **LiDAR 를 수평으로 달면 가까운 파일이 안 보인다.** 수직 FOV ±22.5° 라 높이 4.7 m 에서 지면이
   11.9 m 밖에서야 잡힌다(실측). 그래서 앞으로 40° 숙여 단다(`LIDAR_PITCH_DEG`). 그 대신 cab 이 향한
   쪽만 가까이 보므로 **한 scan 으론 파일 반쪽만 보여 중심이 치우친다**(실측 0.77 m) → cab 을 돌리며
