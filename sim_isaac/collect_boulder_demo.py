@@ -567,20 +567,31 @@ def main() -> int:
         lifted = pos[:, 2] > 0.25
         return int(np.sum((d < args.cap_radius) & lifted & np.isfinite(d)))
 
-    def count_delivered(pos):
-        """울타리 안(드롭존 반경)에 담긴 돌 수 = 진짜 목표(배달량). 울타리가 미끄럼 유입을
-        막으므로 반경 안 = 부어 넣은 것. 벽 높이+여유 아래만(버킷에 실려 통과 중인 건 제외)."""
-        if pos is None:
-            return 0
+    def in_zone(pos):
+        """드롭존 울타리 안(반경·벽 높이+여유 아래)에 있는 돌 마스크. 버킷에 실려 통과 중인 건 제외."""
         dxy = np.linalg.norm(pos[:, :2] - drop_center[None, :2], axis=1)
         inside = pos[:, 2] < (args.drop_wall_h + 0.4)
-        return int(np.sum((dxy < args.drop_radius) & inside & np.isfinite(dxy)))
+        return (dxy < args.drop_radius) & inside & np.isfinite(dxy)
+
+    def count_delivered(pos, base=None):
+        """배달량 = 울타리 안 돌 수. 울타리가 미끄럼 유입을 막으므로 반경 안 = 부어 넣은 것.
+        base(녹화 시작 시 위치)를 주면 **그때 이미 안에 있던 돌은 뺀다** — 안정화 중 튀어
+        들어간 돌이나 이전 에피소드의 잔여가 배달로 잡히던 버그(2026-10-20) 방지."""
+        if pos is None:
+            return 0
+        m = in_zone(pos)
+        if base is not None:
+            m &= ~in_zone(np.asarray(base))
+        return int(np.sum(m))
 
     # 돌더미를 물리로 안정시킨다(자리잡기). 범위가 좁아 겹침이 작아 200스텝이면 충분.
     banner("돌더미 안정화 중…")
     for _ in range(200):
         robot.apply_action(AA(joint_positions=q_full))
         world.step(render=not args.headless)
+    n_pre = count_delivered(bio.positions())
+    if n_pre:
+        print(f"  ⚠ 안정화 직후 드롭존 안에 이미 돌 {n_pre}개 — 배달 수에서는 빠진다")
 
     # ── 키보드 ──────────────────────────────────────────────────────
     import carb.input
@@ -639,7 +650,7 @@ def main() -> int:
             return
         final_pos = bio.positions()
         cap_final = count_captured(q_now, final_pos)
-        delivered = count_delivered(final_pos)
+        delivered = count_delivered(final_pos, base=rec["init"])
         moved = 0
         if rec["init"] is not None:
             init = np.asarray(rec["init"])
@@ -735,7 +746,7 @@ def main() -> int:
         if step % hud_every == 0:
             pos_live = bio.positions()
             cap_live = count_captured(q_now, pos_live)
-            deliv_live = count_delivered(pos_live)
+            deliv_live = count_delivered(pos_live, base=rec["init"] if rec["on"] else None)
             state = f"●REC {len(rec['acts'])}f" if rec["on"] else "정지"
             if panel is not None:
                 saved = last_saved["path"].name if last_saved["path"] is not None else "-"
