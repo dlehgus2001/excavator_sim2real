@@ -27,3 +27,6 @@ runs_*/
 # 실행 산출물 (각자 생성)
 runs/
 demos/boulder_*.npz
+
+# 개인 scratch 산출물
+tmp/

@@ -130,14 +130,40 @@ def drop_robot_points(pts, chain_pts, radius: float = 0.8) -> np.ndarray:
     if len(pts) == 0:
         return pts
     keep = np.ones(len(pts), dtype=bool)
+    cols = point_columns(pts)
     for a, b in zip(chain[:-1], chain[1:]):
         ab = b - a
         denom = float(ab @ ab) + 1e-12
-        t = np.clip((pts - a) @ ab / denom, 0.0, 1.0)
+        # 선분 AABB(+radius+AABB_MARGIN_M) 밖의 점은 거리 > radius 가 확실하다 → 정확한
+        # 거리 계산은 안쪽 후보만 (같은 식). NaN·inf 점은 후보로 남아 원래처럼 버려진다.
+        near = near_aabb(cols, np.minimum(a, b), np.maximum(a, b), radius + AABB_MARGIN_M)
+        sub = pts[near]
+        t = np.clip((sub - a) @ ab / denom, 0.0, 1.0)
         proj = a[None, :] + t[:, None] * ab[None, :]
-        d = np.linalg.norm(pts - proj, axis=1)
-        keep &= (d > radius)
+        d = np.linalg.norm(sub - proj, axis=1)
+        keep[near[~(d > radius)]] = False
     return pts[keep]
+
+
+# AABB 사전 거르기 여유. 좌표 100 m 규모의 반올림 오차(~1e-13 m)보다 훨씬 커서
+# 상자 밖 판정이 정확 계산 결과(거리 > 반경)와 어긋날 수 없다.
+AABB_MARGIN_M = 1e-3
+
+
+def point_columns(pts):
+    """점(N,3)의 연속 열 사본 x, y, z 와 NaN·inf 점 마스크 (상자 사전판정용, 열 단위가 빠르다)."""
+    x, y, z = (np.ascontiguousarray(pts[:, k]) for k in range(3))
+    return x, y, z, ~(np.isfinite(x) & np.isfinite(y) & np.isfinite(z))
+
+
+def near_aabb(cols, lo, hi, pad: float) -> np.ndarray:
+    """[lo-pad, hi+pad] 상자 안(경계 포함)이거나 NaN·inf 인 점의 인덱스 = 정확 판정 후보.
+    나머지는 상자 밖이 확실하다. 비유한 점은 원래 식이 내는 결과를 그대로 따르게 후보로 둔다."""
+    x, y, z, bad = cols
+    lo = np.asarray(lo, dtype=np.float64) - pad
+    hi = np.asarray(hi, dtype=np.float64) + pad
+    inside = (x >= lo[0]) & (x <= hi[0]) & (y >= lo[1]) & (y <= hi[1]) & (z >= lo[2]) & (z <= hi[2])
+    return np.flatnonzero(inside | bad)
 
 
 # ─────────────────────────────────────────────────────────────────────
@@ -193,7 +219,7 @@ def carve_bucket(grid, spec: GridSpec, tip_xy, cut_z: float, radius: float):
     않는다(내렸다 다시 올려도 안 채움). 제거부피 = Σ(높이감소)·셀면적 → 버킷 적재량과 대조.
 
     이 함수로 heightmap 이 사이클 동안 진화한다 — BC 의 '정적 지형' 한계를 푼다.
-    ⚠️ soil 저항(`soil.py`)과는 독립. 힘 model 은 저항을, 이건 지형 변화를 담당한다.
+    ⚠️ 흙 저항 물리(MPM, `soil_mpm/`)와는 독립. 이건 운동학적 지형 변화만 담당한다.
     """
     g = np.array(grid, dtype=np.float64)
     centers = spec.cell_centers()
@@ -268,28 +294,32 @@ def fill_gaps(grid, max_iters: int = 64) -> np.ndarray:
 #  파일 검출 — 격자에서 굴착 대상을 찾는다
 # ─────────────────────────────────────────────────────────────────────
 def _largest_blob(mask: np.ndarray) -> np.ndarray:
-    """4-이웃 최대 연결성분 마스크 (scipy 없이 BFS)."""
-    seen = np.zeros_like(mask, dtype=bool)
-    best = np.zeros_like(mask, dtype=bool)
-    n_best = 0
-    idxs = np.argwhere(mask)
-    for si, sj in idxs:
-        if seen[si, sj]:
+    """4-이웃 최대 연결성분 마스크 (scipy 없이 BFS).
+
+    같은 크기면 행우선 순서로 먼저 만난 성분. 셀 접근은 numpy 스칼라 대신 평탄화한
+    파이썬 리스트로 한다(결과 동일, 파이썬 루프 비용만 줄임).
+    """
+    mask = np.asarray(mask)
+    rows, cols = mask.shape
+    best = np.zeros(mask.shape, dtype=bool)
+    flat = mask.ravel().astype(bool).tolist()
+    seen = [False] * len(flat)
+    best_comp: list = []
+    for start in np.flatnonzero(mask).tolist():
+        if seen[start]:
             continue
-        q = deque([(si, sj)]); comp = []
-        seen[si, sj] = True
+        q = deque([start]); comp = []
+        seen[start] = True
         while q:
-            i, j = q.popleft(); comp.append((i, j))
-            for di, dj in ((1, 0), (-1, 0), (0, 1), (0, -1)):
-                ni, nj = i + di, j + dj
-                if (0 <= ni < mask.shape[0] and 0 <= nj < mask.shape[1]
-                        and mask[ni, nj] and not seen[ni, nj]):
-                    seen[ni, nj] = True; q.append((ni, nj))
-        if len(comp) > n_best:
-            n_best = len(comp)
-            best = np.zeros_like(mask, dtype=bool)
-            for i, j in comp:
-                best[i, j] = True
+            k = q.popleft(); comp.append(k)
+            i, j = divmod(k, cols)
+            for ok, nk in ((i + 1 < rows, k + cols), (i > 0, k - cols),
+                           (j + 1 < cols, k + 1), (j > 0, k - 1)):
+                if ok and flat[nk] and not seen[nk]:
+                    seen[nk] = True; q.append(nk)
+        if len(comp) > len(best_comp):
+            best_comp = comp
+    best.ravel()[best_comp] = True
     return best
 
 

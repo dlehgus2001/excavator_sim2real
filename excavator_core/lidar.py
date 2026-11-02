@@ -73,14 +73,31 @@ def clip_range(pts, sensor_pos, near: float = LIDAR_RANGE_M[0],
                far: float = LIDAR_RANGE_M[1]) -> np.ndarray:
     """센서에서 [near, far] 거리 안의 점만."""
     pts = np.asarray(pts, dtype=np.float64).reshape(-1, 3)
-    d = np.linalg.norm(pts - np.asarray(sensor_pos, float).reshape(1, 3), axis=1)
-    return pts[(d >= near) & (d <= far)]
+    sensor = np.asarray(sensor_pos, float).reshape(1, 3)
+    # 축별 최대 |차| m 으로 m ≤ d ≤ √3·m. 여유(AABB_MARGIN_M)를 두고 확실히 안/밖인 점은
+    # 그대로 정하고, 경계 근처·NaN·inf 만 원래 식(norm)으로 판정한다 → 결과 동일.
+    m = np.abs(pts[:, 0] - sensor[0, 0])
+    np.maximum(m, np.abs(pts[:, 1] - sensor[0, 1]), out=m)
+    np.maximum(m, np.abs(pts[:, 2] - sensor[0, 2]), out=m)
+    pad = G.AABB_MARGIN_M
+    keep = (m >= near + pad) & (m * np.sqrt(3.0) <= far - pad)
+    unsure = np.flatnonzero(~keep & ~(m > far + pad))
+    d = np.linalg.norm(pts[unsure] - sensor, axis=1)
+    keep[unsure] = (d >= near) & (d <= far)
+    return pts[keep]
 
 
-def _in_box(pts, origin, yaw, box) -> np.ndarray:
+def _in_box(pts, cols, origin, yaw, box) -> np.ndarray:
     center, half = (np.asarray(v, dtype=np.float64) for v in box)
-    local = (pts - origin) @ _rz(yaw)          # world → 프레임 로컬 (R^T 곱 = 행벡터에 R)
-    return np.all(np.abs(local - center) <= half, axis=1)
+    rot = _rz(yaw)
+    # 회전 상자의 world AABB(+여유) 밖 점은 확실히 상자 밖 → 정확한 판정은 안쪽 후보만.
+    mid = np.asarray(origin, dtype=np.float64) + rot @ center
+    reach = np.abs(rot) @ half
+    near = G.near_aabb(cols, mid - reach, mid + reach, G.AABB_MARGIN_M)
+    local = (pts[near] - origin) @ rot          # world → 프레임 로컬 (R^T 곱 = 행벡터에 R)
+    inside = np.zeros(len(pts), dtype=bool)
+    inside[near] = np.all(np.abs(local - center) <= half, axis=1)
+    return inside
 
 
 def drop_body_points(pts, q_cab: float, geom: ArmGeometry, base_yaw: float = 0.0,
@@ -89,8 +106,9 @@ def drop_body_points(pts, q_cab: float, geom: ArmGeometry, base_yaw: float = 0.0
     pts = np.asarray(pts, dtype=np.float64).reshape(-1, 3)
     if len(pts) == 0:
         return pts
-    body = _in_box(pts, geom.base_xyz, base_yaw, box_base)
-    body |= _in_box(pts, cab_origin(geom), base_yaw + q_cab, box_cab)
+    cols = G.point_columns(pts)
+    body = _in_box(pts, cols, geom.base_xyz, base_yaw, box_base)
+    body |= _in_box(pts, cols, cab_origin(geom), base_yaw + q_cab, box_cab)
     return pts[~body]
 
 

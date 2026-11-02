@@ -1,7 +1,7 @@
 # excavator_sim2real — 굴착기 sim 토대 (Isaac Sim 6.2.0)
 
 SNU 토목 HRG Lab. 실물 크기 굴착기 USD(붐 4.571 m)를 Isaac Sim 에 띄우고
-**brick(boulder) 더미 상호작용 · 관절 각도 센싱 · 3D LiDAR(Ouster OS1) pile 검출**을
+**brick(boulder) 더미 상호작용 · MPM 흙–굴착기 상호작용 · 관절 각도 센싱 · 3D LiDAR(Ouster OS1) pile 검출**을
 하는 공용 토대다. 각 연구원은 이 위에서 자기 연구를 새로 시작한다.
 
 설치·실행은 `SETUP.md`. 이 파일은 규칙과 확정된 사실만 담는다.
@@ -10,7 +10,8 @@ SNU 토목 HRG Lab. 실물 크기 굴착기 USD(붐 4.571 m)를 Isaac Sim 에 �
 
 ```
 excavator_core/   순수 파이썬 + numpy.  isaacsim/omni/pxr/carb import 금지.  실기(Jetson)와 공용.
-sim_isaac/        Isaac Sim 에만 의존.  씬·센서·물리.
+soil_mpm/         GPU MPM 흙 (NVIDIA Warp). Isaac 불필요 — Isaac Sim·Lab·단독 공용. 수식 기준은 core.
+sim_isaac/        Isaac Sim / Isaac Lab 에만 의존.  씬·센서·물리.
 tools/            분석 스크립트 (Isaac 불필요).
 tests/            Isaac 없이 전부 통과해야 한다.
 assets/           굴착기 USD(자체 완결) + URDF.
@@ -19,7 +20,9 @@ demos/            ep_0044.npz = 참조 데모(운동학 기준).
 
 ### 골든 룰
 1. **`excavator_core/` 는 Isaac 계열을 절대 import 하지 않는다.** `test_no_isaac_imports` 가 검사.
-2. **`tests/` 는 Isaac 없이 전부 통과한다.** 현재 기준선 **24 passed**.
+2. **`tests/` 는 Isaac 없이 전부 통과한다.** 현재 기준선 **82 passed, 1 skipped** (2026-11-02).
+   skip 1 = `test_soil_mpm_warp.py`(warp 필요). Isaac 파이썬(`C:\isaacsim\python.bat -m pytest tests`)에선
+   **89 passed** (pytest 는 `python.bat -m pip install pytest` 로 설치).
 3. 상수는 **`excavator_core/interface.py` 한 곳**에서만 정의. sim 은 이걸 읽는다.
 4. 상수에는 출처 태그: `[URDF]` `[SPEC]` `[SIM]` `[FIT]` `[TODO]`. 추정값을 확정처럼 두지 않는다.
 5. 판단·기하(FK/IK·격자·pile 검출)는 core, sim 은 센서값을 채우는 껍데기.
@@ -74,15 +77,36 @@ URDF FK 가 ep_0044 기록 tip 과 **잔차 2.7e-6 m** 로 일치 (`tools/analyz
 - **회전 드라이브 USD 속성은 degree 기준.** `set_arm_drive_gains()` 가 rad↔deg 변환
   (강성·감쇠 ÷57.296, 속도 ×57.296). 인자는 rad 기준. **`world.reset()` 전에 호출.**
   USD 원본 게인(stiffness 625)은 너무 물러 붐이 중력에 주저앉는다 → 1.6e7 / 2.5e4 사용.
+- **MPM 흙 결합 (11-01 실측, 자세한 건 `docs/soil_mpm.md`)**: MPM 버킷 = FK(관절 목표 + 저역통과(실측 − 목표),
+  τ 0.3 s). 실측 자세를 그대로 쓰면 분할 결합의 부가질량 불안정으로 떤다. **Isaac Lab 은
+  `PhysxCfg(enable_external_forces_every_iteration=False)` 필수**(Isaac Sim World 기본값과 같게) — Lab 기본 True 에선
+  같은 흙 반력에 붐이 2.6 m 튀었다. 사용자 이름이 한글이라 NVRTC 가 임시 경로를 못 쓴다 →
+  `soil_mpm.use_ascii_temp()` (warp 를 쓰기 전 import 만 하면 된다).
+  사람·정책이 관절 속도를 직접 낼 땐 버킷을 흙에 찍는 반력이 구동 한계를 넘어 팔이 튄다 → 텔레옵은 흙 반력의
+  관절 토크로 속도를 줄이는 유압 압력-유량 특성(`TELEOP_STALL_FRACTION`)을 쓴다. MPM 버킷을 실측 쪽으로
+  당기는 방법은 더 나빴다(2.3 MN).
+  **공용 드라이브 감쇠(2.5e4)는 감쇠비 ≈ 0.03** 이라 흙에 눌린 팔이 늦은 흙 반력(음의 감쇠)에 출렁였다 → MPM 흙 씬은
+  `MPM_DRIVE_DAMPING`(2.5e5) + 목표 속도를 드라이브 속도 목표로 함께 건다. 텔레옵 키 → 목표는 계단으로 바꾸지
+  말고 `soil_mpm.TeleopValves`(스풀·릴리프·한계 쿠션)를 거친다 — 계단·점프 목표는 MPM 버킷이 흙을 때려
+  입자를 튀겼다(11-01).
+  **흙은 굴착기 전체와 부딪힌다**: 버킷 = USD 콜라이더 여섯 장, 차체·cab·붐·스틱 = **보이는 메시** 껍질
+  (`MPM_LINK_SHELL_M`). PhysX 콜라이더는 링크마다 상자 하나라 모양이 다르고, ⚠️ **USD 스틱 콜라이더는 관절 부근 0.52 m
+  상자뿐**이다(보이는 스틱 3.8 m) — PhysX 충돌(brick·지면)에 스틱을 쓸 땐 에셋부터 고친다.
+  ⚠️ **보이는 버킷은 윗판이 막혀 있고 입구가 앞(x = 0 면)**인데 USD 버킷 콜라이더엔 윗판이 없고 옆판 안쪽면이 보이는
+  벽과 같다 → MPM 은 `S.BUCKET_MPM_PANELS`(옆판 5 cm 안으로 + 윗판)를 쓴다. 안 그러면 흙이 옆벽을 뚫고 나와 보였다(11-01).
+  **기본 흙 = 축축한 모래**(ρ 1900, 겉보기 점착력 3 kPa, 인장 1 kPa — 사용자 결정 11-02), 더미 11 m³(r 2.6/h 1.56).
+  건조 모래는 `S.DRY_SAND`. 완전 포화·수중 흙은 간극수압이 필요해 이 단상 모델로 못 푼다. 축축한 모래는 흙 속에서
+  붐이 구동 한계에 닿아 스크립트 사이클이 0.06~0.1 rad 처진다 → 스모크 판정은 흙 밖 추종 < 0.05 / 흙 속 처짐 < 0.15 rad.
 - base 는 바퀴로 선 free base. 검증·데모 수집 시 `pin_base_to_world()` 로 고정한다.
 - base_link 높이는 씬 배치값(빈 씬 0.7021 m, ep_0044 씬 1.435 m). `K.geom_from_scene()` 으로 읽어 쓴다.
 
-## 세 가지 기능의 현재 상태
+## 기능의 현재 상태
 
 | 기능 | 파일 | 상태 |
 |---|---|---|
 | brick(boulder) 상호작용 | `sim_isaac/collect_boulder_demo.py` | 6.2.0 동작(GUI 확인). 키보드 텔레옵 scoop→swing→드롭존 dump, 데모 npz 저장 |
 | 관절 각도 센싱 | `excavator_core/sensors.py`, `sim_isaac/sim_sensors.py` | **흉내 수준으로 고정**(sim 관절값 → `JointState`). 엔코더 모델링은 각자 확장 |
+| 흙(MPM)–굴착기 상호작용 | `soil_mpm/solver.py`(Warp), `excavator_core/soil_mpm.py`, `sim_isaac/soil_mpm_scene.py`·`smoke_soil_mpm.py`·`teleop_soil_mpm.py`, `sim_isaac/isaaclab_soil_mpm_env.py`·`run_isaaclab_soil_mpm.py` | Kumar lab(UT Austin) CB-Geo Mohr-Coulomb·마찰 접촉 이식, 양방향 결합(버킷·스틱·붐·cab·차체 전부와 충돌, 11-01). Isaac Sim·Lab(4 env) 스크립트 사이클 통과(11-02 축축한 모래·11 m³ 더미, ≈ 530 kg 하역). 키보드 텔레옵 GUI 확인(11-01, brick 과 같은 키 + B 리셋·C 자동 사이클·P 캡처). 재료 보정은 `[TODO]`. **`docs/soil_mpm.md`** |
 | 3D LiDAR pile 검출 | `excavator_core/lidar.py`(self-filter·누적 지도·검출) + `gridmap.py`, `sim_sensors.OusterSim`, `collect_boulder_demo.py --lidar` | 6.2.0 동작(GUI 확인 10-20). 정면 고정(기본)/cab 장착 선택. 장착 위치·숙임·SR 최대거리는 `[TODO]` — 실험장 배치·데이터시트로 확정 |
 
 brick 특성: 직육면체 5종(analytic box collider → 수백 개도 실시간), HCP 원뿔 더미 world(4,−3),
