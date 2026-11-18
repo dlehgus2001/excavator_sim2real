@@ -1,8 +1,15 @@
 # excavator_sim2real — 굴착기 sim 토대 (Isaac Sim 6.2.0)
 
-SNU 토목 HRG Lab. 실물 크기 굴착기 USD(붐 4.571 m)를 Isaac Sim 에 띄우고
+SNU 토목 HRG Lab. 굴착기를 Isaac Sim 에 띄우고
 **brick(boulder) 더미 상호작용 · MPM 흙–굴착기 상호작용 · 관절 각도 센싱 · 3D LiDAR(Ouster OS1) pile 검출**을
 하는 공용 토대다. 각 연구원은 이 위에서 자기 연구를 새로 시작한다.
+
+**기본 굴착기 = 실기 모형**(사용자 결정 11-19): Fumotec PC-490(Komatsu PC490LC 1:14.5 무한궤도 RC, 붐 49 cm · 19 kg).
+모델 `assets/urdf_real/excavator_real.urdf`, 상수 `I.REAL_*`, 기본 실행 `sim_isaac/teleop_real.py`(보기만 `view_urdf.py`, 기본
+`--model real`). 새 기능·질문에서 "굴착기"는 이것을 뜻한다. **실물 크기 시뮬 굴착기**(USD, 붐 4.571 m, 상수 `I.P_BOOM`·
+`I.JOINT_LIMITS` 등 이름에 REAL 이 없는 것)는 brick·MPM 흙·LiDAR·Isaac Lab·데모 재생 씬이 쓰며, 아직 실기 모형으로 옮기지
+않았다(옮기려면 brick 크기·흙 입자 간격·흙 상수·LiDAR 배치를 1:14.5 로 다시 잡는다). 기본 상수 이름은 바꾸지 않았다 —
+실물 크기 씬·테스트·학습된 정책이 그대로 쓴다.
 
 설치·실행은 `SETUP.md`. 이 파일은 규칙과 확정된 사실만 담는다.
 
@@ -20,10 +27,10 @@ demos/            ep_0044.npz = 참조 데모(운동학 기준).
 
 ### 골든 룰
 1. **`excavator_core/` 는 Isaac 계열을 절대 import 하지 않는다.** `test_no_isaac_imports` 가 검사.
-2. **`tests/` 는 Isaac 없이 전부 통과한다.** 현재 기준선 **111 passed, 1 skipped** (2026-11-10, + 관절 한계 2 · 작동기 1 · 밸브 관절별 1 · 사이클 진입 5.
+2. **`tests/` 는 Isaac 없이 전부 통과한다.** 현재 기준선 **133 passed, 1 skipped** (2026-11-18 + URDF 내보내기 6 · 실기 URDF 2 · 실기 형상·물리·궤도·간섭·디자인 14. 11-10: + 관절 한계 2 · 작동기 1 · 밸브 관절별 1 · 사이클 진입 5.
    11-03: free base 14 · 질량 4 · 흙 지표 1 · 흙 프리셋 1).
    skip 1 = `test_soil_mpm_warp.py`(warp 필요). Isaac 파이썬(`C:\isaacsim\python.bat -m pytest tests`)에선
-   **119 passed** (pytest 는 `python.bat -m pip install pytest` 로 설치).
+   **141 passed** (pytest 는 `python.bat -m pip install pytest` 로 설치).
 3. 상수는 **`excavator_core/interface.py` 한 곳**에서만 정의. sim 은 이걸 읽는다.
 4. 상수에는 출처 태그: `[URDF]` `[SPEC]` `[SIM]` `[FIT]` `[TODO]`. 추정값을 확정처럼 두지 않는다.
 5. 판단·기하(FK/IK·격자·pile 검출)는 core, sim 은 센서값을 채우는 껍데기.
@@ -38,6 +45,70 @@ P_BUCKET=(0.226,0,-3.150)  P_TIP_IN_BUCKET=(0.250,0,-1.433)   관절 부호 +1, 
 에셋 원본(I.JOINT_LIMITS_USD):     boom[-0.6981,0.5091] stick[-0.7131,1.2217] bucket[-0.1000,2.7800] cab[±π]
 ```
 URDF FK 가 ep_0044 기록 tip 과 **잔차 2.7e-6 m** 로 일치 (`tools/analyze_demo.py`).
+**밖으로 넘길 URDF 는 `assets/urdf/excavator.urdf`**(+ `meshes/*.stl`) — `sim_isaac/export_urdf.py` 가 interface(운동학·위 한계·
+작동기 한계·`bucket_tip`)와 USD(보이는 메시·spec 질량 13.5 t)로 만든다(11-18). interface 를 바꾸면 다시 실행한다
+(`tests/test_urdf.py` 가 어긋남을 잡는다). `assets/excavator.urdf` 는 cab·스틱·버킷 원점부터 USD 와 달라 쓰지 않는다.
+⚠️ **실기(Fumotec PC-490 = Komatsu PC490LC 1:14.5 무한궤도 RC 모형)는 이 에셋을 줄인 것이 아니다** — 실측(11-18 줄자)
+붐 49 · 암 23.5 · 버킷 핀→날끝 16.5 cm 인데 에셋 ÷14.5 는 31.5 / 21.8 / 10.0 cm. 실기 URDF 는
+**`assets/urdf_real/excavator_real.urdf`** + `meshes/*.stl`(`tools/export_real_urdf.py`, 값 `I.REAL_*`, FK `kinematics.geom_real`):
+base_link = 선회축이 지면과 만나는 점, 관절각 0 = 링크 일직선·붐 수평(엔코더 offset 은 보정 대상), 한계·토크는 모름.
+형상(`core real_shape`, 보이는 형상 = 충돌 형상) = Komatsu PC490LC-11 사양서 치수 ÷ 14.5(궤도·상부·높이·폭, 사양 붐 7000 /
+암 3400 mm 가 줄자와 맞아 축척 확인) + 영상 옆모습을 민 메시(붐·암·버킷). 붐·암 폭은 PC490 추정 0.8 / 0.6 m ÷ 14.5(공개 자료 없음).
+**물리는 "예전 시뮬 모델처럼"(사용자 11-18, 전부 나중에 보정)**: 질량 전체 19 kg(사용자 18~20 kg)을 사양서 부품 비율로 ·
+관절 한계 = 예전 `JOINT_LIMITS` 와 같은 물리 자세를 실기 관절각으로 환산(`REAL_SIM_JOINT_OFFSET`, 붐 [−68.6, 36.4] · 암 [55.5,
+158.4] · 버킷 [−35.8, 153.5]°, cab ±10 바퀴) · 토크 = PC490 사양서 힘 × 팔 길이 × Froude 축척(s⁴ × 질량비): 붐 36 · 암 33 ·
+버킷 18 · 선회 18 N·m(선회는 예전처럼 실기의 5 배) · 속도 = 예전 값 그대로 · 드라이브 = 토크 한계에서의 처짐이 예전과 같게
+강성 1936 / 감쇠 0.79(처음 s⁴ 축척 430 은 붐 추종 0.054 rad 로 물렀다). `view_urdf --physics`(중력·드라이브, 20 s 사인파):
+실기 추종 최대 0.010/0.005/0.001/0.005 rad · 토크/한계 0.54/0.19/0.09/0.45, 같은 조건 시뮬 URDF 0.009/0.006/0.003/0.010.
+**실기 텔레옵 `sim_isaac/teleop_real.py`**(11-18, 흙 없음 — 사용자 "흙은 일단 냅두고"): 예전 텔레옵과 같은 키·
+`TeleopValves`(정지 토크 = 실기 토크 × 0.9, 강성 = 실기 강성) + **궤도로 지면에 선다**(`--stance ground` 기본, `pinned` 고정):
+하부 비고정, 지면 μ 0.8(결합 max — 가져온 콜라이더는 instance 안이라 재질을 지면 쪽에 건다 `set_ground_friction`), 궤도는
+하부에 붙은 채. 판정 core `base_state.track_state`(궤도 바닥 네 모서리, 문턱 3 mm) + `LiftTracker`. 카운터웨이트(사양 9570 kg
+몫 = 3.7 kg)를 상부 뒤 상자에 — 없으면 상부 무게중심이 앞이라 팔을 뻗으면 넘어간다. 관절 범위 어디서도 정적으로 안 넘어진다
+(앞 무게중심 최대 0.053 / 앞 궤도 끝 0.183 m, 옆 0.042 / 0.094 m — 테스트). 헤드리스 가상 키 점검(`runs/teleop_real_check`):
+붐 4 s 내려 땅 누르기 → 앞 들림 0.24 m · 51°(예전처럼 버킷이 받친 채 차체가 들린다) → 올리면 복귀, 선회 4 s 밀림 0.4 mm,
+토크/한계 최대 0.87/0.73/0.54/0.57. GUI 6 s(가상 키·한글 패널·캡처) 통과 — 눈으로 60 s 보기는 아직.
+importer 공용 함수 `_bootstrap.use_ascii_tempdir`·`import_urdf_stage`(view_urdf·teleop_real 공용).
+**관통 막기(11-18, 사용자 "부딪히면 멈추게")**: ① 처음 형상은 상부를 폭 전체로 채우고 붐 끝이 꽉 찬 판이라 기본 자세에서부터
+붐 발이 상부에·암이 붐 끝에 묻혀 있었다 → 실기처럼 상부 앞 가운데 **홈**(붐 발 자리)·붐 끝 **포크**(암을 감쌈). ② PhysX 자기
+충돌은 관절로 바로 이어진 두 링크를 검사하지 않는다 → 이웃 쌍은 간섭 스캔(core `real_shape.adjacent_contacts`, 옆으로 겹치는
+부분끼리의 옆모습)으로 찾은 **닿는 각 − 1°** 에서 관절 한계로 멈춘다(`REAL_CONTACT_ANGLE_DEG`: 암 접기 151° · 버킷 펴기 −16°,
+나머지는 시뮬 기반 한계 안에서 안 닿음 → `REAL_JOINT_LIMITS_SIM` 과 교집합). ③ 이웃이 아닌 쌍(버킷 ↔ 붐·상부·궤도 등)은
+importer `allow_self_collision` 으로 부딪혀 멈춘다. 헤드리스 점검(`runs/teleop_real_collide`): 암 접기는 150° 에서 서고, 버킷을
+말면 붐에 닿아 1.6 rad 에서 멈춘다(토크/한계 ≈ 1, 발산 없음). GUI 캡처로 눈으로 확인.
+**디자인(보기용, 충돌·질량과 별개, 11-18 v6)**: core `real_design.visual_parts`(부품 268 개) → 링크·색마다 한 STL
+(`meshes/visual/<링크>_<색>.stl`, 26 개). 실제 PC490LC-11 생김새: 슈 49 장·3 줄 그라우저·체인 레일·롤러 8+2·톱니 구동륜·
+계단식 유동륜·처진 위 궤도, 선회 베어링, 노란 엔진룸 + 어두운 덮개(환기구), 매끈한 카운터웨이트·후미등, 두 단 탱크·난간·계단,
+창틀·4 분할 유리·거울·작업등이 있는 운전실, 실린더 귀·받침, 붐 배관·클램프, 매끈한 버킷·가늘어지는 톱니. 상표 표시 없음.
+상수는 `REAL_COLORS`·`REAL_DESIGN`·`REAL_DESIGN_GEOM`(보이는 형상 전용 — 충돌·질량 상수는 건드리지 않는다).
+움직이는 그림(`sim_isaac/real_visuals`): 유압 실린더 4(끝 캡·글랜드·씰·로드 눈), 버킷 4 절 링크 장치(`real_design.
+bucket_linkage`, 관절 범위 전체에서 닫힘), 붐–암 관절 호스 — URDF 로 못 나타내 매 step 다시 놓는다. 재질 거칠기·금속감은
+`polish_materials`(가져온 보이는 형상만 instance 를 풀어 고친다). **Codex `gpt-6-astra`(effort high) 읽기 전용 디자인 검토 4 회**:
+1 차 14 항목(엔진룸–운전실 2.5 cm 겹침·뒤집힌 상자·뜬 실린더 핀·유리 뚫은 와이퍼·지면 아래 그라우저 등) → v3, 2 차(H 링크 웹이
+버킷 다 말 때 암 끝 관통·롤러 겹침·유동륜–레일 관통·뜬 계단·손잡이) → v4 (수치 결함은 `test_design_clearances_from_review`), 3 차(붐–암 관절 호스가 붐·암 몸체를 지남 → 양 끝 고정 엘보 +
+움직이는 구간은 옆 y = ±0.036, 엔진룸 옆 가로 루버 세 칸, 트랙 프레임 이음새·볼트·유동륜 테두리, 덜 넓적한 날) → v5,
+4 차(루버가 한 덩어리로 보임 → 밝은 판 0.8 mm 돌출, 떠 있던 볼트·경첩, 호스 길이가 관절각 따라 0.114~0.137 m 로 변함 →
+`HOSE_LEN` 0.140 m 일정) → v6. v6 운전실은 **속이 비어 있다**(옆벽 = 창 둘레 띠, 좌석·조작대·조이스틱, 유리 불투명도 0.4 =
+`real_visuals.OPACITY`). 검토자 최종 평: 비례·자세·카운터웨이트·버킷은 PC490LC-11 다운 시뮬 에셋, 균일한 표면·단순한
+바퀴·프레임 디테일은 아직 CAD 모형 티가 난다. 호스는 `test_joint_hoses_stay_outboard`.
+꼬리 반경만 검토 제안(사양 25 cm)을 따르지 않았다 — 영상의 모형 꼬리 20.6 cm(선회축 5.3 cm 기준), 검토자도 2 차에서 수용.
+`teleop_real --view iso|side|cab|rear|front|bucket`. GUI 는 **실시간 맞추기**가 기본(11-19): 물리 매 step 그리면 화면 ≈ 28 fps 에
+묶여 실시간 0.46 배로 느렸다 → 따라잡았을 때만 그리고(최소 4 step 에 한 번) 앞서면 기다린다. 실측 sim/wall 1.00 · 26 fps
+(`runs/realtime_check`). `--no-realtime` = 예전 방식. 관절 속도 자체(`REAL_JOINT_MAX_VELOCITY` = 실물 값, Froude 면 ×3.8)는 실기 로그로 보정 `[TODO]`. ⚠️ PowerShell 5 의 `Get-Content -Raw | Set-Content` 로 파일을 고치지 말 것 —
+UTF-8 한글을 CP949 로 읽어 깨뜨렸다(11-18, interface.py·real_design.py 를 복구했다).
+아직 없는 것: 흙(MPM) 결합(12 cm 버킷이면 입자 간격·흙 상수를 실제 크기 흙으로 다시 잡아야 한다), 궤도 주행, brick 씬. 버킷은 사진(IMG_0503)대로 C 자 옆판 두 장(입 쪽 테두리가 등 쪽으로 오목) + 힌지→등→날을 감싸는 판 + 톱니 5 개
+(처음엔 속 찬 사다리꼴이라 사용자가 "그렇게 안 생겼다"고 했다). 폭은 사양서 표준 2.5 m³ 버킷 1750 mm ÷ 14.5 = 12.1 cm —
+모형 버킷 폭은 줄자 TODO(영상 톱니 간격으론 10~11 cm). 입 테두리·톱니 치수는 사진 비율 추정. 눈으로 보기: `python.bat sim_isaac\view_urdf.py --model real|sim` (TEMP 를 영문 경로로 바꿔 importer 를
+돌리고 관절을 사인파로 움직인다. 빨간 점 = core FK 날끝 — Isaac 의 bucket_tip 과 0.00 mm, 11-18).
+⚠️ 영상의 상부 뒤끝은 붐 핀 25.9 cm 뒤라 선회축 5.3 cm 면 꼬리 반경 20.6 cm(사양 24.9), 2 cm 면 23.9 cm — 선회 영상(1.6~2.5 cm)과
+같은 쪽을 가리킨다. 줄자 5.3 cm(사용자 재확인)를 쓰지만 모순이 남아 있다.
+영상 검산(ArUco 2.5 cm, 이웃 마커 상대 회전 중심 = 핀): 붐 49.9 · 암 23.5~23.9 · 날끝 16.3~17.0 cm.
+선회축은 붐 핀 5.3 cm 뒤 평면 · 붐 핀 높이 17.5 cm · 붐은 좌우 가운데 (줄자·사용자 확인).
+Isaac Sim 6.2 URDF importer(11-18 확인): ⚠️ 사용자 이름이 한글이라 `%TEMP%` 그대로면 `No mapping for the Unicode character` 로
+실패 → `TEMP`·`TMP` 를 영문 경로로. 결과 USD 는 `Physics` variant 를 `physx` 로 골라야 관절·질량이 보인다. 가져온 드라이브 강성은
+0 이고 cab 은 ±inf(PhysX 위치 감김) — 시뮬은 계속 `assets/excavator/excavator.usd` + `_bootstrap` 을 쓴다. 실기 URDF 는 형상·질량이
+없어 열어도 화면에 아무것도 없다(Jetson·ROS 용). ⚠️ 선회 영상 분석은 선회축 거리
+1.6~2.5 cm · 핀 높이 18~19 cm 로 둘 다 어긋났다 — 안 보이는 점(선회축)은 영상 하나로 정하지 말고 줄자로.
 
 ## 실기와 맞춘 것 — 관절 한계·작동기 (2026-11-10, 사용자 "현실과 다른 것들을 찾아서 수정")
 
@@ -196,7 +267,8 @@ URDF FK 가 ep_0044 기록 tip 과 **잔차 2.7e-6 m** 로 일치 (`tools/analyz
 
 | 기능 | 파일 | 상태 |
 |---|---|---|
-| brick(boulder) 상호작용 | `sim_isaac/collect_boulder_demo.py` | 6.2.0 동작(GUI 확인). 키보드 텔레옵 scoop→swing→드롭존 dump, 데모 npz 저장 |
+| **기본: 실기 모형 텔레옵** | `sim_isaac/teleop_real.py`, `assets/urdf_real/` | 궤도로 지면에 서기·유압 밸브·관통 막기·PC490LC-11 디자인 v6·실시간 맞추기. 흙·brick·LiDAR 없음. 한계·토크·속도 보정 `[TODO]` |
+| brick(boulder) 상호작용 (실물 크기) | `sim_isaac/collect_boulder_demo.py` | 6.2.0 동작(GUI 확인). 키보드 텔레옵 scoop→swing→드롭존 dump, 데모 npz 저장 |
 | 관절 각도 센싱 | `excavator_core/sensors.py`, `sim_isaac/sim_sensors.py` | **흉내 수준으로 고정**(sim 관절값 → `JointState`). 엔코더 모델링은 각자 확장 |
 | 흙(MPM)–굴착기 상호작용 | `soil_mpm/solver.py`(Warp), `excavator_core/soil_mpm.py`, `sim_isaac/soil_mpm_scene.py`·`smoke_soil_mpm.py`·`teleop_soil_mpm.py`, `sim_isaac/isaaclab_soil_mpm_env.py`·`run_isaaclab_soil_mpm.py` | Kumar lab(UT Austin) CB-Geo Mohr-Coulomb·마찰 접촉 이식, 양방향 결합(버킷·스틱·붐·cab·차체 전부와 충돌, 11-01). Isaac Sim·Lab(4 env) 스크립트 사이클 통과(11 m³ 더미, 11-03 기본 = 건조·축축 중간 흙·실기 질량 ≈ 450 kg 하역). 키보드 텔레옵 GUI 확인(11-01, brick 과 같은 키 + B 리셋·C 자동 사이클·P 캡처·1/2/3 흙 재료). 재료 보정은 `[TODO]`. **`docs/soil_mpm.md`** |
 | 3D LiDAR pile 검출 | `excavator_core/lidar.py`(self-filter·누적 지도·검출) + `gridmap.py`, `sim_sensors.OusterSim`, `collect_boulder_demo.py --lidar` | 6.2.0 동작(GUI 확인 10-20). 정면 고정(기본)/cab 장착 선택. 장착 위치·숙임·SR 최대거리는 `[TODO]` — 실험장 배치·데이터시트로 확정 |

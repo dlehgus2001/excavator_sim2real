@@ -94,6 +94,16 @@ def geom_from_scene(base_xyz, scale: float = SCALE_V1, base_rot=None) -> ArmGeom
     return ArmGeometry.build(scale, base_xyz, base_rot)
 
 
+def geom_real(base_xyz=(0.0, 0.0, 0.0), base_rot=None) -> ArmGeometry:
+    """실기(Fumotec PC-490 1:14.5) 링크 실측 기하 — interface.REAL_P_*. base_link = 선회축이 지면과 만나는 점.
+    관절각 0 = 링크가 일직선·붐 수평 (실기 엔코더 0 과의 offset 은 보정 대상)."""
+    from . import interface as _I
+    rot = np.eye(3) if base_rot is None else np.asarray(base_rot, dtype=np.float64).reshape(3, 3)
+    return ArmGeometry(p_cab=_I.REAL_P_CAB.copy(), p_boom=_I.REAL_P_BOOM.copy(), p_stick=_I.REAL_P_STICK.copy(),
+                       p_bucket=_I.REAL_P_BUCKET.copy(), p_tip=_I.REAL_P_TIP.copy(),
+                       base_xyz=np.asarray(base_xyz, dtype=np.float64).reshape(3), scale=_I.SCALE_FUMOTEC, base_rot=rot)
+
+
 # v1 데모(ep_0044) 재현 전용. 이 base 높이에서만 FK 가 기록과 일치한다.
 GEOM_V1 = ArmGeometry.build(SCALE_V1, [0.0, 0.0, BASE_Z_V1])
 

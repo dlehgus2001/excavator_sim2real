@@ -67,6 +67,76 @@ def load_api(verbose: bool = True) -> dict:
     return api
 
 
+def default_urdf_tmp():
+    """URDF importer 용 영문 임시 폴더 (Windows: C:\\Users\\Public\\excavator_urdf_view)."""
+    import os
+    return pathlib.Path(os.environ.get("PUBLIC", r"C:\Users\Public")) / "excavator_urdf_view"
+
+
+def use_ascii_tempdir(path):
+    """%TEMP%·tempfile 을 영문 경로로 바꾼다 — **SimulationApp 전에.** 사용자 이름이 한글이면 Isaac URDF importer 가
+    %TEMP% 에 중간 파일을 못 써 "No mapping for the Unicode character" 로 실패한다(11-18 확인). 반환: 폴더."""
+    import os
+    import tempfile
+    path = pathlib.Path(path)
+    if not str(path).isascii():
+        raise SystemExit(f"영문 경로여야 한다: {path}")
+    (path / "temp").mkdir(parents=True, exist_ok=True)
+    os.environ["TEMP"] = os.environ["TMP"] = str(path / "temp")
+    tempfile.tempdir = str(path / "temp")
+    return path
+
+
+def import_urdf_stage(app, urdf, tmp, name, fix_base=True, collision_type="Convex Decomposition", self_collision=False):
+    """URDF 폴더(메시 포함)를 영문 경로로 복사 → Isaac URDF importer → 그 USD 를 열고 Physics variant = physx.
+    반환: (stage, usd 경로). collision_type 기본 Convex Decomposition — 오목한 버킷을 볼록 껍질 하나로 메우지 않게.
+    self_collision=True: 팔 링크끼리 부딪혀 멈춘다(PhysX 는 관절로 바로 이어진 두 링크는 검사하지 않는다 — 그 쌍은 관절 한계로)."""
+    import shutil
+    import omni.kit.app
+    import omni.usd
+    urdf = pathlib.Path(urdf)
+    src = pathlib.Path(tmp) / "src" / name
+    if src.exists():
+        shutil.rmtree(src)
+    shutil.copytree(urdf.parent, src)
+    omni.kit.app.get_app().get_extension_manager().set_extension_enabled_immediate("isaacsim.asset.importer.urdf", True)
+    from isaacsim.asset.importer.urdf import URDFImporter, URDFImporterConfig
+    cfg = URDFImporterConfig()
+    cfg.urdf_path, cfg.usd_path, cfg.fix_base = str(src / urdf.name), str(pathlib.Path(tmp) / "usd" / name), bool(fix_base)
+    cfg.collision_type = collision_type
+    cfg.allow_self_collision = bool(self_collision)
+    usd = str(URDFImporter(cfg).import_urdf())
+    omni.usd.get_context().open_stage(usd)
+    for _ in range(10):
+        app.update()
+    stage = get_stage()
+    vs = stage.GetDefaultPrim().GetVariantSets()
+    if "Physics" in vs.GetNames():
+        vs.GetVariantSet("Physics").SetVariantSelection("physx")
+    return stage, usd
+
+
+def set_ground_friction(stage, mu, ground_path="/World/defaultGroundPlane", mat_path="/World/PhysicsMaterials/Ground"):
+    """지면 물리 재질: 마찰 μ (결합 = max → 상대가 기본 재질이어도 μ), 반발 0 (결합 = min). **reset 전에.**
+    가져온 URDF 의 콜라이더는 instance 안이라 재질을 직접 못 붙인다 — 그래서 지면 쪽에서 정한다."""
+    from pxr import PhysxSchema, Sdf, Usd, UsdPhysics, UsdShade
+    mat = UsdShade.Material.Define(stage, Sdf.Path(mat_path))
+    pm = UsdPhysics.MaterialAPI.Apply(mat.GetPrim())
+    pm.CreateStaticFrictionAttr(float(mu))
+    pm.CreateDynamicFrictionAttr(float(mu))
+    pm.CreateRestitutionAttr(0.0)
+    px = PhysxSchema.PhysxMaterialAPI.Apply(mat.GetPrim())
+    px.CreateFrictionCombineModeAttr().Set("max")
+    px.CreateRestitutionCombineModeAttr().Set("min")
+    n = 0
+    root = stage.GetPrimAtPath(ground_path)
+    for prim in (Usd.PrimRange(root) if root else ()):
+        if prim.HasAPI(UsdPhysics.CollisionAPI):
+            UsdShade.MaterialBindingAPI.Apply(prim).Bind(mat, UsdShade.Tokens.strongerThanDescendants, "physics")
+            n += 1
+    return n
+
+
 def align_base_z(stage, root_path, base_path, target_z, verbose=True):
     """base_link 월드 높이가 target_z 가 되도록 루트를 옮긴다.
 

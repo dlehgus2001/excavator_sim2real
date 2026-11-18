@@ -1,11 +1,23 @@
 # excavator_sim2real
 
 Shared **Isaac Sim 6.2.0** foundation for excavator research at SNU Civil & Environmental
-Engineering (HRG Lab). A full-scale excavator model (boom 4.571 m) runs in Isaac Sim with
-three starting capabilities that each researcher builds on:
+Engineering (HRG Lab).
+
+**The default machine is the lab's real scaled excavator**: a Fumotec PC-490 (Komatsu PC490LC, 1:14.5)
+crawler RC model, boom 49 cm, 19 kg. Its model is `assets/urdf_real/excavator_real.urdf` (the file to hand to
+Jetson / ROS / calibration tools), built from tape measurements. Start with:
+
+```powershell
+<ISAAC>\python.bat sim_isaac\teleop_real.py      # stands on its tracks, keyboard teleop, hydraulic valves (GUI)
+<ISAAC>\python.bat sim_isaac\view_urdf.py        # just look at the model
+```
+
+The brick, soil (MPM), LiDAR and Isaac Lab scenes still run on the earlier **full-scale sim excavator**
+(USD, boom 4.571 m). They have not been ported to the scaled model yet:
 
 | Capability | What you get | Entry point |
 |---|---|---|
+| **Real scaled machine (default)** | Tracks standing on the ground (lift/tilt/slide reported), hydraulic valve teleop, self-collision stops, PC490LC-11 look, real-time pacing. Joint limits, torques and speeds are estimates from the old sim, to be calibrated on the real machine. | `sim_isaac/teleop_real.py` |
 | **Brick (boulder) interaction** | Keyboard teleop: scoop from a brick pile → swing → dump into a fenced drop zone. Episodes are saved as demonstrations. Brick size/mass/friction distributions are configurable. | `sim_isaac/collect_boulder_demo.py` |
 | **3D LiDAR pile detection** | Simulated Ouster OS1 128-channel RTX LiDAR on a fixed tripod facing the machine (or cab-mounted). Self-filtering of the machine, an accumulated height map, and pile detection compared against ground truth. | `collect_boulder_demo.py --lidar` |
 | **Joint-angle sensing** | Joint angles read from the simulator into a hardware-style sensor contract (`JointState`). Kept at an *emulation* level on purpose — model your own encoder on top. | `excavator_core/sensors.py`, `sim_isaac/sim_sensors.py` |
@@ -40,11 +52,15 @@ cd excavator_sim2real
 # 2. Core tests — no Isaac needed
 conda create -n exc_core python=3.12 numpy pytest -y
 conda activate exc_core
-python -m pytest tests -q                 # expect: 24 passed
+python -m pytest tests -q                 # expect: 133 passed, 1 skipped
 python tools\analyze_demo.py              # expect: FK residual mean 2.71e-06 m
 
-# 3. Isaac checks (bundled Python — never pip-install isaacsim)
+# 3. Default machine: real scaled model (GUI; bundled Python — never pip-install isaacsim)
 $env:PYTHONIOENCODING = "utf-8"           # avoid garbled Korean console output
+<ISAAC>\python.bat sim_isaac\teleop_real.py
+<ISAAC>\python.bat sim_isaac\teleop_real.py --stance pinned --view side   # base pinned, side camera
+
+# 3b. Full-scale sim checks
 <ISAAC>\python.bat sim_isaac\probe_excavator.py
 <ISAAC>\python.bat sim_isaac\probe_sensors.py
 <ISAAC>\python.bat sim_isaac\view_demo.py --slow 2 --loops 3
@@ -59,11 +75,14 @@ $env:PYTHONIOENCODING = "utf-8"           # avoid garbled Korean console output
 <ISAAC>\python.bat sim_isaac\collect_boulder_demo.py --lidar              # GUI
 ```
 
-Expected values for each step are listed in `SETUP.md` (Steps 5–7-L).
+Expected values for each step are listed in `SETUP.md` (Steps 5–7-L, default machine = Step 6-R).
 
-### Teleop keys (`collect_boulder_demo.py`)
+### Teleop keys (`teleop_real.py` and `collect_boulder_demo.py`)
 
-Click the viewport once so the Isaac window has keyboard focus.
+Click the viewport once so the Isaac window has keyboard focus. Both scripts share the arm keys. In
+`teleop_real.py`, `B` resets the pose and base and `P` saves a screenshot to `runs/teleop_real/`. `R` / `X` / `L` and
+the brick-pile reset below apply only to `collect_boulder_demo.py`. `teleop_real.py` keeps sim time equal to
+wall time by default. It skips rendering frames when the GPU cannot keep up; `--no-realtime` turns this off.
 
 | Key | Action |
 |---|---|
@@ -106,12 +125,19 @@ excavator_sim2real/
 │
 ├── excavator_core/            PURE Python + numpy. Shared by simulation and real hardware.
 │   ├── interface.py           the single place for every constant (tagged [URDF]/[SPEC]/[SIM]/[FIT]/[TODO])
-│   ├── kinematics.py          URDF forward/inverse kinematics, link chain, scene geometry
+│   ├── kinematics.py          URDF forward/inverse kinematics, link chain, scene geometry (geom_real = scaled model)
+│   ├── urdf.py                URDF writers (full-scale sim + real scaled model)
+│   ├── real_shape.py          scaled model collision shapes, masses, interference scan, track contact points
+│   ├── real_design.py         scaled model visual design (PC490LC-11 look, visual only)
 │   ├── sensors.py             sensor contracts: JointState, ImuReading, RgbdFrame, LidarScan, SensorFrame
 │   ├── gridmap.py             point cloud / depth → height grid → pile detection
 │   └── lidar.py               LiDAR pose, range clip, machine self-filter, accumulated LidarMap, pile detection
 │
 ├── sim_isaac/                 Isaac Sim 6.2.0 only. Scenes, sensors, physics.
+│   ├── teleop_real.py         ★ default: real scaled model on its tracks, keyboard + hydraulic valves
+│   ├── view_urdf.py           view a URDF in Isaac (--model real|sim, --physics, --still)
+│   ├── real_visuals.py        moving cylinders/linkage/hoses and material finish for the scaled model
+│   ├── export_urdf.py         writes assets/urdf (full-scale sim URDF)
 │   ├── _bootstrap.py          API loading across Isaac versions, drive gains (rad↔deg), base pinning, lights
 │   ├── sim_sensors.py         simulated joint/IMU/RGB-D readers and OusterSim (RTX LiDAR)
 │   ├── probe_excavator.py     prints DOF order, joint limits, drive values from USD
@@ -121,9 +147,9 @@ excavator_sim2real/
 │   └── collect_boulder_demo.py  brick pile + drop zone + keyboard teleop + recording (+ --lidar)
 │
 ├── tools/
-│   └── analyze_demo.py        analyses the reference demo and re-verifies FK (no Isaac)
-├── tests/
-│   └── test_core.py           24 tests; must pass WITHOUT Isaac
+│   ├── analyze_demo.py        analyses the reference demo and re-verifies FK (no Isaac)
+│   └── export_real_urdf.py    writes assets/urdf_real (scaled model URDF + meshes) from interface.REAL_*
+├── tests/                     133 passed, 1 skipped; must pass WITHOUT Isaac
 │
 ├── assets/                    robot model (see below)
 ├── demos/
@@ -144,10 +170,16 @@ files are required.
 | `excavator/excavator.usd` (10.8 MB) | **The robot.** Self-contained: 11 meshes, 146 prims, default prim `/lunar_excavator`, articulation with 8 DOF. Its only external dependency is Isaac's built-in `OmniPBR.mdl` material. | **Yes** — `_bootstrap.USD_PATH` |
 | `excavator/configuration/*.usd` | By-products of the URDF→USD converter (base / physics / sensor layers). `excavator.usd` does not reference them. | No |
 | `excavator/config.yaml` | Converter settings at conversion time (2026-05). Paths inside point to the original machine. Kept for provenance. | No |
-| `excavator_with_meshes.urdf` | Source of the kinematic constants in `interface.py` (`[URDF]` tags). It references `meshes/*.stl`, which are **not** included — use it as a kinematics reference, not for loading. | Reference only |
-| `excavator.urdf` | Same kinematic tree with primitive geometry | Reference only |
+| `urdf/excavator.urdf` + `urdf/meshes/*.stl` | **The URDF to hand to ROS / Jetson / calibration tools.** Generated by `sim_isaac/export_urdf.py` from `interface.py` (kinematics, the sim joint limits, per-joint actuator limits, `bucket_tip` frame) and the USD (visual meshes in link frames, the `spec` mass model, 13.5 t). Cab is `continuous`. No collision geometry. `tests/test_urdf.py` checks it against the core FK. | For export |
+| `urdf_real/excavator_real.urdf` + `urdf_real/meshes/*.stl` | **The default machine: the real scaled model** (Fumotec PC-490 = Komatsu PC490LC 1:14.5 crawler model). Kinematics come from tape-measured pin distances (boom 49, stick 23.5, bucket pin→tip 16.5 cm). Collision shape = Komatsu PC490LC-11 spec-sheet dimensions / 14.5 plus side profiles traced from video. Visual design meshes are in `meshes/visual/`. Mass is 19 kg in total, split by spec component ratios. Joint limits, torques and speeds are estimates from the old sim, to be calibrated later. Generated by `tools/export_real_urdf.py` from `interface.REAL_*`. It is *not* the sim asset scaled down; the link proportions differ. | **Yes** — `teleop_real.py`, `view_urdf.py` |
+| `excavator_with_meshes.urdf` | Source of the kinematic constants in `interface.py` (`[URDF]` tags). It references `meshes/*.stl`, which are **not** included, and has the old Unity joint limits — use it as a kinematics reference, not for loading. | Reference only |
+| `excavator.urdf` | Older Unity conversion with primitive geometry. **Its cab, stick and bucket origins differ from the USD** (e.g. stick 0.52 m instead of 3.16 m) — do not use. | No |
 
-**Robot structure** (identical in USD and URDF):
+**Default machine structure** (`urdf_real`): `base_link` (the point where the swing axis meets the ground) ─ cab (z)
+─ boom (y) ─ stick (y) ─ bucket (y). The tracks are fixed to `base_link`. Joint angle 0 = links in a straight line with the
+boom horizontal. The encoder offsets are to be calibrated.
+
+**Full-scale sim robot structure** (identical in USD and URDF):
 
 ```
 base_link ─┬─ wheel_fl / wheel_fr / wheel_bl / wheel_br   (continuous)

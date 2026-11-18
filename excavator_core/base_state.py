@@ -66,6 +66,7 @@ class BaseState:
     clearance_m: np.ndarray            # 바퀴별 간격 [4] (WHEEL_LINKS 순)
     lifted: tuple[str, ...]
     side: str
+    unit: str = "바퀴"                  # 접지 단위 이름 (바퀴 · 궤도 모서리)
 
     @property
     def any_lifted(self) -> bool:
@@ -76,8 +77,9 @@ class BaseState:
         return self.tilt_deg >= BASE_TILT_WARN_DEG
 
     def summary(self) -> str:
+        fmt = ".3f" if self.unit != "바퀴" else ".2f"
         head = (f"차체 들림: {self.side or '+'.join(self.lifted)} "
-                f"(최대 {float(np.max(self.clearance_m)):.2f} m)" if self.lifted else "차체: 네 바퀴 접지")
+                f"(최대 {float(np.max(self.clearance_m)):{fmt}} m)" if self.lifted else f"차체: 네 {self.unit} 접지")
         return (f"{head} · 기울기 {self.tilt_deg:.1f}° (roll {self.roll_deg:+.1f}° "
                 f"pitch {self.pitch_deg:+.1f}°)" + (" (!)" if self.tilt_warn else ""))
 
@@ -100,6 +102,7 @@ class LiftTracker:
         self._ground_since = None
 
     def update(self, st: BaseState, t: float) -> str | None:
+        self._unit = st.unit
         lift = max(0.0, float(np.max(st.clearance_m)))
         self.max_lift_m = max(self.max_lift_m, lift)
         self.max_tilt_deg = max(self.max_tilt_deg, st.tilt_deg)
@@ -119,7 +122,8 @@ class LiftTracker:
         if float(t) - self._ground_since < self.settle_s:
             return None
         self.lifted, self._ground_since = False, None
-        return f"차체 복귀: 네 바퀴 접지 (이번 들림 최대 {self._ev_lift:.2f} m · 기울기 {self._ev_tilt:.1f}°)"
+        return (f"차체 복귀: 네 {getattr(self, '_unit', '바퀴')} 접지 (이번 들림 최대 {self._ev_lift:.3f} m · "
+                f"기울기 {self._ev_tilt:.1f}°)")
 
     def panel_line(self) -> str:
         return f"최대 들림 {self.max_lift_m:.2f} m · 최대 기울기 {self.max_tilt_deg:.1f}° ({self.events} 회)"
@@ -142,3 +146,28 @@ def base_state(base_xyz, R, wheel_centers, support_z: float, ref_z: float | None
                 break
     rise = 0.0 if ref_z is None else float(np.asarray(base_xyz, float).reshape(3)[2] - ref_z)
     return BaseState(roll, pitch, tilt, rise, clr, lifted, side)
+
+
+TRACK_CORNERS = ("앞왼", "앞오", "뒤왼", "뒤오")
+
+
+def track_state(base_xyz, R, corners_local, support_z: float = 0.0, ref_z: float | None = None,
+                eps: float = 0.003, shoe_width: float = 0.0) -> BaseState:
+    """궤도로 선 차체(실기 모형): 궤도 바닥 네 모서리(base 좌표 [4,3], 앞왼·앞오·뒤왼·뒤오) → BaseState.
+    간격 = 모서리의 world 높이 − 지지면 (슈 폭만큼 옆으로 기울면 낮은 쪽 가장자리)."""
+    p = np.asarray(base_xyz, float).reshape(3)
+    R = np.asarray(R, float).reshape(3, 3)
+    c = np.asarray(corners_local, float).reshape(4, 3)
+    z = p[2] + c @ R[2, :] - 0.5 * shoe_width * abs(R[2, 1])
+    clr = z - float(support_z)
+    roll, pitch, tilt = roll_pitch_deg(R)
+    up = clr > eps
+    lifted = tuple(n for n, u in zip(TRACK_CORNERS, up) if u)
+    side = ""
+    if 0 < up.sum() < 4:
+        for label, idx in _SIDES:
+            if up[list(idx)].all() and up.sum() == 2:
+                side = label
+                break
+    rise = 0.0 if ref_z is None else float(p[2] - ref_z)
+    return BaseState(roll, pitch, tilt, rise, clr, lifted, side, unit="궤도 모서리")

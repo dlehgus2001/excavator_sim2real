@@ -13,6 +13,7 @@ core / sim_isaac / hw_jetson 이 **모두 이 파일 하나**를 읽는다.
   [FIT]   demos/ep_0044.npz 에 기록된 버킷 좌표에 FK 를 맞춰 역산한 값.
           잔차 평균 2e-6 m (tools/analyze_demo.py 로 재현 가능) — 추정이 아니라 확정값.
   [TODO]  아직 확정 안 됨. 실기 도착 후 실측 대기.
+  [REAL]  실기(Fumotec PC-490 1:14.5 모형)에서 직접 잰 값. 방법·날짜를 함께 적는다.
 """
 
 from __future__ import annotations
@@ -329,6 +330,209 @@ def arm_drive_deflection(model: str | None = None, stiffness: float | None = Non
 # ─────────────────────────────────────────────────────────────────────
 SCALE_V1: float = 1.0
 SCALE_FUMOTEC: float = 1.0 / 14.5        # [TODO] 실기 도착 후 링크 실측으로 교정
+
+# ─────────────────────────────────────────────────────────────────────
+#  실기 링크 기하 — Fumotec PC-490 (Komatsu PC490LC 1:14.5 무한궤도 RC 모형, 2026-11-18 실측)
+#
+#  ⚠️ 시뮬 에셋을 1/14.5 로 줄인 것과 다르다(붐 31.5 / 암 21.8 / 날끝 10.0 cm vs 실기 49 / 23.5 / 16.5 cm).
+#     실기 FK·URDF 는 이 값만 쓴다(`kinematics.geom_real`, `urdf.build_real_urdf`, `tools/export_real_urdf.py`).
+#  프레임 (실기 URDF): base_link = 선회축이 지면(궤도 바닥)과 만나는 점, x 앞 · z 위. cab 원점 = base_link.
+#  관절각 0 = 다음 핀(날끝)이 앞 링크 방향으로 일직선 · 붐은 수평. 부호는 시뮬과 같다(y 축, + = 내림·말기).
+#  → 엔코더 0 과의 차이(관절 offset)는 보정으로 구한다 [TODO].
+#  영상 검산 (IMG_0507: 선회 없이 붐·암·버킷을 움직인 30 s, 링크마다 ArUco 4×4 2.5 cm — 이웃 마커의 상대 회전 중심 = 핀.
+#  초점거리 1300~1800 px 로 바꿔도 붐 ±0.1 · 암 ±0.4 cm. 추정 핀은 관절 각도 센서 기판 한가운데에 떨어졌다):
+#     붐 49.9 · 암 23.5~23.9 · 날끝 16.3~17.0 cm — 줄자보다 1~2 % 크다(마커 한 변이 2.46 cm 면 설명된다).
+# ─────────────────────────────────────────────────────────────────────
+REAL_BOOM_LEN_M: float = 0.490      # [REAL] 줄자: 붐 발 핀 → 붐–암 핀
+REAL_STICK_LEN_M: float = 0.235     # [REAL] 줄자: 붐–암 핀 → 암–버킷 핀
+REAL_TIP_LEN_M: float = 0.165       # [REAL] 줄자: 암–버킷 핀 → 버킷 날끝
+# [REAL] 줄자(사용자, 11-18 재확인): 선회축은 붐 발 핀에서 수평으로 5.3 cm 뒤 평면에 있다.
+#   영상 IMG_0524(선회 ±33°)은 1.6~2.5 cm 를 줬다 — 차체 마커 중심이 선회축 둘레로 그린 원(반경 11.7 cm)과 영상 1 의
+#   핀 위치를 합친 값. 줄자를 다시 재 5.3 cm 로 확인했으므로 영상 쪽에 원인 모를 치우침이 있다(아래 높이도 영상이
+#   1 cm 높았다) — 선회축처럼 안 보이는 점을 영상 하나로 정하지 말 것.
+REAL_SWING_TO_BOOM_PIN_X_M: float = 0.053
+REAL_BOOM_PIN_Y_M: float = 0.0      # [REAL] 사용자 확인: 붐이 차체 좌우 가운데에 달렸다
+# [REAL] 줄자: 붐 발 핀 중심의 지면(궤도 바닥) 위 높이. (영상 추정은 18~19 cm 였다)
+REAL_BOOM_PIN_Z_M: float = 0.175
+# ── 실기 형상 (보기·질량용, 운동학과 무관) ──────────────────────────────────────────────
+#  [SPEC] Komatsu PC490LC-11 사양서(호주판, 7000 mm 붐 · 3400 mm 암)의 치수 ÷ 14.5. 붐 7000 → 48.3 · 암 3400 → 23.4 cm 로
+#    줄자(49 / 23.5)와 맞아 축척을 확인했다. 표 기호: G 카운터웨이트 지상고 1385, H 최저 지상고 568, K 궤도 길이 5385,
+#    L 궤도 간격 2740, N 슈 폭 600, P 엔진 덮개 높이 3630, E 운전실 높이 3360, Q 상부 폭 3360, R 선회 중심→뒤끝 3605 mm.
+#  [REAL 영상] 링크 외곽선은 IMG_0507 프레임 0 의 옆모습을 따서 마커 면 깊이로 되돌린 값(링크 좌표, 핀 사이 거리를 줄자에
+#    맞춰 축척). 픽셀 읽기 ±5 px ≈ ±0.3 cm. 폭(옆 방향)은 영상으로 못 잰다 → 붐·암 폭 [추정], 버킷은 사양서 표준 버킷.
+#  ⚠️ 영상의 상부 뒤끝은 붐 핀에서 25.9 cm 뒤다 — 선회축이 5.3 cm 뒤면 꼬리 반경 20.6 cm (사양 R 24.9 cm), 2 cm 뒤면 23.9 cm.
+#  링크 좌표: 원점 = 그 링크의 핀, x = 다음 핀(날끝) 쪽, z = x 를 위로 90° 돌린 쪽 (관절각 0 에서 z 가 위). cab·base_link 는
+#  선회축의 지면 점이 원점, x 앞 · z 위. 다각형은 (x, z) m, 반시계.
+REAL_SHAPE_SCALE: float = 1.0 / 14.5
+REAL_BOOM_PROFILE = np.array([                      # [REAL 영상] 붐 옆모습 (붐 좌표)
+    (0.012, -0.024), (0.107, 0.033), (0.139, 0.040), (0.206, 0.035), (0.305, 0.018), (0.411, -0.001),
+    (0.464, -0.013), (0.491, -0.020), (0.515, 0.003), (0.503, 0.038), (0.436, 0.044), (0.311, 0.082),
+    (0.245, 0.105), (0.194, 0.109), (0.151, 0.100), (0.069, 0.058), (-0.006, 0.018), (-0.015, -0.005)])
+REAL_STICK_PROFILE = np.array([                     # [REAL 영상] 암 옆모습 (암 좌표). 핀 위 8 cm 는 암 실린더 브래킷
+    (-0.041, -0.004), (0.042, -0.011), (0.127, -0.017), (0.207, -0.018), (0.249, -0.015), (0.254, 0.009),
+    (0.228, 0.017), (0.175, 0.023), (0.099, 0.047), (0.054, 0.055), (-0.006, 0.049), (-0.079, 0.018),
+    (-0.078, 0.006)])
+# 버킷 (버킷 좌표, 날끝 = (REAL_TIP_LEN_M, 0), z = 등 쪽). 사진 IMG_0503 의 모양: 옆판은 C 자(입 쪽 테두리가 등 쪽으로 오목),
+#   판 한 장이 힌지 → 등 → 바닥 날까지 감싸고, 날에 톱니 5 개. 등 외곽은 [REAL 영상] (IMG_0507 옆모습), 입 테두리·날·톱니는
+#   [REAL 사진 추정] (치수를 못 재서 사진 비율로 잡았다). [TODO] 모형 버킷 줄자.
+REAL_BUCKET_BACK = np.array([                       # [REAL 영상] 등 외곽: 날 밑 → 등 → 힌지 → 윗날 (감싸는 판의 바깥 선)
+    (0.145, 0.008), (0.140, 0.040), (0.124, 0.083), (0.090, 0.118), (0.058, 0.122), (0.016, 0.105),
+    (-0.010, 0.078), (-0.017, 0.036), (-0.016, 0.001), (-0.006, -0.018), (0.012, -0.024)])
+REAL_BUCKET_MOUTH = np.array([                      # [REAL 사진 추정] 옆판의 입 쪽 테두리: 윗날 → 날 밑 (등 쪽으로 오목)
+    (0.012, -0.024), (0.030, 0.004), (0.060, 0.030), (0.095, 0.042), (0.125, 0.034), (0.145, 0.008)])
+REAL_BUCKET_TEETH: int = 5                          # [REAL 사진]
+REAL_BUCKET_TOOTH_SIZE_M: tuple[float, float] = (0.012, 0.010)   # [REAL 사진 추정] 톱니 폭·두께 (길이 = 날 밑 → 날끝)
+REAL_BOOM_WIDTH_M: float = 0.055                    # [추정] ≈ 0.8 m 상자 단면 ÷ 14.5 [TODO] 줄자
+REAL_STICK_WIDTH_M: float = 0.042                   # [추정] ≈ 0.6 m ÷ 14.5 [TODO] 줄자
+REAL_BUCKET_WIDTH_M: float = 1.750 / 14.5           # [SPEC] 표준 2.5 m³ 버킷 폭 1750 mm [TODO] 모형 버킷 줄자 (영상 톱니 간격으론 10~11 cm 쯤)
+REAL_BUCKET_PLATE_M: float = 0.004                  # [추정] 버킷 옆판·바닥판 두께 (보기용 속 빈 그릇)
+REAL_UPPER_PROFILE = np.array([                     # [REAL 영상 + SPEC] 상부 선회체 옆모습 (cab 좌표). 아래 G, 엔진 덮개 위 P
+    (-0.202, 1.385 / 14.5), (0.155, 0.103), (0.155, 0.206), (0.0, 0.206), (-0.03, 0.223), (-0.03, 3.630 / 14.5),
+    (-0.14, 3.630 / 14.5), (-0.142, 0.214), (-0.174, 0.205), (-0.206, 0.195), (-0.206, 0.109)])
+REAL_UPPER_HALF_WIDTH_M: float = 3.360 / 14.5 / 2   # [SPEC] Q (난간 포함)
+REAL_OPERATOR_CAB_BOX = ((-0.06, 0.082), (0.047, 3.360 / 14.5 / 2), (0.12, 3.360 / 14.5))   # [추정 x·y, SPEC 높이 E] (x, y, z) 범위
+# [REAL 사진 추정] 관절 둘레 형상 — 처음엔 상부를 폭 전체로 채우고 붐 끝을 꽉 찬 판으로 만들어 기본 자세에서부터 붐 발이 상부에,
+#   암이 붐 끝에 묻혀 있었다(11-18 간섭 스캔). 실기처럼: 붐 발은 상부 앞 가운데 홈(운전실과 오른쪽 탱크 사이)에 들어가고,
+#   붐 끝은 두 갈래(포크)로 암을 감싼다. 홈 = |y| < 반폭, 앞 끝 ~ 뒤벽 x, 바닥 z.
+REAL_UPPER_CHANNEL_HALF_WIDTH_M: float = 0.040
+REAL_UPPER_CHANNEL_BACK_X_M: float = 0.0
+REAL_UPPER_CHANNEL_FLOOR_Z_M: float = 0.120
+REAL_BOOM_FORK_X_M: float = 0.45                    # 붐 좌표 x 가 이보다 크면 포크 (암 핀 0.49)
+REAL_JOINT_CLEARANCE_M: float = 0.0015              # 포크 안쪽 면 ↔ 암 옆면 틈
+# [보기용 추정] 유압 실린더 (이름, 바닥 쪽 링크, 바닥 핀 [링크 좌표], 로드 쪽 링크, 로드 핀, 실린더 반경, 로드 반경) m.
+#   형상·물리와 무관한 그림이다(URDF 로 못 나타낸다 — 두 링크 사이 길이가 변한다). Isaac 스크립트가 매 step 두 핀을 잇는다
+#   (sim_isaac/real_visuals.py). 장착점은 사진 비율로 잡았다: 관절 범위에서 길이 비(최대/최소) 붐 1.81 · 암 1.36 · 버킷 ≈ 1.25
+#   (버킷은 링크 장치 없이 버킷에 바로 붙여 실기보다 덜 움직인다. 암 앞면 바깥에 둬야 옆에서 보인다).
+REAL_HYD_CYLINDERS: tuple = (
+    ("boom_cyl_left", "cab", (0.105, 0.034, 0.128), "boom", (0.20, 0.034, 0.028), 0.0075, 0.0045),
+    ("boom_cyl_right", "cab", (0.105, -0.034, 0.128), "boom", (0.20, -0.034, 0.028), 0.0075, 0.0045),
+    ("arm_cyl", "boom", (0.17, 0.0, 0.118), "stick", (-0.072, 0.0, 0.014), 0.0080, 0.0050),
+    ("bucket_cyl", "stick", (0.03, 0.0, 0.074), "linkage", None, 0.0065, 0.0040),   # 로드 = 링크 장치 핀
+)
+# [보기용] 디자인 상수 (core real_design — 보이는 형상만, 충돌·질량·운동학과 무관). 사양서 값은 [SPEC] ÷ 14.5, 나머지는 사진
+#   (IMG_0503·IMG_0507) 비율 [추정]. 상표 글씨·로고 없음.
+#   색은 Codex(gpt-6-astra) 디자인 검토(11-18) 제안값: 따뜻한 노랑 하나 · 숯색 창틀/덮개/난간 · 어두운 하부 · 금속은 작게.
+REAL_COLORS: dict[str, tuple[float, float, float, float]] = {
+    "paint": (0.92, 0.63, 0.03, 1.0), "charcoal": (0.055, 0.065, 0.065, 1.0), "rubber": (0.025, 0.028, 0.028, 1.0),
+    "track": (0.105, 0.115, 0.120, 1.0), "wear": (0.22, 0.23, 0.24, 1.0), "glass": (0.11, 0.18, 0.20, 1.0),
+    "glass2": (0.15, 0.22, 0.24, 1.0), "bucket": (0.075, 0.085, 0.090, 1.0), "teeth": (0.26, 0.28, 0.29, 1.0),
+    "rod": (0.62, 0.65, 0.67, 1.0), "red": (0.65, 0.05, 0.04, 1.0), "lamp": (0.85, 0.85, 0.78, 1.0),
+    "black": (0.04, 0.045, 0.045, 1.0), "slat": (0.16, 0.17, 0.17, 1.0), "seat": (0.09, 0.09, 0.10, 1.0),
+}
+REAL_DESIGN: dict[str, float] = {
+    "bevel": 0.0025, "bevel_small": 0.0012, "fillet": 0.007,
+    "shoes_per_side": 49,                 # [SPEC] 슈 수 (한쪽)
+    "lower_rollers": 8, "carrier_rollers": 2,   # [SPEC] 하부·상부 롤러 수 (한쪽)
+    "shoe_thickness": 0.0035, "grouser": 0.037 / 14.5,   # [SPEC] 그라우저 높이 37 mm
+    "sprocket_teeth": 10,
+    "hose_r": 0.0018, "rail_r": 0.0012,
+}
+# [보기용 추정] 검토 반영 치수 (보이는 형상 전용 — 충돌·질량 상수 REAL_UPPER_PROFILE 등은 그대로 둔다). 상부(cab 좌표) m.
+#   꼬리 반경은 검토가 사양서 25 cm 를 제안했지만 쓰지 않는다: 영상의 모형 꼬리는 붐 핀 뒤 25.9 cm(= 선회축 5.3 cm 기준 20.6 cm)
+#   — 보이는 형상이 실기보다 4 cm 길어진다. 꼬리 모양(층 없는 매끈한 원호)만 고쳤다.
+REAL_DESIGN_GEOM: dict = {
+    "engine_body": ((-0.177, -0.110, 0.1155), (-0.064, 0.110, 0.204)),     # 노란 아래 엔진룸
+    "engine_cowl": ((-0.152, -0.099, 0.202), (-0.068, 0.099, 0.2503)),     # 어두운 위 덮개 (높이 = 사양 P)
+    "tank_rear": ((-0.060, -0.112, 0.1155), (0.025, -0.044, 0.190)),
+    "tank_front": ((0.025, -0.112, 0.1155), (0.130, -0.044, 0.172)),
+    # 카운터웨이트 앞면: 검토 제안 −0.175 는 뒤끝(−0.206)이 짧아 모서리 두께가 0.8 cm 라 위 들임이 꼬였다 → −0.160
+    "cw_front_x": -0.160, "cw_rings": ((0.0955, 0.004), (0.1035, 0.0), (0.194, 0.0), (0.207, 0.004)),   # (z, 안쪽 들임; 6 mm 는 꼬였다)
+    "deck_front_bottom_z": 0.106,                                         # 앞 덱 아랫면 (궤도 위로 틈이 보이게)
+    "cab_glass_bottom_z": 0.145, "cab_mullion_x": 0.018, "cab_glass_split_z": 0.166,
+    "bucket_mouth": ((0.012, -0.024), (0.030, 0.010), (0.061, 0.043), (0.093, 0.057), (0.120, 0.045), (0.145, 0.008)),
+    "bucket_side_t": 0.0030, "bucket_wrap_t": 0.0028,
+    "bucket_ear": ((-0.030, 0.025), (-0.024, 0.043), (-0.010, 0.044), (0.018, 0.014), (0.022, -0.012), (0.008, -0.030),
+                   (-0.008, -0.025)),
+    "idler_r": 0.041, "sprocket_r": (0.0415, 0.0345), "final_drive_r": 0.028, "lower_roller_r": 0.0115,
+    "carrier_roller_r": 0.010, "rail": (0.004, 0.004), "rail_dy": 0.010, "upper_sag": 0.0025,
+}
+# [보기용 추정] 버킷 링크 장치 (암 좌표 가이드 링크 축 · 버킷 좌표 H 링크 핀). 버킷 실린더 로드 = 두 링크가 만나는 핀(4절 링크).
+#   위치는 버킷 관절각 rest_bucket_q 일 때 암 좌표 (x, z) 로 잡고, 두 링크 길이는 그 자세에서 정한다.
+REAL_BUCKET_LINKAGE = dict(guide_pivot_stick=(0.205, 0.022), h_pin_rest_stick=(0.247, 0.032),
+                           joint_rest_stick=(0.214, 0.060), rest_bucket_q=0.9)
+REAL_TRACK_LENGTH_M: float = 5.385 / 14.5           # [SPEC] K
+REAL_TRACK_CENTER_X_M: float = 0.045                # [REAL 영상] 궤도 앞뒤 중심 (선회축 5.3 cm 기준)
+REAL_TRACK_HEIGHT_M: float = 0.095                  # [REAL 영상] 궤도 높이 (사양서에 없다)
+REAL_TRACK_GAUGE_M: float = 2.740 / 14.5            # [SPEC] L (좌우 궤도 중심 간격)
+REAL_TRACK_SHOE_WIDTH_M: float = 0.600 / 14.5       # [SPEC] N
+REAL_CARBODY_BOX = ((-0.08, 0.08), (-0.074, 0.074), (0.568 / 14.5, 0.095))   # [SPEC 지상고 H, 추정 나머지]
+# 질량: 전체 = 사용자 실측 18~20 kg 의 가운데 [REAL]. 링크별 배분은 사양서 부품 질량 비율 [SPEC 비율]: 붐 = 붐 조립 4017 +
+#   붐 실린더 366, 암 = 암 조립(버킷 실린더·링크 포함) 2141, 버킷 1914 (인양표 조건) kg. 상부·하부는 운전 질량 48690 − 앞
+#   작업장치를 [추정] 상부 21.5 t · 하부 18.8 t 로 나눴다(카운터웨이트 9570 kg 은 상부). [TODO] 부품별 저울.
+#   사양서 ÷ 14.5³ 이면 16.0 kg — 모형은 그보다 19 % 무겁다(REAL_MASS_RATIO).
+REAL_TOTAL_MASS_KG: float = 19.0
+_REAL_SPEC_PART_KG = {"boom": 4383.0, "stick": 2141.0, "bucket": 1914.0, "cab": 21500.0, "base_link": 18800.0}
+REAL_MASS_RATIO: float = REAL_TOTAL_MASS_KG / (sum(_REAL_SPEC_PART_KG.values()) * REAL_SHAPE_SCALE ** 3)
+REAL_MASS_KG: dict[str, float] = {k: v * REAL_SHAPE_SCALE ** 3 * REAL_MASS_RATIO for k, v in _REAL_SPEC_PART_KG.items()}
+# [SPEC 질량 · 추정 위치] 카운터웨이트 — 상부(cab) 질량 중 사양서 9570 kg 몫을 상부 뒤끝 상자에 몰아 둔다(예전 시뮬의
+#   apply_machine_mass 처럼). 없으면 상부 질량이 고르게 퍼져 무게중심이 앞에 있어 팔을 뻗으면 앞으로 넘어간다.
+#   상자 = 상부 옆모습의 뒤 칸 (x, y, z 범위, cab 좌표).
+REAL_COUNTERWEIGHT_KG: float = 9570.0 * REAL_SHAPE_SCALE ** 3 * REAL_MASS_RATIO
+REAL_COUNTERWEIGHT_BOX = ((-0.206, -0.150), (-3.360 / 14.5 / 2, 3.360 / 14.5 / 2), (1.385 / 14.5, 0.200))
+# [SIM] free base — 궤도로 지면에 선다 (예전 바퀴 free base 와 같은 판정·마찰). 궤도는 하부에 붙은 채(브레이크 잠근 바퀴와
+#   같다). 들림 판정 = 궤도 바닥 네 모서리(평평한 바닥의 앞뒤 끝 × 좌우 궤도 중심)의 지면 간격 > WHEEL_LIFT_EPS_M × 축척.
+#   예전 문턱 2 cm 를 축척하면 1.4 mm 라 접촉 떨림(≈ 1 mm)에 걸린다 → 3 mm (원본 크기 4 cm).
+REAL_TRACK_LIFT_EPS_M: float = 0.003
+
+# ── 실기 작동기 · 드라이브 ("예전 시뮬 모델처럼", 사용자 11-18. 실기 보정 전 [TODO]) ────────────────────────────────
+#  축척 (Froude, 중력이 같은 닮은꼴): 길이 s = 1/14.5, 질량 s³ × REAL_MASS_RATIO → 힘 ∝ 질량, 토크 ∝ s⁴ × 비, 시간 ∝ √s.
+#  드라이브 강성(N·m/rad) ∝ 토크, 감쇠(N·m·s/rad) ∝ 토크 × 시간.
+REAL_TORQUE_SCALE: float = REAL_SHAPE_SCALE ** 4 * REAL_MASS_RATIO
+REAL_TIME_SCALE: float = float(np.sqrt(REAL_SHAPE_SCALE))
+#  토크 한계 = Komatsu PC490LC-11 사양서 힘 × 팔 길이 × REAL_TORQUE_SCALE (예전 시뮬이 HW140 사양서로 정한 방식과 같다):
+#    버킷: ISO 버킷 굴착력 275 kN × 날끝 반경(줄자 16.5 cm × 14.5 = 2.39 m) [SPEC]
+#    암:   ISO 암 굴착력 214 kN × (암 + 날끝 = 3.41 + 2.39 m) [SPEC]
+#    붐:   붐 실린더 2 × Ø160 mm × 37.3 MPa = 1.50 MN × 모멘트 팔 0.9 m [SPEC 실린더 · 추정 팔]
+#    선회: 사양 선회 토크 13414 kgf·m = 131.6 kN·m 의 5 배 [SIM] — 예전 시뮬과 같은 이유(강한 위치 서보에 실기 토크를 그대로
+#          넣으면 릴레이처럼 흔들렸다, 11-10 실측. 예전 시뮬도 실기 ≈ 40 의 5 배인 200 kN·m)
+REAL_JOINT_MAX_TORQUE: dict[str, float] = {k: v * REAL_TORQUE_SCALE for k, v in {
+    "boom": 1.50e6 * 0.9, "stick": 214e3 * (3.41 + 2.39), "bucket": 275e3 * 2.39, "cab": 5 * 131.6e3}.items()}
+#  속도 한계 = 예전 시뮬의 관절별 값 그대로 [추정] (끝에서 끝까지 2~3 s). [TODO] 레버를 끝까지 밀고 시간 재기.
+#    Froude 축척이면 ×√14.5 = 3.8 배 빨라야 하지만 RC 모형의 유압은 원본을 닮게 줄인 것이 아니다.
+REAL_JOINT_MAX_VELOCITY: dict[str, float] = dict(JOINT_MAX_VELOCITY)
+#  드라이브 게인 [SIM] — 예전 시뮬처럼 **토크 한계에서의 처짐(τ_max / 강성)이 같게**: 강성 = 예전 강성 × (실기 붐 토크 한계 /
+#    예전 붐 토크 한계) → 1.9e3 N·m/rad. 감쇠는 감쇠/강성 시간 상수(예전 1.6 ms)를 시간 축척 √s 로 → 0.8 N·m·s/rad.
+#    처음엔 예전 강성을 그대로 s⁴ 축척(430)했는데, 예전 시뮬은 14 t 기계·실기는 49 t 기계를 줄인 것이라 상대적으로 물러
+#    붐 추종 오차가 0.054 rad(예전 ≈ 0.006)였다(11-18 Isaac, view_urdf --physics).
+REAL_DRIVE_STIFFNESS: float = DRIVE_STIFFNESS * REAL_JOINT_MAX_TORQUE["boom"] / JOINT_MAX_TORQUE["boom"]
+REAL_DRIVE_DAMPING: float = REAL_DRIVE_STIFFNESS * (DRIVE_DAMPING / DRIVE_STIFFNESS) * REAL_TIME_SCALE
+
+
+def _chord(p) -> float:
+    """링크 좌표에서 다음 핀(날끝) 방향의 각 (x 에서 z 쪽 +). y 축 관절각 + 는 이 각을 줄인다."""
+    return float(np.arctan2(p[2], p[0]))
+
+
+#  관절 한계 = 예전 시뮬(JOINT_LIMITS)이 허용하던 **같은 물리 자세**를 실기 관절각으로 [SIM 환산] — 사용자 결정 11-18 "예전 시뮬
+#    모델 기반, 나중에 보정". 실기 관절각 0 = 링크 일직선·붐 수평이고 시뮬은 링크마다 핀이 기울어 있어(붐 현 28.6° 위 등)
+#    q_real = q_sim + (부모 현 각 − 자기 현 각). 붐 [−68.6, +36.4]° · 암 [+55.5, +158.5]° · 버킷 [−35.8, +153.5]°, cab 연속.
+#    ⚠️ 실기 형상이 달라(링크 비율·간섭 위치) 실기에서 닿는 각은 다르다 [TODO] 엔코더로 끝에서 끝까지.
+REAL_SIM_JOINT_OFFSET = np.array([0.0 - _chord(P_STICK), _chord(P_STICK) - _chord(P_BUCKET),
+                                  _chord(P_BUCKET) - _chord(P_TIP_IN_BUCKET), 0.0])     # [boom, stick, bucket, cab]
+REAL_JOINT_LIMITS_SIM: dict[str, tuple[float, float]] = {
+    n: (JOINT_LIMITS[n][0] + REAL_SIM_JOINT_OFFSET[k], JOINT_LIMITS[n][1] + REAL_SIM_JOINT_OFFSET[k])
+    for k, n in enumerate(JOINT_NAMES)}
+#  [FIT 간섭 스캔 11-18] 이웃 링크가 닿는 관절각(도) — 사용자 "부딪히면 멈추게". PhysX 자기 충돌은 관절로 바로 이어진 두 링크를
+#    검사하지 않으므로(핀 둘레는 원래 맞닿아 있다) 이웃 쌍은 닿는 각에서 멈추게 관절 한계를 둔다. 이웃이 아닌 쌍(버킷 ↔ 붐·상부·
+#    궤도 등)은 자기 충돌로 부딪혀 멈춘다. 스캔: core real_shape.adjacent_contacts (옆모습, 옆으로 겹치는 부분끼리, 버킷 힌지
+#    귀 반경 REAL_BUCKET_EAR_R_M 안 제외). 붐 위·아래, 암 펴기, 버킷 말기는 위 한계 안에서 닿지 않았다.
+REAL_CONTACT_ANGLE_DEG: dict[str, tuple[float | None, float | None]] = {
+    "stick": (None, 151.0),       # 암을 접으면 붐 몸통 밑면에 닿는다
+    "bucket": (-16.0, None),      # 버킷을 펴면 등판 윗날이 암 앞면에 닿는다
+}
+REAL_CONTACT_MARGIN_DEG: float = 1.0
+REAL_BUCKET_EAR_R_M: float = 0.028    # [추정] 버킷 힌지 보스·귀 반경 — 이 안은 귀가 암을 양옆에서 감싼다
+REAL_JOINT_LIMITS: dict[str, tuple[float, float]] = {
+    n: (max(lo, np.radians(REAL_CONTACT_ANGLE_DEG[n][0] + REAL_CONTACT_MARGIN_DEG))
+        if n in REAL_CONTACT_ANGLE_DEG and REAL_CONTACT_ANGLE_DEG[n][0] is not None else lo,
+        min(hi, np.radians(REAL_CONTACT_ANGLE_DEG[n][1] - REAL_CONTACT_MARGIN_DEG))
+        if n in REAL_CONTACT_ANGLE_DEG and REAL_CONTACT_ANGLE_DEG[n][1] is not None else hi)
+    for n, (lo, hi) in REAL_JOINT_LIMITS_SIM.items()}
+REAL_P_CAB = np.array([0.0, 0.0, 0.0])
+REAL_P_BOOM = np.array([REAL_SWING_TO_BOOM_PIN_X_M, REAL_BOOM_PIN_Y_M, REAL_BOOM_PIN_Z_M])
+REAL_P_STICK = np.array([REAL_BOOM_LEN_M, 0.0, 0.0])
+REAL_P_BUCKET = np.array([REAL_STICK_LEN_M, 0.0, 0.0])
+REAL_P_TIP = np.array([REAL_TIP_LEN_M, 0.0, 0.0])
 
 # ─────────────────────────────────────────────────────────────────────
 #  작업 영역 (v1 씬 기준, m)

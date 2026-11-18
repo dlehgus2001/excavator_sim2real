@@ -15,7 +15,8 @@
 | 4 | Git·Conda·저장소 clone | 10분 |
 | 5 | 코어 환경 + 테스트 (Isaac 불필요) | 5분 |
 | 6 | Isaac 위에서 프로젝트 검증 | 15분 |
-| 7 | brick 데모 수집 | - |
+| 6-R | **기본 굴착기(실기 모형 1:14.5) 조종** | 5분 |
+| 7 | brick 데모 수집 (실물 크기 시뮬) | - |
 | 7-L | LiDAR 점군 + pile 검출 | 10분 |
 | 8 | 이전 Isaac 버전 정리 | 5분 |
 
@@ -144,7 +145,7 @@ python -m pytest tests -q
 python tools\analyze_demo.py
 ```
 **✅ 확인:**
-- `24 passed`
+- `133 passed, 1 skipped` (skip 1 = warp 가 필요한 MPM 흙 테스트)
 - `[FK 검증]  잔차 평균 2.71e-06 m`
 
 `exc_core` 는 numpy 전용으로 유지한다 (실기 Jetson 대역이자 골든 룰 강제 장치).
@@ -178,7 +179,36 @@ $env:PYTHONIOENCODING = "utf-8"                              # 콘솔 한글 깨
 
 ---
 
-## Step 7. brick 데모 수집
+## Step 6-R. 기본 굴착기 — 실기 모형(1:14.5) 조종
+
+이 프로젝트의 **기본 굴착기는 연구실 실기 모형**(Fumotec PC-490 = Komatsu PC490LC 1:14.5 무한궤도 RC, 붐 49 cm · 19 kg)이다.
+모델 파일은 `assets/urdf_real/excavator_real.urdf` (Jetson·ROS 에 넘길 파일도 이것).
+```powershell
+<ISAAC>\python.bat sim_isaac\teleop_real.py                 # 궤도로 땅에 서서 키보드 조종 (GUI)
+<ISAAC>\python.bat sim_isaac\teleop_real.py --stance pinned # 하부 고정
+<ISAAC>\python.bat sim_isaac\teleop_real.py --view side     # 시작 카메라: iso(기본)·side·cab·rear·front·bucket
+<ISAAC>\python.bat sim_isaac\view_urdf.py                   # 모델만 보기 (관절이 사인파로 움직임, --still = 정지)
+```
+| 키 | 동작 |
+|---|---|
+| Q / E | 붐 내림 / 올림 |
+| W / S | 암 접기 / 펴기 |
+| D / A | 버킷 말기 / 펴기 |
+| U / O | 선회 좌 / 우 |
+| SPACE | 누르는 동안 팔 정지 |
+| B | 자세·차체 리셋 |
+| P | 화면 캡처 → `runs/teleop_real/` |
+
+**✅ 확인:** 1~2분 뒤 노란 PC490 모형이 지면 위에 서 있고, 오른쪽 `Real Excavator Teleop` 패널에 관절각·토크/한계·
+들림이 바뀐다. 붐을 끝까지 내리면(Q) 버킷이 받친 채 차체 앞이 들리고, 올리면(E) 내려앉는다. 끝낼 때 콘솔에
+`실시간 비 1.00` 근처가 찍힌다(화면이 느려도 시뮬 시간은 실제 시간과 같게 흐른다). 키가 안 먹으면 뷰포트를 한 번 클릭.
+
+- 관절 한계·토크·속도는 예전 실물 크기 시뮬 기반 추정값이다(실기 로그로 보정 `[TODO]`).
+- 흙(MPM)·brick·LiDAR 는 아직 **실물 크기 시뮬**(붐 4.6 m, Step 6~7-L)에서만 돈다.
+
+---
+
+## Step 7. brick 데모 수집 (실물 크기 시뮬)
 
 ```powershell
 <ISAAC>\python.bat sim_isaac\collect_boulder_demo.py               # 균일 brick
