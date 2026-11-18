@@ -20,6 +20,47 @@ from excavator_core import interface as I
 from excavator_core.sensors import ImuReading, JointState, LidarScan, RgbdFrame
 
 
+class BaseReader:
+    """free base 차체 자세 판독기 (world.reset() 뒤 생성). PhysX 링크 자세를 직접 읽는다.
+
+    read() → (base_xyz [3], R [3,3], wheel_centers [4,3] — I.WHEEL_LINKS 순).
+    state() → excavator_core.base_state.BaseState (지지면 높이·기준 높이는 생성 때 받는다).
+    reset() → 시작 자세로 차체를 되돌린다(속도 0) — 리셋 키용.
+    """
+
+    def __init__(self, robot, support_z: float, ref_z: float | None = None):
+        from excavator_core import soil_mpm as S
+        self._quat = S.quat_xyzw_to_matrix
+        self.robot = robot
+        view = robot._articulation_view
+        self.pv = view._physics_view
+        self.ib = view.get_body_index("base_link")
+        self.iw = [view.get_body_index(n) for n in I.WHEEL_LINKS]
+        self.support_z = float(support_z)
+        p, _, _ = self.read()
+        self.ref_z = float(p[2]) if ref_z is None else float(ref_z)
+        self.pose0 = robot.get_world_pose()
+
+    def read(self, wheel_rots: bool = False):
+        tf = np.asarray(self.pv.get_link_transforms()).reshape(-1, self.pv.max_links, 7)[0]
+        out = (tf[self.ib, :3].astype(float), self._quat(tf[self.ib, 3:]), tf[self.iw, :3].astype(float))
+        if wheel_rots:
+            out += (np.stack([self._quat(tf[i, 3:]) for i in self.iw]),)
+        return out
+
+    def state(self):
+        """(base_xyz, R, BaseState). 들림은 바퀴 링크 실측 회전으로 접지면 상자 최저점을 잰다."""
+        from excavator_core.base_state import base_state
+        p, R, w, Rw = self.read(wheel_rots=True)
+        return p, R, base_state(p, R, w, self.support_z, self.ref_z, wheel_rots=Rw)
+
+    def reset(self):
+        pos, quat = self.pose0
+        self.robot.set_world_pose(position=pos, orientation=quat)
+        self.robot.set_linear_velocity(np.zeros(3))
+        self.robot.set_angular_velocity(np.zeros(3))
+
+
 def read_joints(robot, arm_idx, t: float = 0.0) -> JointState:
     """Articulation → JointState (엔코더 대역). arm_idx 는 [boom,stick,bucket,cab] DOF 인덱스."""
     idx = list(arm_idx)

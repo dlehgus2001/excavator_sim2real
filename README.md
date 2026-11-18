@@ -153,9 +153,16 @@ files are required.
 base_link ─┬─ wheel_fl / wheel_fr / wheel_bl / wheel_br   (continuous)
            └─ cab ──(z)── boom ──(y)── stick ──(y)── bucket   (revolute)
 
-Joint limits [rad]: cab ±π, boom [-0.6981, 0.5091], stick [-0.7131, 1.2217], bucket [-0.1000, 2.7800]
+Joint limits in the asset files [rad]: cab ±π, boom [-0.6981, 0.5091], stick [-0.7131, 1.2217], bucket [-0.1000, 2.7800]
+Joint limits used by the sim [rad]:    cab continuous (±10 turns), boom [-0.6981, 1.1345], stick [-1.0297, 0.7679], bucket [-0.5236, 2.7800]
 Link lengths: boom 4.571 m, stick 3.158 m, bucket 1.455 m   (full scale)
 ```
+
+The asset's joint limits come from the original Unity game controller, not from a real machine (the stick passed
+through the boom at +70°, digging depth was 3.1 m). Since 2026-11-10 the sim overrides them at load time with
+`interface.JOINT_LIMITS` (matched to a 14 t class wheeled excavator's working range and to mesh interference), and
+uses per-joint actuator torque/speed limits (`interface.ACTUATOR_MODEL`). The asset files themselves are unchanged.
+See `CLAUDE.md` for the evidence.
 
 The DOF order in the articulation is **not** the natural order: `[cab, wheel×4, boom, stick,
 bucket]`. Always look joints up **by name** at run time.
@@ -183,7 +190,7 @@ tests/            must pass without Isaac Sim.
 | Check | Result |
 |---|---|
 | Kinematics | URDF FK matches the recorded tip of `ep_0044` with a **mean residual of 2.7e-6 m** |
-| Replay (`view_demo.py`) | Joint tracking error mean 0.0082 / max 0.0197 rad; FK vs sim max 0.0003 m |
+| Replay (`view_demo.py`) | FK vs sim max 0.0005 m. Joint tracking error mean 0.046 / max 0.14 rad with the realistic mass model (cab hits the 200 kN·m drive limit on the demo's sharp swing starts); 0.0082 / 0.0197 rad with `--mass-model usd` |
 | Brick demo | 380 bricks, drop zone, teleop and recording verified in the GUI |
 | LiDAR | Front tripod (512 × 10 Hz): ~24k points/scan, pile-centre error **0.39 m**. The fixed sensor sees only the near face of the pile. Cab mount (1024 res, 4 s swing, 60 scans): 0.27 m |
 

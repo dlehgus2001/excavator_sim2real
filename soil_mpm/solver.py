@@ -429,11 +429,7 @@ class MPMSoil:
         self.skin = float(skin)
         self.shell = float(shell)
         self.pvol0 = float(particle_volume)
-        self.pmass = self.material.density * self.pvol0
-        m = self.material
-        self._mc = (m.lame, m.shear, math.sin(math.radians(m.friction)), math.sin(math.radians(m.dilation)),
-                    2 * m.cohesion * math.cos(math.radians(m.friction)),
-                    min(m.apex, 1e12), min(m.tension_cutoff, 1e12))
+        self.set_material(self.material)
         d = self.device
         self.x = wp.array(pos.reshape(-1, 3), dtype=wp.vec3, device=d)
         self.v = wp.zeros(self.E * self.N, dtype=wp.vec3, device=d)
@@ -491,6 +487,14 @@ class MPMSoil:
         self.fixups = wp.zeros(self.E, dtype=int, device=d)
         self._pose = None   # 마지막 자세 (numpy) [E,B,3], [E,B,3,3]
         self.time = 0.0
+
+    def set_material(self, material: S.Material):
+        """흙 재료를 바꾼다(입자 질량·Mohr-Coulomb 상수). 입자 위치·응력은 그대로라 보통 `reset_envs` 와 함께 쓴다."""
+        m = self.material = material.validate()
+        self.pmass = m.density * self.pvol0
+        self._mc = (m.lame, m.shear, math.sin(math.radians(m.friction)), math.sin(math.radians(m.dilation)),
+                    2 * m.cohesion * math.cos(math.radians(m.friction)),
+                    min(m.apex, 1e12), min(m.tension_cutoff, 1e12))
 
     # ── 상태 입출력 ─────────────────────────────────────────────────────────────
     @property

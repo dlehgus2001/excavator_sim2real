@@ -6,15 +6,21 @@
   carry_spill    운반 정지 2 s 동안 흘린 비율 ≤ 10 %
   delivered      드롭존에 들어간 양 ≥ 하역 직전 버킷 양의 80 %
   carry_force    운반 중 버킷이 받은 연직력 ≈ 실린 흙 무게 (±30 %) — 양방향 결합 증거
-  boom_effort    운반 중 붐 관절 토크가 빈 버킷 때보다 커진다 — 흙 무게가 관절까지 전달
+  boom_effort    하역 직전(스윙 끝) 붐 관절 토크가 하역 뒤(같은 붐·스틱 자세, 빈 버킷)보다 크다 — 흙 무게가
+                 관절까지 전달. 예전엔 빈 버킷 값을 팔을 6 m 뻗은 lower 시작에서 쟀다 — 자세가 달라 팔이 실기 질량
+                 (I.MASS_MODEL spec, 11-03)이 되자 자세 차이(팔 무게)가 흙 무게보다 커져 free base 에서 거꾸로 나왔다.
   pose_vs_fk     PhysX 링크 원점 ↔ FK 최대 차 < 0.10 m (흙 경계로 쓰는 다섯 링크 전부: 차체·cab·붐·스틱·버킷)
   tracking       흙 밖 구간(접근·들기·운반·스윙·하역) 관절 추종 오차 < 0.05 rad — 불안정·튐 검출
-  dig_lag        흙 속 구간(내리기·끌기·말기) 처짐 < 0.15 rad. 축축한 모래(11-02)는 흙 저항이 붐 구동 한계
-                 (DRIVE_MAX_FORCE)에 닿아 실기처럼 느려진다 — 한계에 닿은 비율은 dig_saturated_fraction
+  dig_lag        흙 속 구간(내리기·끌기·말기) 처짐 < 0.15 rad. 축축한 모래(11-02)는 흙 저항이 구동 한계
+                 (I.arm_max_torque(), 관절별)에 닿아 실기처럼 느려진다 — 한계에 닿은 비율은 dig_saturated_fraction,
+                 관절별 최대 토크/한계는 max_effort_fraction
   finite         NaN 없음
+  (--stance pad|ground) base_tilt / base_lift 는 판정이 아니라 보고값: 사이클 중 최대 기울기·바퀴 최대 들림·차체 미끄럼
 
     C:\\isaacsim\\python.bat sim_isaac\\smoke_soil_mpm.py --headless --out runs/soil_mpm_smoke
     C:\\isaacsim\\python.bat sim_isaac\\smoke_soil_mpm.py --hold-s 60 --out runs/soil_mpm_gui   # GUI 눈 확인
+    C:\\isaacsim\\python.bat sim_isaac\\smoke_soil_mpm.py --headless --stance ground --out runs/soil_mpm_smoke_ground   # 지면에 바퀴로
+    C:\\isaacsim\\python.bat sim_isaac\\smoke_soil_mpm.py --headless --stance pad --out runs/soil_mpm_smoke_free      # 지지대 위 (= --free-base)
 """
 import argparse
 import json
@@ -27,6 +33,7 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / 'sim_isaac'))
 from excavator_core import interface as I, kinematics as K, soil_mpm as S  # noqa: E402
 
 DIG_PHASES = ('lower', 'drag', 'curl')
@@ -43,6 +50,10 @@ def parser():
     p.add_argument('--surface', action='store_true', help='LiDAR·depth 용 흙 표면 메시도 만든다')
     p.add_argument('--lidar', action='store_true', help='정면 OS1 으로 흙 더미를 검출한다 (온라인 에셋 필요)')
     p.add_argument('--max-wall-s', type=float, default=600.)
+    from _bootstrap import add_stance_arg
+    add_stance_arg(p, 'pinned')
+    p.add_argument('--material', choices=tuple(S.MATERIALS), default='default',
+                   help='default = 건조·축축의 중간(기본), dry = S.DRY_SAND, moist = S.MOIST_SAND (11-02~03 기본)')
     return p
 
 
@@ -58,11 +69,13 @@ def screenshot(scene, path):
 
 def run(args, app, publish, report):
     from soil_mpm_scene import SoilMPMScene
+    from _bootstrap import stance_from_args
     deadline = time.monotonic() + args.max_wall_s
     out = Path(args.out)
     t0 = time.perf_counter()
     scene = SoilMPMScene(app, headless=args.headless, device=args.device, seed=args.seed,
-                         surface=args.surface, lidar=args.lidar)
+                         surface=args.surface, lidar=args.lidar, stance=stance_from_args(args),
+                         material=S.material_from_name(args.material))
     report.update(build_s=time.perf_counter() - t0, particles=scene.soil.N, particle_volume_m3=scene.pvol,
                   pile_m3=scene.soil.N * scene.pvol, panel_usd_error_m=scene.panel_error_m,
                   device=str(scene.soil.device), material=scene.soil.material.__dict__,
@@ -73,6 +86,8 @@ def run(args, app, publish, report):
     scene.settle_soil(args.settle_s)
     for _ in range(30):                                   # 팔이 목표에 자리 잡게
         scene.step(Q[0])
+    report['pile_initial'] = S.pile_shape(scene.pile0)
+    report['pile_after_settle'] = S.pile_shape(scene.soil.positions()[0])   # PhysX 입자 비교(smoke_soil_pbd)와 같은 지표
     if scene.ouster is not None:
         report['lidar_before'] = lidar_detect(scene)
         publish(f"LiDAR before dig: {report['lidar_before']}")
@@ -94,7 +109,10 @@ def run(args, app, publish, report):
                              fk_error_m=fk_m, fk_error_deg=fk_deg, substeps=rep.substeps,
                              link_force_N=np.linalg.norm(rep.body_force[0], axis=1).tolist(),
                              mpm_vs_physx_m=scene.mpm_vs_physx_m,
-                             fixups=int(rep.fixups[0]), nan=int(np.isnan(x).sum())))
+                             fixups=int(rep.fixups[0]), nan=int(np.isnan(x).sum()),
+                             **({} if scene.base is None else dict(
+                                 base=scene.geom.base_xyz.tolist(), tilt_deg=scene.base.tilt_deg,
+                                 wheel_clearance_m=scene.base.clearance_m.tolist()))))
             if scene.surface is not None and k % (I.ACTION_REPEAT * 2) == 0:
                 scene.update_surface(pivot, R)
         if phase in shots and (k + 1 == len(Q) or phases[k + 1] != phase):
@@ -104,9 +122,13 @@ def run(args, app, publish, report):
             print(f"[SOIL MPM] t={k / I.PHYSICS_HZ:5.1f} {phase:10s} bucket={r['bucket_m3']:.3f} m3 "
                   f"drop={r['drop_m3']:.3f} Fz={r['force_N'][2]:8.0f} N boom_effort={r['effort'][0]:9.0f}", flush=True)
     wall = time.perf_counter() - t0
+    x_end = scene.soil.positions()[0]
+    piv_end, R_end = scene.bucket_pose()
+    report['scattered_fraction_end'] = float(S.scattered_mask(x_end, piv_end, R_end).mean())
     by = {p: [r for r in rows if r['phase'] == p] for p in dict.fromkeys(phases)}
     hold, dump = by['carry_hold'], by['dump']
-    empty_effort = float(np.mean([r['effort'][0] for r in by['lower'][:3]]))
+    loaded_effort = float(np.mean([r['effort'][0] for r in by['swing'][-2:]]))
+    empty_effort = float(np.mean([r['effort'][0] for r in by['dump_hold'][-3:]]))
     carry_v = hold[-1]['bucket_m3']
     weight = carry_v * scene.soil.material.density * I.G_ACCEL
     fz = float(np.mean([r['force_N'][2] for r in hold]))
@@ -116,7 +138,8 @@ def run(args, app, publish, report):
                before_dump_m3=dump[0]['bucket_m3'], delivered_m3=rows[-1]['drop_m3'],
                delivered_kg=rows[-1]['drop_m3'] * scene.soil.material.density,
                carry_force_z_N=fz, carry_weight_N=weight,
-               boom_effort_empty=empty_effort, boom_effort_carry=float(np.mean([r['effort'][0] for r in hold])),
+               boom_effort_empty=empty_effort, boom_effort_loaded=loaded_effort,
+               boom_effort_carry=float(np.mean([r['effort'][0] for r in hold])),
                max_fk_error_m=max(r['fk_error_m'] for r in rows), max_fk_error_deg=max(r['fk_error_deg'] for r in rows),
                max_link_force_N=dict(zip(S.ARM_LINKS, np.max([r['link_force_N'] for r in rows], 0).tolist())),
                max_substeps=max(r['substeps'] for r in rows),
@@ -127,13 +150,22 @@ def run(args, app, publish, report):
                                                 if r['phase'] not in DIG_PHASES])),
                dig_lag_rad=float(np.max([np.abs(np.subtract(r['q'], r['q_target'])).max() for r in rows
                                          if r['phase'] in DIG_PHASES])),
-               dig_saturated_fraction=float(np.mean([np.abs(r['effort']).max() >= .9 * I.DRIVE_MAX_FORCE
-                                                     for r in rows if r['phase'] in DIG_PHASES])))
+               dig_saturated_fraction=float(np.mean([(np.abs(r['effort']) >= .9 * I.arm_max_torque()).any()
+                                                     for r in rows if r['phase'] in DIG_PHASES])),
+               # 관절별 최대 토크 / 한계 [boom, stick, bucket, cab] — 어느 관절이 한계에 닿았나 (작동기 모델)
+               max_effort_fraction=(np.max(np.abs([r['effort'] for r in rows]), 0) / I.arm_max_torque()).tolist())
+    if scene.base is not None:                            # free base: 보고값 (판정 아님)
+        b0 = np.asarray(rows[0]['base'])
+        res.update(free_base=True, stance=scene.stance, base_z=scene.base_z,
+                   max_base_tilt_deg=float(max(r['tilt_deg'] for r in rows)),
+                   max_wheel_lift_m=float(max(max(r['wheel_clearance_m']) for r in rows)),
+                   max_wheel_lift_phase=max(rows, key=lambda r: max(r['wheel_clearance_m']))['phase'],
+                   base_slide_m=float(max(np.linalg.norm(np.asarray(r['base'])[:2] - b0[:2]) for r in rows)))
     checks = dict(scooped=res['scooped_peak_m3'] >= .25,
                   carry_spill=res['carry_spill_fraction'] <= .10,
                   delivered=res['delivered_m3'] >= .8 * res['before_dump_m3'],
                   carry_force=abs(-fz - weight) <= .3 * weight,
-                  boom_effort=abs(res['boom_effort_carry']) > abs(empty_effort),
+                  boom_effort=abs(loaded_effort) > abs(empty_effort),
                   pose_vs_fk=res['max_fk_error_m'] < .10,
                   tracking=res['tracking_error_rad'] < .05,
                   dig_lag=res['dig_lag_rad'] < .15,

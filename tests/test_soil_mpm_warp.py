@@ -48,7 +48,7 @@ def _column(h, w=.6):
 
 def test_moist_column_stands_dry_column_collapses():
     """무지지 기둥: 축축한 모래(c 3 kPa)는 γH < q_u = 2c·tan(45°+φ/2) 이면 서고, 건조 모래는 무너진다."""
-    m = S.Material()
+    m = S.MOIST_SAND
     h = .4
     assert m.density * I.G_ACCEL * h < 2 * m.cohesion * np.tan(np.radians(45 + m.friction / 2))
     pts = _column(h)
@@ -61,6 +61,18 @@ def test_moist_column_stands_dry_column_collapses():
         top[name] = np.quantile(x[:, 2], .98)
     assert top['moist'] > .85 * h, top
     assert top['dry'] < .7 * h, top
+
+
+def test_set_material_switches_behavior_after_reset():
+    """텔레옵 GUI 재료 버튼 경로: 축축한 모래로 만든 솔버를 set_material(건조) + reset 하면 건조 모래처럼 무너진다."""
+    h = .4
+    pts = _column(h)
+    soil = MPMSoil(pts, S.particle_spacing() ** 3, material=S.MOIST_SAND, **SMALL)
+    soil.set_material(S.DRY_SAND)
+    soil.reset_envs([0], pts)
+    assert soil.pmass == pytest.approx(S.DRY_SAND.density * soil.pvol0)
+    soil.settle(1.5)
+    assert np.quantile(soil.positions()[0][:, 2], .98) < .7 * h
 
 
 def test_bucket_holding_soil_feels_its_weight():

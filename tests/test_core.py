@@ -49,9 +49,91 @@ def test_joint_limits_consistent():
     """관절 한계 배열이 이름 순서와 맞고 lo < hi 다."""
     assert len(I.JLIM_LO) == len(I.JLIM_HI) == I.N_JOINTS
     assert np.all(I.JLIM_LO < I.JLIM_HI)
-    q = np.array([10.0, -10.0, 10.0, -10.0])
+    q = np.array([1e3, -1e3, 1e3, -1e3])
     assert np.allclose(I.clamp_joints(q), np.array([I.JLIM_HI[0], I.JLIM_LO[1],
                                                     I.JLIM_HI[2], I.JLIM_LO[3]]))
+
+
+def test_cab_is_continuous():
+    """실기 선회는 무한 회전: cab 한계는 ±CAB_TURNS 바퀴(넓은 유한 한계), 대표 범위는 한 바퀴."""
+    c = I.JOINT_NAMES.index("cab")
+    assert I.CAB_CONTINUOUS and I.JLIM_HI[c] == -I.JLIM_LO[c] == 2 * np.pi * I.CAB_TURNS
+    assert I.JLIM_HI[c] > 4 * np.pi                      # ±2π 를 넘게 돈다 (PhysX 무한계 관절이 감기는 곳)
+    assert np.isfinite(I.JLIM_LO).all() and np.isfinite(I.JLIM_HI).all()   # 무한대면 PhysX 가 위치를 감는다
+    assert I.JLIM_HI_NOMINAL[c] == -I.JLIM_LO_NOMINAL[c] == np.pi
+    assert np.array_equal(I.JLIM_LO_NOMINAL[:3], I.JLIM_LO[:3]) and np.array_equal(I.JLIM_HI_NOMINAL[:3], I.JLIM_HI[:3])
+    assert np.allclose(I.wrap_angle([0., np.pi, -np.pi, 3 * np.pi, 7.0, -7.0]),
+                       [0., np.pi, np.pi, np.pi, 7.0 - 2 * np.pi, 2 * np.pi - 7.0])
+    # 한 바퀴 돌아 있어도(cab 7 rad) FK 는 같고, IK 는 가까운 쪽 해를 이어 간다 (±π 솔기에서 한 바퀴 되돌지 않는다)
+    q = np.array([-0.2, 0.1, 0.9, 3.0])
+    tip = K.forward(q)[0]
+    assert np.allclose(K.forward(q + [0, 0, 0, 2 * np.pi])[0], tip)
+    step = K.forward(q + [0, 0, 0, 0.3])[0]              # cab 3.0 → 3.3 rad (π 를 넘는다)
+    q_ik, res = K.inverse(step, q0=q)
+    assert res < 1e-4 and abs(q_ik[3] - 3.3) < 1e-3, q_ik
+
+
+def test_joint_limits_fix_asset_values():
+    """관절 한계는 에셋(Unity 컨트롤러) 값에서 고쳤다: 스틱이 붐을 관통하지 않고, 작업 범위가 14 t 급 실기 수준."""
+    lo, hi, usd = I.JLIM_LO, I.JLIM_HI, I.JOINT_LIMITS_USD
+    assert hi[1] < np.radians(46.3) < usd["stick"][1]    # 46.3° 에서 버킷이 붐 밑면에 닿는다 (메시 스캔)
+    assert lo[1] > np.radians(-72.)                      # −72° 에서 스틱 윗귀가 붐에 닿는다
+    assert lo[2] > np.radians(-70.)                      # −70° 에서 버킷이 스틱에 닿는다
+    assert lo[0] == usd["boom"][0] and hi[2] == usd["bucket"][1]            # 그대로 둔 한계
+    # 지면에 선 자세(base 0.835 m)의 작업 범위 — Hyundai HW140 (4.6 m 모노 붐 + 3.0 m 암) 카탈로그와 비교
+    geom = K.geom_from_scene([0., 0., I.BASE_Z_ON_WHEELS])
+    g = [np.linspace(lo[i], hi[i], 41) for i in range(3)]
+    q = np.stack([a.ravel() for a in np.meshgrid(*g, indexing="ij")] + [np.zeros(41 ** 3)], 1)
+    rtz = K.tip_cylindrical(q, geom)
+    assert rtz[:, 0].max() == pytest_approx(8.78, 0.10)                  # 최대 굴착 도달 8.78 m (8.85)
+    assert -rtz[:, 2].min() == pytest_approx(5.75, 0.10)                 # 최대 굴착 깊이 5.75 m (5.72)
+    assert 7.5 < rtz[:, 2].max() < 9.07                                  # 최대 굴착 높이 7.67: 에셋 형상 한계로 9.07 m 미달
+    # 옛 한계의 작업 범위는 실기의 2/3 였다
+    g = [np.linspace(usd[n][0], usd[n][1], 41) for n in I.JOINT_NAMES[:3]]
+    q = np.stack([a.ravel() for a in np.meshgrid(*g, indexing="ij")] + [np.zeros(41 ** 3)], 1)
+    old = K.tip_cylindrical(q, geom)
+    assert -old[:, 2].min() < 3.2 and old[:, 2].max() < 5.9
+    # 참조 데모 ep_0044 는 새 한계 안에 있다
+    d = _load_demo()
+    if d is not None:
+        qd = d["obs"].astype(np.float64)[:, I.DEMO_OBS_LAYOUT["joint_pos"]]
+        assert (qd >= lo - 1e-6).all() and (qd <= hi + 1e-6).all()
+
+
+def pytest_approx(value, tol):
+    import pytest
+    return pytest.approx(value, abs=tol)
+
+
+def test_actuator_model_per_joint_limits():
+    """작동기 모델: spec = 관절별 실기 수준 토크·속도, replay = 예전 공통값(데모 재생용)."""
+    spec_t, spec_v = I.arm_max_torque("spec"), I.arm_max_velocity("spec")
+    assert spec_t.shape == spec_v.shape == (I.N_JOINTS,)
+    assert np.array_equal(I.arm_max_torque(), I.arm_max_torque(I.ACTUATOR_MODEL))
+    b, s, k, c = (I.JOINT_NAMES.index(n) for n in ("boom", "stick", "bucket", "cab"))
+    assert spec_t[b] > spec_t[s] > spec_t[k]                          # 붐 > 암 > 버킷
+    assert spec_t[c] == I.DRIVE_MAX_FORCE                             # 선회는 아직 옛 값 (실기 ≈ 40 kN·m 는 [TODO])
+    assert spec_t[k] / I.L_BKT < 87.3e3                               # 날끝 굴착력이 실기 버킷 굴착력을 넘지 않는다
+    assert spec_v[c] == np.float64(1.21) and (spec_v >= np.asarray(I.BB_RATE_MAX)).all()   # 지령 속도 ≤ 드라이브 한계
+    assert (I.arm_max_torque("replay") == I.DRIVE_MAX_FORCE).all()
+    assert (I.arm_max_velocity("replay") == I.DRIVE_MAX_VELOCITY).all()
+    assert np.allclose(I.arm_drive_deflection() * I.DRIVE_STIFFNESS, spec_t)
+    try:
+        I.arm_max_torque("nope")
+        raise AssertionError("모르는 작동기 모델을 받았다")
+    except ValueError:
+        pass
+    # 앞 작업장치를 끝까지 뻗고 버킷에 흙 1.2 t 를 실어도 관절이 버틴다 (정적 중력 토크 < 한계)
+    q = np.array([I.JLIM_HI[0] - 0.5, I.JLIM_LO[1], 0.3, 0.])        # 붐 현 수평쯤, 스틱 끝까지 폄
+    j = K.arm_joint_positions(q)
+    masses = I.ARM_LINK_MASS_KG
+    # 링크 질량을 관절 사이 중점에 둔 근사 (붐: j1–j2, 스틱: j2–j3, 버킷 + 흙: j3–j4)
+    parts = [((j[1] + j[2]) / 2, masses["boom"] + masses["stick_cyl"]),
+             ((j[2] + j[3]) / 2, masses["stick"] + masses["bucket_cyl"]),
+             ((j[3] + j[4]) / 2, masses["bucket"] + 1200.)]
+    for joint, origin, lo_part in ((b, j[1], 0), (s, j[2], 1), (k, j[3], 2)):
+        moment = sum(m * I.G_ACCEL * abs(p[0] - origin[0]) for p, m in parts[lo_part:])
+        assert moment < spec_t[joint], (I.JOINT_NAMES[joint], moment)
 
 
 def test_link_lengths_from_urdf():

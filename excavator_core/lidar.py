@@ -43,15 +43,15 @@ def _ry(t: float) -> np.ndarray:
 
 
 def cab_origin(geom: ArmGeometry) -> np.ndarray:
-    """cab 회전축 원점 world (3,)."""
-    return geom.base_xyz + geom.p_cab
+    """cab 회전축 원점 world (3,). free base 면 기운 base 자세(geom.base_rot)까지 반영."""
+    return geom.cab_origin
 
 
 def lidar_pose(q_cab: float, geom: ArmGeometry, base_yaw: float = 0.0,
                mount=LIDAR_MOUNT_CAB, pitch_deg: float = LIDAR_PITCH_DEG):
     """센서 world 위치 (3,) 와 자세 R (3,3). R 의 열 = 센서 x(전방)/y/z 축.
     pitch_deg>0 이면 앞(+x)이 아래로 숙는다 (y축 +회전)."""
-    rot_cab = _rz(base_yaw + q_cab)
+    rot_cab = geom.base_rot @ _rz(base_yaw + q_cab)
     pos = cab_origin(geom) + rot_cab @ np.asarray(mount, dtype=np.float64)
     return pos, rot_cab @ _ry(np.radians(pitch_deg))
 
@@ -60,7 +60,8 @@ def lidar_pose_fixed(geom: ArmGeometry, base_yaw: float = 0.0, mount=LIDAR_MOUNT
                      pitch_deg: float = LIDAR_FRONT_PITCH_DEG, ground_z: float = 0.0):
     """기체 밖 고정 센서(삼각대)의 world 위치·자세. mount=(x, y, h): x·y 는 cab 회전축 기준
     base 프레임 수평 위치, h 는 **지면 위 높이**. 센서 전방(x)은 수평으로 cab 회전축을 향하고
-    pitch_deg>0 이면 아래로 숙는다."""
+    pitch_deg>0 이면 아래로 숙는다. ⚠️ 삼각대는 땅에 서 있다 — free base 씬에선 **시작 때 geom** 으로
+    한 번만 구해 쓴다(매 step 실측 geom 으로 다시 구하면 기체가 움직일 때 센서가 따라 움직인다)."""
     axis = cab_origin(geom)
     m = np.asarray(mount, dtype=np.float64)
     pos = axis + _rz(base_yaw) @ np.array([m[0], m[1], 0.0])
@@ -87,9 +88,9 @@ def clip_range(pts, sensor_pos, near: float = LIDAR_RANGE_M[0],
     return pts[keep]
 
 
-def _in_box(pts, cols, origin, yaw, box) -> np.ndarray:
+def _in_box(pts, cols, origin, rot, box) -> np.ndarray:
+    """rot: 상자 프레임 → world 회전 (3,3)."""
     center, half = (np.asarray(v, dtype=np.float64) for v in box)
-    rot = _rz(yaw)
     # 회전 상자의 world AABB(+여유) 밖 점은 확실히 상자 밖 → 정확한 판정은 안쪽 후보만.
     mid = np.asarray(origin, dtype=np.float64) + rot @ center
     reach = np.abs(rot) @ half
@@ -107,8 +108,8 @@ def drop_body_points(pts, q_cab: float, geom: ArmGeometry, base_yaw: float = 0.0
     if len(pts) == 0:
         return pts
     cols = G.point_columns(pts)
-    body = _in_box(pts, cols, geom.base_xyz, base_yaw, box_base)
-    body |= _in_box(pts, cols, cab_origin(geom), base_yaw + q_cab, box_cab)
+    body = _in_box(pts, cols, geom.base_xyz, geom.base_rot @ _rz(base_yaw), box_base)
+    body |= _in_box(pts, cols, cab_origin(geom), geom.base_rot @ _rz(base_yaw + q_cab), box_cab)
     return pts[~body]
 
 

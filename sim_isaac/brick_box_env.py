@@ -28,7 +28,7 @@ class BrickBoxEnv(gym.Env):
         self.observation_space = gym.spaces.Box(-np.inf,np.inf,(I.BB_OBS_DIM,),np.float32)
         from _boulder_scene import load_scene_helpers
         from _bootstrap import (load_api, get_stage, USD_PATH, align_base_z,
-                                pin_base_to_world, set_arm_drive_gains, add_dome_light)
+                                pin_base_to_world, set_arm_drive_gains, add_dome_light, apply_machine_mass)
         from sim_sensors import ImuSim, OusterSim, read_joints
         self.read_joints = read_joints
         self.scene = s = load_scene_helpers(simulation_app)
@@ -42,8 +42,9 @@ class BrickBoxEnv(gym.Env):
         self.pp = '/World/excavator'
         self.api['add_reference_to_stage'](usd_path=str(USD_PATH),prim_path=self.pp)
         align_base_z(stage,self.pp,self.pp+'/base_link',I.BASE_Z_V1)
+        apply_machine_mass(stage,self.pp)
         pin_base_to_world(stage,self.pp+'/base_link')
-        set_arm_drive_gains(stage,I.DRIVE_STIFFNESS,I.DRIVE_DAMPING,I.DRIVE_MAX_FORCE,I.DRIVE_MAX_VELOCITY)
+        set_arm_drive_gains(stage,I.DRIVE_STIFFNESS,I.DRIVE_DAMPING,I.arm_max_torque(), I.arm_max_velocity())
         self.geom = K.geom_from_scene([0,0,I.BASE_Z_V1])
         self.axis = self.geom.base_xyz+self.geom.p_cab
         # Exactly the original non-randomized scene, except explicit smoke count.

@@ -37,7 +37,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / 'sim_isaac'))
 from excavator_core import interface as I, kinematics as K, soil_mpm as S  # noqa: E402
-from sim_isaac._bootstrap import USD_PATH, align_base_z, pin_base_to_world, set_arm_drive_gains  # noqa: E402
+from sim_isaac._bootstrap import (USD_PATH, align_base_z, apply_machine_mass, pin_base_to_world,  # noqa: E402
+                                 set_arm_drive_gains)
 
 OBS_DIM = 19
 
@@ -78,8 +79,10 @@ class SoilMPMEnv(DirectRLEnv):
         self.link_ids = [self.robot.find_bodies(n)[0][0] for n in S.ARM_LINKS]   # 흙 반력을 거는 링크 전부
         self.geom = K.GEOM_V1
         dev = self.device
-        self.lo = torch.tensor(I.JLIM_LO, device=dev, dtype=torch.float32)
-        self.hi = torch.tensor(I.JLIM_HI if cfg.action_mode == 'position' else I.SOIL_TASK_JLIM_HI,
+        # 'position' 은 [−1,1] 을 관절 범위에 편다 → cab 은 한 바퀴 대표 범위(±π). 'rate' 는 한계로만 쓴다(cab 연속 회전).
+        position = cfg.action_mode == 'position'
+        self.lo = torch.tensor(I.JLIM_LO_NOMINAL if position else I.JLIM_LO, device=dev, dtype=torch.float32)
+        self.hi = torch.tensor(I.JLIM_HI_NOMINAL if position else I.SOIL_TASK_JLIM_HI,
                                device=dev, dtype=torch.float32)
         self.rates = torch.tensor(I.BB_RATE_MAX, device=dev, dtype=torch.float32)
         _, Q = S.dig_cycle_plan()
@@ -120,9 +123,10 @@ class SoilMPMEnv(DirectRLEnv):
             robot = stage.DefinePrim(path + '/excavator', 'Xform')
             robot.GetReferences().AddReference(str(USD_PATH))
             align_base_z(stage, path + '/excavator', path + '/excavator/base_link', I.BASE_Z_V1, verbose=False)
+            apply_machine_mass(stage, path + '/excavator', verbose=i == 0)
             pin_base_to_world(stage, path + '/excavator/base_link', verbose=False)
             self._drop_zone(stage, path + '/DropZone')
-        set_arm_drive_gains(stage, I.DRIVE_STIFFNESS, I.MPM_DRIVE_DAMPING, I.DRIVE_MAX_FORCE, I.DRIVE_MAX_VELOCITY,
+        set_arm_drive_gains(stage, I.DRIVE_STIFFNESS, I.MPM_DRIVE_DAMPING, I.arm_max_torque(), I.arm_max_velocity(),
                             verbose=False)
         self.robot = Articulation(ArticulationCfg(
             prim_path='/World/envs/env_.*/excavator', spawn=None,

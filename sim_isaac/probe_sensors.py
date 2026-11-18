@@ -46,7 +46,7 @@ def main() -> int:
     api["add_reference_to_stage"](usd_path=str(USD_PATH), prim_path=pp)
     disable_link_collision(get_stage(), "base_link")
     set_arm_drive_gains(get_stage(), I.DRIVE_STIFFNESS, I.DRIVE_DAMPING,
-                        I.DRIVE_MAX_FORCE, I.DRIVE_MAX_VELOCITY)
+                        I.arm_max_torque(), I.arm_max_velocity())
 
     imu = None
     try:

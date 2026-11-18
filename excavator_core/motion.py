@@ -4,11 +4,12 @@ from . import interface as I
 
 
 def q_to_u(q):
-    return 2*(np.asarray(q)-I.JLIM_LO)/(I.JLIM_HI-I.JLIM_LO)-1
+    # cab 은 연속 회전이라 한 바퀴(±π) 대표 범위로 정규화한다 (I.JLIM_*_NOMINAL)
+    return 2*(np.asarray(q)-I.JLIM_LO_NOMINAL)/(I.JLIM_HI_NOMINAL-I.JLIM_LO_NOMINAL)-1
 
 
 def u_to_q(u):
-    return I.JLIM_LO + (np.asarray(u)+1)*.5*(I.JLIM_HI-I.JLIM_LO)
+    return I.JLIM_LO_NOMINAL + (np.asarray(u)+1)*.5*(I.JLIM_HI_NOMINAL-I.JLIM_LO_NOMINAL)
 
 
 def shape_tracker_action(a, a_f_prev, alpha=I.CX_ACTION_FILTER_ALPHA):

@@ -154,12 +154,14 @@ def main() -> int:
         if rec is None:
             print(f"  {want:7s} (USD 에서 못 찾음)")
             continue
-        lo_u, hi_u = I.JLIM_LO[k], I.JLIM_HI[k]
+        # 이 프로브는 USD 에셋을 그대로 읽는다 → 에셋 원본(JOINT_LIMITS_USD)과 대조한다. sim 이 쓰는 한계는
+        # JOINT_LIMITS(set_arm_joint_limits 가 reset 전에 덮어쓴다, 11-10) — 참고로 같이 찍는다.
+        lo_u, hi_u = I.JOINT_LIMITS_USD[want]
         match = (rec["lo_rad"] is not None
                  and abs(rec["lo_rad"] - lo_u) < 2e-3 and abs(rec["hi_rad"] - hi_u) < 2e-3)
         print(f"  {'OK ' if match else '!! '}{want:7s} "
               f"usd[{rec['lo_rad']:+.4f}, {rec['hi_rad']:+.4f}] rad   "
-              f"interface[{lo_u:+.4f}, {hi_u:+.4f}]")
+              f"JOINT_LIMITS_USD[{lo_u:+.4f}, {hi_u:+.4f}]   sim 이 쓰는 한계[{I.JLIM_LO[k]:+.4f}, {I.JLIM_HI[k]:+.4f}]")
         print(f"       stiffness={rec.get('stiffness')}  damping={rec.get('damping')}  "
               f"max_force={rec.get('max_force')}  max_vel={rec.get('max_joint_velocity')}")
     print("\n  * max_vel 이 None 이거나 0.314 근처면 v1 의 그 버그다 —"

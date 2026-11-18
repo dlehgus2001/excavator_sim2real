@@ -41,7 +41,7 @@ def run(args, report):
     from excavator_core import interface as I, soil_mpm as S
     from isaaclab_soil_mpm_env import SoilMPMEnv, SoilMPMEnvCfg
     phases, Q = S.dig_cycle_plan()
-    lo, hi = np.asarray(I.JLIM_LO), np.asarray(I.JLIM_HI)
+    lo, hi = np.asarray(I.JLIM_LO_NOMINAL), np.asarray(I.JLIM_HI_NOMINAL)   # env 의 'position' 행동 범위와 같다 (cab ±π)
     stagger = int(round(args.stagger_s * I.CONTROL_HZ))
     n_ctrl = int(np.ceil(len(Q) / I.ACTION_REPEAT)) + stagger * (args.num_envs - 1) + 5
     cfg = SoilMPMEnvCfg()

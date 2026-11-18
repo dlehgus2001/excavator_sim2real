@@ -135,6 +135,8 @@ def observation(q, qd, target, effort, previous, cavity, pitch, base, positions,
     n = max(len(positions),1)
     obs = np.r_[2*(q[:3]-I.JLIM_LO[:3])/(I.JLIM_HI[:3]-I.JLIM_LO[:3])-1,
                 np.sin(q[3]),np.cos(q[3]),np.asarray(qd)/I.BB_RATE_MAX,
+                # effort 는 고정 스케일(200 kN·m)로 나눈다 — 포화율이 아니다. 관절별 한계(I.arm_max_torque, 11-10)에선
+                # 붐 1.5 · 스틱 1.2 · 버킷 0.55 까지 나온다. 관측 계약(BB_OBS_DIM)을 지키려고 스케일을 그대로 뒀다.
                 (target-q)/I.BB_TGT_LEAD,np.asarray(effort)/I.DRIVE_MAX_FORCE,previous,
                 (cavity-base)/I.BB_OBS_DISTANCE_M,np.sin(pitch),np.cos(pitch),
                 (I.DROP_NOMINAL-cavity)/I.BB_OBS_DISTANCE_M,padded.ravel(),

@@ -38,6 +38,10 @@ parser.add_argument("--stiffness", type=float, default=None,
 parser.add_argument("--damping", type=float, default=None,
                     help="드라이브 감쇠 (rad 기준). 생략하면 강성비의 sqrt 로 스케일")
 parser.add_argument("--light", type=float, default=2000.0, help="돔 라이트 세기")
+parser.add_argument("--mass-model", default=None, help="질량 모델 spec | usd (기본 interface.MASS_MODEL)")
+parser.add_argument("--actuator", default="replay", choices=("spec", "replay"),
+                    help="작동기 모델 (interface.ACTUATOR_MODELS). 기본 replay = 네 관절 200 kN·m·5 rad/s — 이 스크립트는 "
+                         "운동학(FK ↔ 시뮬) 대조용이라 예전 기준선과 같은 드라이브로 재생한다. spec = 관절별 실기 수준 한계")
 args = parser.parse_args()
 
 from isaacsim import SimulationApp                                    # noqa: E402
@@ -48,7 +52,7 @@ import numpy as np                                                    # noqa: E4
 
 from _bootstrap import (ROOT, USD_PATH, _try, add_dome_light,        # noqa: E402
                         align_base_z, banner, get_stage, load_api,
-                        pin_base_to_world, set_arm_drive_gains)
+                        apply_machine_mass, pin_base_to_world, set_arm_drive_gains)
 
 from excavator_core import interface as I                             # noqa: E402
 from excavator_core import kinematics as K                            # noqa: E402
@@ -95,6 +99,7 @@ def main() -> int:
         print("  base 높이 조정 안 함 — USD 배치 그대로")
 
     # 올려 놓은 base 를 붙잡아 둔다. 안 하면 낙하해 FK 비교가 무의미해진다.
+    apply_machine_mass(get_stage(), prim_path, model=args.mass_model)
     if not args.free_base:
         pin_base_to_world(get_stage(), f"{prim_path}/base_link")
     else:
@@ -106,7 +111,7 @@ def main() -> int:
         kd = (I.DRIVE_DAMPING * np.sqrt(kp / I.DRIVE_STIFFNESS)
               if args.damping is None else args.damping)
         set_arm_drive_gains(get_stage(), kp, kd,
-                            I.DRIVE_MAX_FORCE, I.DRIVE_MAX_VELOCITY)
+                            I.arm_max_torque(args.actuator), I.arm_max_velocity(args.actuator))
     else:
         print("  USD 원본 게인 사용 (stiffness 625) — 팔이 주저앉을 것이다")
 
@@ -151,7 +156,7 @@ def main() -> int:
     for _ in range(30):
         world.step(render=not args.headless)
 
-    track_err, fk_err = [], []
+    track_err, fk_err, joint_err, joint_eff = [], [], [], []
     prev = acts[0].copy()
 
     for loop in range(args.loops):
@@ -165,6 +170,11 @@ def main() -> int:
 
             q_now = np.asarray(robot.get_joint_positions()).ravel()[arm]
             track_err.append(float(np.max(np.abs(q_now - target))))
+            joint_err.append(np.abs(q_now - target))
+            try:
+                joint_eff.append(np.abs(np.asarray(robot.get_measured_joint_efforts()).ravel()[arm]))
+            except Exception:
+                pass
 
             bkt_p, bkt_q = link_world_pose(f"{prim_path}/bucket")
             if bkt_p is not None:
@@ -185,6 +195,11 @@ def main() -> int:
     te = np.array(track_err)
     banner("결과")
     print(f"  관절 추종오차  평균 {te.mean():.4f}  최대 {te.max():.4f} rad")
+    je = np.array(joint_err)
+    print("  관절별 최대    " + "  ".join(f"{n} {v:.4f}" for n, v in zip(I.JOINT_NAMES, je.max(0))))
+    if joint_eff:                                  # 구동 토크 한계(작동기 모델)에 걸렸나
+        print("  관절 토크 최대 " + "  ".join(f"{n} {v / 1e3:.0f}" for n, v in zip(I.JOINT_NAMES, np.max(joint_eff, 0)))
+              + " kN·m (한계 " + "/".join(f"{v / 1e3:.0f}" for v in I.arm_max_torque(args.actuator)) + f", {args.actuator})")
     if fk_err:
         fe = np.array(fk_err)
         print(f"  FK vs 시뮬     평균 {fe.mean():.4f}  최대 {fe.max():.4f} m")

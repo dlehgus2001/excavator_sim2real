@@ -45,15 +45,61 @@ SIM_DOF_ORDER: tuple[str, ...] = (
 # 런타임 코드는 이 상수를 믿지 말고 **이름으로 조회**할 것. 여기 값은 대조용이다.
 ARM_DOF_INDEX: tuple[int, ...] = (5, 6, 7, 0)
 
-# [URDF] 관절 한계 (rad).
-JOINT_LIMITS: dict[str, tuple[float, float]] = {
+# ─────────────────────────────────────────────────────────────────────
+#  관절 한계 (rad)
+#
+#  [URDF] 원본 한계(JOINT_LIMITS_USD)는 실기 제원이 아니다 — 에셋의 출처인 Unity 게임 컨트롤러 값
+#  (ObjectExcavatorRusik3D 의 minArrow/maxArrow, assets/excavator.urdf 머리말)이다. 실기와 달랐던 것(11-10):
+#    · stick +70°(접기): **스틱이 붐을 관통한다.** 보이는 메시 간섭 스캔에서 버킷이 붐 밑면에 닿는 각이 46.3°,
+#      스틱 몸통이 붐에 닿는 각이 55°. 44° 에서 버킷–붐 간격 0.125 m(버킷 전 범위).
+#    · 작업 범위가 14 t 급 실기의 2/3: 지면에 선 자세(base 0.835 m)에서 최대 굴착 깊이 3.06 m · 최대 굴착 높이 5.75 m ·
+#      최대 도달 8.03 m. 같은 4.6 m 모노 붐 + 3.0 m 암의 Hyundai HW140 카탈로그는 5.75 / 9.07 / 8.78 m.
+#      붐이 수평 아래로 못 내려가고(붐 현 각 −0.6°~+68.6°, 실기는 ≈ −37° 까지), 스틱이 붐에서 106° 까지만
+#      펴지고(실기 ≈ 150°), 버킷이 스틱 연장선에서 11° 밖에 안 열렸다.
+#    · cab ±180°: 실기 선회는 무한 회전이다.
+#  고친 값(JOINT_LIMITS):
+#    boom  상한 +65° [SPEC 추정]  최대 굴착 깊이가 HW140 의 5.75 m 가 되는 각(5.72 m). 붐–차체 간격 0.23 m.
+#    stick 상한 +44° [SIM]       위 간섭 스캔 — 버킷을 어떻게 두어도 붐과 0.125 m 떨어진다.
+#    stick 하한 −59° [SPEC 추정]  최대 도달이 HW140 의 8.78 m 에 맞는 각(8.85 m, 지면 높이 8.69 / 실기 8.59 m).
+#                                이 에셋은 스틱 + 버킷이 실기보다 0.36 m 길어(3.16 + 1.46 vs 3.0 + 1.25 m) 더 펴면 도달이
+#                                실기를 넘고, 스틱 윗귀(실린더 브래킷)가 −72° 에서 붐에 닿아 실기(≈ −90°)만큼은 못 편다.
+#                                그래서 최대 굴착 높이는 7.67 m 로 실기 9.07 m 에 못 미친다(에셋 형상 한계 —
+#                                도달과 높이를 같이 맞출 수 없어 도달을 골랐다. 수치는 tests/test_core.py).
+#    bucket 하한 −30° [SPEC 추정] 날끝 선이 스틱 연장선에서 36° 열린다(실기 30~40°). 버킷–스틱 간격 0.14 m.
+#    boom 하한 −40° · bucket 상한 +159.3° [URDF] 그대로 (붐 현 +68.6° 는 실기 수준, 버킷은 그 각에서 스틱에 닿는다).
+#    cab   연속 회전 [SPEC]. PhysX 는 한계가 없는 회전 관절의 위치를 ±2π 에서 감아(wrap) 위치 드라이브가 폭주했다
+#          (11-10 실측: 목표 7.2 rad 에서 4 rad/s 로 헛돈다) → 한계를 ±CAB_TURNS 바퀴로 넓게 두면 감기지 않는다
+#          (같은 실험, ±9 rad 왕복 추종 오차 0.005 rad). 연구 한 회차에 10 바퀴를 넘길 일은 없다.
+#  실기(Fumotec PC-490) 한계는 [TODO] — 도착 후 실측으로 바꾼다. sim 은 `_bootstrap.set_arm_joint_limits` 가 이 값을
+#  USD 관절에 써 넣는다(USD 에셋 파일은 원본 그대로). 옛 한계로 학습한 정책·기준선 재현은 JOINT_LIMITS_USD.
+# ─────────────────────────────────────────────────────────────────────
+CAB_CONTINUOUS: bool = True
+CAB_TURNS: int = 10                      # [SIM] cab 관절 한계 = ±이 바퀴 수 (연속 회전 흉내)
+JOINT_LIMITS_USD: dict[str, tuple[float, float]] = {   # [URDF] 에셋 원본 (Unity 컨트롤러 값)
     "boom":   (-0.6981, 0.5091),         # -40.0° ~ +29.2°
     "stick":  (-0.7131, 1.2217),         # -40.9° ~ +70.0°
     "bucket": (-0.1000, 2.7800),         #  -5.7° ~ +159.3°
-    "cab":    (-3.1416, 3.1416),         # 무한 회전 아님. ±180°
+    "cab":    (-3.1416, 3.1416),         # ±180°
+}
+JOINT_LIMITS: dict[str, tuple[float, float]] = {
+    "boom":   (-0.6981, 1.1345),         # -40.0° ~ +65.0°
+    "stick":  (-1.0297, 0.7679),         # -59.0° ~ +44.0°
+    "bucket": (-0.5236, 2.7800),         # -30.0° ~ +159.3°
+    "cab":    (-2.0 * np.pi * CAB_TURNS, 2.0 * np.pi * CAB_TURNS),
 }
 JLIM_LO = np.array([JOINT_LIMITS[n][0] for n in JOINT_NAMES], dtype=np.float64)
 JLIM_HI = np.array([JOINT_LIMITS[n][1] for n in JOINT_NAMES], dtype=np.float64)
+# cab 은 한 바퀴(±π)로 줄인 대표 범위 — 위치 행동([−1,1] → 관절각)·표본 추출처럼 '범위 폭'이 필요한 곳에 쓴다.
+# 한계 판정·clamp 는 JLIM_LO/HI. cab 관측은 폭으로 정규화하지 말고 (sin, cos) 로 넣는다(brick_box·tracker 가 그렇게 한다).
+JLIM_LO_NOMINAL = JLIM_LO.copy()
+JLIM_HI_NOMINAL = JLIM_HI.copy()
+JLIM_LO_NOMINAL[JOINT_NAMES.index("cab")] = -np.pi
+JLIM_HI_NOMINAL[JOINT_NAMES.index("cab")] = np.pi
+
+
+def wrap_angle(a):
+    """각도를 (−π, π] 로. 연속 회전하는 cab 각을 한 바퀴 안으로 볼 때 쓴다."""
+    return np.pi - (np.pi - np.asarray(a, dtype=np.float64)) % (2.0 * np.pi)
 
 
 def clamp_joints(q: np.ndarray) -> np.ndarray:
@@ -93,6 +139,91 @@ BASE_Z_V1: float = 1.435
 BASE_Z_USD_DEFAULT: float = 0.7021
 
 # ─────────────────────────────────────────────────────────────────────
+#  free base — 바퀴로 서기 (차체 들림·전도 재현). 기본은 고정(pin_base_to_world).
+#
+#  씬 기하(더미·드롭존·스크립트 사이클·ep_0044)는 전부 base 1.435 m 기준이다. 바퀴로 지면에 서면
+#  base 는 0.835 m 라 팔이 0.6 m 낮아진다 → 바퀴 아래 정적 지지대(pad)를 두어 base 를 1.435 m 에
+#  그대로 세운다(작업 단 위의 굴착기). 지지대 윗면 = base_z − BASE_Z_ON_WHEELS.
+# ─────────────────────────────────────────────────────────────────────
+#  서는 방식(stance) — 스크립트 `--stance`:
+#    pinned : base 를 월드에 고정, base 1.435 m. 바퀴는 지면 위 0.6 m 에 떠 보인다. 재생·검증·FK 대조·기준선.
+#    pad    : 바퀴로 선다(free base), 0.6 m 지지대 위 — base 1.435 m 그대로라 씬 기하·기준선과 직접 비교된다.
+#    ground : 바퀴로 **지면에** 선다(free base, base 0.835 m) — 실기처럼. 흙 더미·드롭존·brick 은 지면 기준이라
+#             그대로 두고 팔 경로는 IK 가 실측 base 높이로 푼다(스크립트 굴착 사이클 도달 확인 11-03).
+#             ep_0044 재생은 1.435 m 에서만 FK 와 맞으므로 view_demo 는 고정 그대로.
+#  들림·기울기·전도는 pad·ground 둘 다 재현된다(흙·지면 반력이 팔을 거쳐 차체로 간다). GUI 조작 스크립트의 기본은
+#  ground (사용자 결정 11-03 "실제 굴착기처럼 땅에 붙게"), 검증 스크립트의 기본은 pinned.
+BASE_STANCES: tuple[str, ...] = ("pinned", "pad", "ground")
+BASE_STANCE_GUI: str = "ground"
+# [SIM] 바퀴로 평지에 섰을 때 base_link 높이 (2026-11-02 6.2.0 실측: 바퀴 중심 z 0.4700 = 반경).
+BASE_Z_ON_WHEELS: float = 0.835
+
+
+def stance_base(stance: str) -> tuple[bool, float]:
+    """서는 방식 → (free base 인가, base_link 높이 m)."""
+    if stance not in BASE_STANCES:
+        raise ValueError(f"stance 는 {BASE_STANCES}: {stance}")
+    return stance != "pinned", (BASE_Z_ON_WHEELS if stance == "ground" else BASE_Z_V1)
+# [URDF] 바퀴 4개 — 링크 이름 (fl, fr, bl, br 순), 반경·폭 (USD collider Cylinder 와 같다).
+WHEEL_LINKS: tuple[str, ...] = ("wheel_fl", "wheel_fr", "wheel_bl", "wheel_br")
+WHEEL_RADIUS_M: float = 0.47
+WHEEL_WIDTH_M: float = 0.30
+# [SIM] 타이어 접지면 상자 (x 길이, y 폭, z 두께) — 바퀴 링크에 붙여 지면·지지대와는 이것만 닿는다.
+#   원기둥 바퀴의 점 접촉은 브레이크를 잡아도 0.1~0.25 mg 에서 미끄러졌다(11-02, 바퀴 20 kg 일 때). [TODO] 실기 접지 길이.
+WHEEL_PATCH_SIZE_M: tuple[float, float, float] = (0.30, 0.30, 0.10)
+# [SIM] 지지대 반치수 xy (base 원점 중심). 바퀴 바깥 끝(x ±1.79, y ±0.97)을 덮고, 흙 더미
+#   (중심 (4,−3) r 2.6)·brick 더미에 닿지 않게 작게 잡는다. 흙(MPM)은 지지대를 모른다 — 지지대 쪽으로
+#   흘러온 흙은 지지대를 통과한다 [TODO] MPM 경계로 넣기.
+BASE_PAD_HALF_XY: tuple[float, float] = (1.9, 1.1)
+# [TODO] 타이어–지면 마찰. 실측 전 대략값(고무–다진 흙 0.6~0.8).
+#   free base 에서 굴착기가 버티는 수평력은 μ·mg 에 맞다(바퀴 질량 WHEEL_MASS_KG 일 때, 11-03 실측: μ 0.4/0.8/1.6 →
+#   미끄럼 시작 ≈ 0.45/0.8/> 0.94 mg, 옆으로 0.85 mg).
+BASE_PAD_FRICTION: float = 0.8
+# [SPEC 추정] 바퀴 한 코너(복륜 타이어 10.00-20 두 짝 + 림 + 허브) 질량. 14 t 급 휠 굴착기 대략값 — [TODO] 실기 사양.
+#   USD 원본은 바퀴 20 kg·차체 8 t 이다. 바퀴에 실린 12 t 를 20 kg 링크가 받으면(질량비 400:1) PhysX 접촉 마찰이
+#   못 버텨 브레이크를 잡고도 0.25 mg 부터 기어가고 0.4 mg 에 미끄러졌다(11-02~03 실측, 굴착 사이클 한 번에
+#   차체 0.2~0.4 m 끌려옴). free base 로 세울 때 바퀴를 이 질량으로 바꾸고 그만큼 차체에서 빼서 총질량·무게중심은
+#   그대로 둔다(_bootstrap.set_wheel_mass).
+WHEEL_MASS_KG: float = 350.0
+# ─────────────────────────────────────────────────────────────────────
+#  질량 모델 — 고정·free base 공통 (_bootstrap.apply_machine_mass, world.reset() 전)
+#
+#  USD 원본: 차체(하부) 8 t · cab(상부) 3 t · 붐 300 · 스틱 200 · 버킷 300 · 실린더 30+15 · 바퀴 4×20 kg = 11.9 t.
+#  14 t 급 휠 굴착기 실기(운전 질량 14.1~14.6 t: Hyundai R140W-9 14.1 t, JCB JS145W 14.6 t)와 비교하면 앞 작업장치가
+#  1/3 이고(실기 ≈ 2.5 t), 하부가 무겁고(실기 ≈ 5 t) 상부·카운터웨이트가 가볍다(실기 ≈ 6.5 t, 그중 카운터웨이트
+#  ≈ 2.5~3 t). 또 USD 스틱 질량중심은 스틱 관절 위(0.26, 0, 0)에, 관성은 0.5 m 상자 수준(7.9 kg·m²)이라 3.2 m 스틱의
+#  무게가 거의 팔 끝에 안 실렸다. 붐 질량중심도 굽은 붐이 아니라 두 관절의 중점이었다.
+#  "spec": 아래 값으로 바꾼다. 붐·스틱·버킷의 질량중심·관성은 **보이는 메시를 균일 강판 껍질**로 보고 계산한다
+#  (core mass_props.shell_mass_properties — 강판 용접 구조라 질량이 표면에 몰려 있다). 실린더 링크는 메시가 없어
+#  질량중심을 두고 관성만 질량비로 늘인다. 카운터웨이트는 하부(base_link)에서 덜어 cab 뒤에 상자로 붙인다.
+#  → 총 13.5 t. "usd": USD 원본 그대로(11-03 이전 기준선·학습된 정책 재현용).
+# ─────────────────────────────────────────────────────────────────────
+MASS_MODELS: tuple[str, ...] = ("spec", "usd")
+MASS_MODEL: str = "spec"
+# [SPEC 추정] 14 t 급 앞 작업장치 질량(kg). 부품 질량표를 공개한 제조사 자료를 찾지 못해(11-03 검색) 같은 급
+#   카탈로그·정비 자료의 통상 범위로 잡았다: 모노 붐 + 붐 실린더 두 개 ≈ 1.0~1.2 t, 3 m 암 + 링크 ≈ 0.55~0.65 t,
+#   암 실린더 ≈ 0.15 t, 버킷 실린더 ≈ 0.1 t(Komatsu PW198-11 104 kg), 0.6 m³ 버킷 ≈ 0.45~0.55 t. [TODO] 실기 사양.
+#   stick_cyl 링크는 붐에, bucket_cyl 링크는 스틱에 고정돼 있다(USD).
+ARM_LINK_MASS_KG: dict[str, float] = {
+    "boom": 1100.0, "stick_cyl": 150.0, "stick": 600.0, "bucket_cyl": 100.0, "bucket": 500.0}
+# [SIM] 보이는 메시로 질량중심·관성을 다시 계산하는 링크(나머지는 USD 질량중심 + 질량비 관성).
+ARM_MESH_MASS_LINKS: tuple[str, ...] = ("boom", "stick", "bucket")
+# [SPEC 추정] 카운터웨이트 — base_link 에서 이만큼 덜어 cab 에 붙인다(총질량 불변). 하부 8 → 5 t, 상부 3 → 6 t.
+#   중심은 cab 프레임(회전축 원점), 보이는 cab 메시 뒤끝(x −1.78)에서 두께 절반 안, 높이 0.2~1.2 m. [TODO] 실기 사양.
+COUNTERWEIGHT_KG: float = 3000.0
+COUNTERWEIGHT_CENTER_CAB: tuple[float, float, float] = (-1.55, 0.0, 0.7)
+COUNTERWEIGHT_SIZE_M: tuple[float, float, float] = (0.45, 2.4, 1.0)
+# [SIM] 바퀴 하나가 지지면에서 이만큼 떨어지면 '들림'. 접촉 오프셋·수치 떨림(≈ 1 cm)보다 크게.
+WHEEL_LIFT_EPS_M: float = 0.02
+# [SIM] 기울기 경고(도). 수평 3° 넘게 기울면 표시한다 — 판정 기준이 아니라 눈으로 보라는 신호.
+BASE_TILT_WARN_DEG: float = 3.0
+# [SIM] 바퀴 브레이크(위치 드라이브, rad 기준). 차체 ≈ 12 t, 바퀴 반경 0.47 m 라 바퀴 하나가
+#   받는 구름 토크 ≈ 12e3·9.81·0.47/4 ≈ 1.4e4 N·m. 여유 있게 잡는다. [TODO] 실기 브레이크 토크.
+WHEEL_BRAKE_STIFFNESS: float = 1.0e7
+WHEEL_BRAKE_DAMPING: float = 1.0e5
+WHEEL_BRAKE_MAX_TORQUE: float = 1.0e6
+
+# ─────────────────────────────────────────────────────────────────────
 #  관절 드라이브 게인
 #
 #  [SIM] excavator.usd 원본값: stiffness 625, damping 5~10, max_force 1.5e4~5e4.
@@ -115,12 +246,80 @@ BASE_Z_USD_DEFAULT: float = 0.7021
 DRIVE_STIFFNESS: float = 1.6e7
 DRIVE_DAMPING: float = 2.5e4           # 4e3 * sqrt(1.6e7/4e5) — 감쇠비 유지
 DRIVE_MAX_FORCE: float = 2.0e5
-#   = 작동기(유압) 토크 한계. 200 kN·m 는 kinematic replay 검증용 stiff 기본값이다.
-#   **twin 충실도용 실제값은 [TODO]**: 실기 PC-490 유압 권한(실린더력×모멘트암, 1:14.5 환산).
+#   = 작동기 모델 "replay" 의 토크 한계(네 관절 공통 200 kN·m). ep_0044 kinematic replay 검증용 stiff 값이다.
+#   실기 수준 한계는 아래 JOINT_MAX_TORQUE (작동기 모델 "spec", 기본).
 #   이 값을 원하는 현상이 나오게 역튜닝하지 말 것 — 실기 스펙으로 정한다.
-DRIVE_MAX_VELOCITY: float = 5.0        # rad/s. 데모 최대 요구 1.35 rad/s 이므로 여유 있다.
+DRIVE_MAX_VELOCITY: float = 5.0        # rad/s. "replay" 의 속도 한계. 데모 최대 요구 1.35 rad/s 이므로 여유 있다.
 #   USD 원본 maxJointVelocity 17.99 는 **deg/s** 이며 = 0.314 rad/s —
 #   v1 이 겪은 "0.314 rad/s 고착" 이 정확히 이 값이다. rad 로 읽으면 안 된다.
+
+# ─────────────────────────────────────────────────────────────────────
+#  작동기 모델 — 관절별 토크·속도 한계 (11-10)
+#
+#  네 관절 공통 200 kN·m · 5 rad/s 는 실기와 달랐다: 선회는 실기의 5 배 토크(상부 관성 ≈ 5 만 kg·m² 에서 4 rad/s²,
+#  실기 ≈ 0.8), 버킷은 2 배, 붐·스틱은 0.7~0.8 배, 속도는 4~8 배까지 허용. "spec"(기본) = 14 t 급 휠 굴착기
+#  카탈로그에서 구한 관절별 값 — **선회 토크만 아직 옛 값**이다(아래 JOINT_MAX_TORQUE 의 ⚠️).
+#  근거는 질량 모델과 같은 Hyundai HW140(13.9 t, 4.6 m 모노 붐) 사양서:
+#    stick  암 굴착력(SAE) × (암 길이 + 날끝 반경 ≈ 1.3 m): 1.9 m 76.5 kN → 245, 2.5 m 62.8 → 239,
+#           3.0 m 55.9 → 240 kN·m — 암 길이와 무관하게 같다(암 실린더 토크) → 240 kN·m [SPEC 추정 — 굴착력은
+#           사양서 값, 날끝 반경 1.3 m 와 '암 길이 + 반경' 기하는 추정]
+#    bucket 버킷 굴착력(SAE) 87.3 kN × 표준 0.58 m³ 버킷 날끝 반경 ≈ 1.25 m ≈ 110 kN·m [SPEC 추정 — 반경이 추정]
+#    boom   인양 능력표(사양서 1053-WE-SP 11/2019v2 — 2.1 m 암·0.70 m³ 버킷, 유압 한계 *, 유압 능력의 87 %):
+#           지면 높이 행의 *4,030 kg → 붐 기부 모멘트 ≈ 250 kN·m + 앞 작업장치 자중 모멘트 ≈ 55 → ≈ 300 kN·m.
+#           ⚠️ PDF 추출 텍스트로는 이 값이 반경 6.0 m 칸인지 최대 반경(6.40 m) 칸인지 가려지지 않는다(6.40 m 면 ≈ 320).
+#           다른 판본(2020 Rev11)의 3.0 m 암 표와는 값이 다르다 — 판본·칸을 다시 확인할 [TODO].
+#           실린더로도 같은 크기다: 2 × Ø105 mm × 34.3 MPa
+#           = 594 kN × 모멘트 팔 0.45~0.6 m = 270~360 → 300 kN·m [SPEC 추정]. 로드 쪽(붐 내림)은 면적이 절반이지만
+#           PhysX 드라이브 한계는 양방향 같다 [TODO].
+#    cab    실기 선회 토크: Cat M314F 33 · Case WX148 36 · Develon DX140W-7 47 kN·m → ≈ 40 kN·m [SPEC 추정].
+#           **적용하지 않았다** — 지금 값은 200 kN·m [SIM], 이유는 JOINT_MAX_TORQUE 의 ⚠️ [TODO]
+#  속도(무부하 최고): 선회 11.6 rpm = 1.21 rad/s [SPEC HW140]. 팔은 펌프 2 × 172 L/min 과 실린더 체적
+#  (붐 2-Ø105×1075, 암 Ø115×1138, 버킷 Ø100×850)으로 전 행정 ≈ 3.2 / 2.1~4.1 / 2.3 s → 붐 ≈ 0.6, 암 ≈ 0.5~1.0,
+#  버킷 ≈ 1.3 rad/s. ep_0044 가 쓴 최대(BB_RATE_MAX 0.45/0.90/1.35/0.99)가 이 범위라 그 값을 지령 속도로 두고,
+#  드라이브 속도 한계는 조금 위에 둔다 [SPEC 추정].
+#  "replay" = 예전 공통값(DRIVE_MAX_FORCE·DRIVE_MAX_VELOCITY). 데모 재생·FK 대조(view_demo)는 운동학 검증이라
+#  기준선을 그대로 두려고 "replay" 가 기본이다(--actuator spec 로 바꿔 볼 수 있다).
+#  ⚠️ 드라이브는 여전히 강한 위치 서보다(유압 밸브·관로 동특성 없음). 목표가 실측보다 τ_max/강성(arm_drive_deflection)
+#  넘게 앞서면 토크가 한계에 붙은 채 움직인다 — 목표를 만드는 쪽이 앞섬을 묶는다(TeleopValves·BB_TGT_LEAD·
+#  CX_MAX_LEAD_RAD). 실기 유압 응답은 [TODO].
+# ─────────────────────────────────────────────────────────────────────
+ACTUATOR_MODELS: tuple[str, ...] = ("spec", "replay")
+ACTUATOR_MODEL: str = "spec"
+JOINT_MAX_TORQUE: dict[str, float] = {      # N·m
+    "boom": 3.0e5, "stick": 2.4e5, "bucket": 1.1e5, "cab": DRIVE_MAX_FORCE}
+#   ⚠️ cab 은 아직 옛 200 kN·m 다 [TODO] — 실기 ≈ 40 kN·m(위 33~47)의 5 배. 강한 위치 서보에 40 kN·m 를 그대로 넣으면
+#   목표를 속도로 적분하는 조작(0.6 rad/s 로 2 s 돌리고 놓기)에서 선회가 릴레이처럼 흔들렸다(11-10 Isaac 실측):
+#   목표 그대로 → ±0.2 rad 로 10 s 넘게, 실측 ± 0.15 rad(BB_TGT_LEAD) → ±0.08 rad 로 10 s 넘게 (200 kN·m 는 1.6 s 정착).
+#   목표를 '예측 위치(실측 + 속도·dt) ± 0.005 rad' 로 묶으면 0.6 rad/s 에선 섰지만 1 rad/s 이상에선 놓아도 계속
+#   가속했다(폭주) → 쓰지 않았다. 실기 값으로 내리려면 선회를 속도형(속도 목표 + 감쇠 2.5e5 + 앞섬 제한)으로 바꿔야 한다.
+JOINT_MAX_VELOCITY: dict[str, float] = {    # rad/s
+    "boom": 0.6, "stick": 1.0, "bucket": 1.4, "cab": 1.21}
+
+
+def _actuator_model(model: str | None) -> str:
+    model = ACTUATOR_MODEL if model is None else model
+    if model not in ACTUATOR_MODELS:
+        raise ValueError(f"작동기 모델은 {ACTUATOR_MODELS}: {model}")
+    return model
+
+
+def arm_max_torque(model: str | None = None) -> np.ndarray:
+    """관절 토크 한계 [boom, stick, bucket, cab] (N·m). model None = ACTUATOR_MODEL."""
+    if _actuator_model(model) == "replay":
+        return np.full(N_JOINTS, DRIVE_MAX_FORCE)
+    return np.array([JOINT_MAX_TORQUE[n] for n in JOINT_NAMES], dtype=np.float64)
+
+
+def arm_max_velocity(model: str | None = None) -> np.ndarray:
+    """관절 속도 한계 [boom, stick, bucket, cab] (rad/s). model None = ACTUATOR_MODEL."""
+    if _actuator_model(model) == "replay":
+        return np.full(N_JOINTS, DRIVE_MAX_VELOCITY)
+    return np.array([JOINT_MAX_VELOCITY[n] for n in JOINT_NAMES], dtype=np.float64)
+
+
+def arm_drive_deflection(model: str | None = None, stiffness: float | None = None) -> np.ndarray:
+    """드라이브 토크가 한계에 닿는 (목표 − 실측) 편차 [4] (rad) = τ_max / 강성."""
+    return arm_max_torque(model) / (DRIVE_STIFFNESS if stiffness is None else float(stiffness))
 
 # ─────────────────────────────────────────────────────────────────────
 #  스케일 프리셋
@@ -363,7 +562,7 @@ CX_MOVE_TIMEOUT_S = 30.  # [SPEC p.5]
 CX_PITCH_OFFSET_DEG = float(np.degrees(np.arctan2(-P_TIP_IN_BUCKET[2], P_TIP_IN_BUCKET[0])))  # [URDF]
 CX_TIP_V_REF = 2.0  # [SIM] observation normalization
 CX_SAFE_Q_LO = (-.60, -.40, .10, -1.3)  # [SIM I-15] task sampling
-CX_SAFE_Q_HI = (.20, 1.0, 2.4, 1.3)
+CX_SAFE_Q_HI = (.20, .75, 2.4, 1.3)  # stick 1.0 → .75 (11-10): 새 stick 상한 0.768 안쪽. 1.0 은 스틱이 붐을 관통하던 자세
 CX_DLS_KP = 1.5  # [SIM] DLS baseline
 CX_DLS_TIP_MAX = 1.5
 CX_DLS_PITCH_KP = 1.0
@@ -391,11 +590,13 @@ BB_LIFT_SCALE_M = 1.                 # [TODO] shaping scale
 BB_EPISODE_STEPS = 600               # [TODO] 60 s
 BB_GOAL_COUNT = 1                    # [TODO] initial task success threshold
 BB_BASE_TOL = 1e-3                   # [SIM] frozen-base error tolerance m/rad
-# [SIM] 굴착 작업 관절 목표 상한 — URDF 한계 안쪽으로 stick 만 줄인다. USD 에 팔-몸체 self-collision 이
+# [SIM] 굴착 작업 관절 목표 상한 — 관절 한계 안쪽으로 stick 만 줄인다. USD 에 팔-몸체 self-collision 이
 #   없어 stick 을 접으면 버킷이 하부·운전실을 그대로 관통한다(GUI 확인 2026-10-25). FK 스캔(cab 0,
-#   boom·bucket 전 범위)에서 버킷이 몸체 bbox 와 겹치는 비율: stick 0.4 → 13%, 0.6 → 64%, 0.8 → 95%,
+#   boom·bucket 전 범위 — 옛 한계 기준)에서 버킷이 몸체 bbox 와 겹치는 비율: stick 0.4 → 13%, 0.6 → 64%, 0.8 → 95%,
 #   1.22 → 99%. 0.65 에서도 76% 가 겹치므로(뒤를 보면 stick 0 에서도 2%) 상한만으론 충돌을 다 막지 못한다.
-#   관측 정규화는 URDF 한계(JLIM_*) 그대로.
+#   11-10 메시 스캔: 버킷을 어떻게 두어도 cab·차체에 안 닿는 stick 은 붐 각에 따라 0.33~0.59 rad(19~34°) 까지,
+#   관절 한계 0.768(44°)은 **붐**과의 간섭만 막는다 — cab·차체 간섭은 실기에도 있는 조합이라(간섭 방지 장치) 작업 상한으로 둔다.
+#   관측 정규화는 관절 한계(JLIM_*) 그대로.
 SOIL_TASK_JLIM_HI = JLIM_HI.copy()
 SOIL_TASK_JLIM_HI[JOINT_NAMES.index("stick")] = .65
 BB_TIP_MIN_Z = -.3                   # [TODO] underground failure
@@ -428,23 +629,31 @@ MPM_DX_M: float = 0.10                 # [SIM] 배경 격자 간격. 버킷 바�
 MPM_PPC_1D: int = 2                    # [SIM] 축당 입자 수 → 셀당 8 입자, 입자 간격 0.05 m
 MPM_DOMAIN_LO = np.array([0.0, -6.5, 0.0])   # [SIM] env 원점 기준. 파일(4,-3)·드롭존(4,3)·스윙 경로 포함
 MPM_DOMAIN_HI = np.array([8.0,  6.5, 6.0])   # [SIM] 버킷 운반 높이(≈4.5 m)까지
-# 기본 흙 = **축축한 모래(거의 포화, 불포화)** (11-02 사용자 결정). 공극 물의 표면장력(흡입력)이 겉보기 점착력을
-#   만들어 흙이 뭉치고 덩어리로 담긴다. 완전 포화(Sr = 1)면 흡입력이 사라져 점착력 0 + 간극수압 문제가 된다 —
+# 기본 흙 = **건조 모래와 축축한 모래의 중간(약간 축축한 모래)** (11-03 사용자 결정, 11-02 의 축축한 모래 c 3 kPa·
+#   ρ 1900 에서 바꿈 — 그건 S.MOIST_SAND, 건조는 S.DRY_SAND). 공극 물의 표면장력(흡입력)이 겉보기 점착력을
+#   만들어 흙이 뭉치고 덩어리로 담긴다. ⚠️ 실제 겉보기 점착력은 포화도에 단조가 아니라 중간 포화도에서 가장 크다 —
+#   '중간'은 두 프리셋 값의 중간이라는 뜻이다(실험장 흙으로 교정할 [TODO]). 완전 포화(Sr = 1)면 흡입력이 사라져 점착력 0 + 간극수압 문제가 된다 —
 #   그건 이 단상 Mohr-Coulomb 으로 못 푼다(2상 MPM 필요, CB-Geo 도 two-phase 는 미병합 브랜치뿐).
 #   ⚠️ CB-Geo 의 변형 연화(peak → residual 점착력)는 이식하지 않았다: 한 번 깨진 흙도 점착력을 유지한다.
 MPM_DRY_DENSITY: float = 1600.0        # [SPEC] 건조 모래 겉보기 밀도 kg/m³ (문헌 1400~1800). 이전 기본값(~11-01)
-MPM_DENSITY: float = 1900.0            # [SPEC] 축축한 모래: 건조 1600 + 공극률 0.40(= 1 − 1600/2650) × 포화도 ≈ 0.75 × 물 1000
-MPM_YOUNGS_PA: float = 2.0e6           # [SIM] 실시간용으로 낮춘 강성. 실제 느슨한 모래 1e7~5e7.
+MPM_MOIST_DENSITY: float = 1900.0      # [SPEC] 축축한 모래: 건조 1600 + 공극률 0.40(= 1 − 1600/2650) × 포화도 ≈ 0.75 × 물 1000
+MPM_DENSITY: float = 1750.0            # [SPEC] 기본(중간): 건조 1600 + 0.40 × 포화도 ≈ 0.375 × 물 1000 (= 건조·축축의 중간)
+MPM_YOUNGS_PA: float = 2.0e6           # [SIM] 실시간용으로 낮춘 강성. 실제 느슨한 모래 1e7~5e7 (구속압 ≈ 100 kPa 기준 —
+                                       #   더미 깊이 ≤ 1.5 m 의 낮은 구속압에선 Janbu 식으로 3~8 MPa).
                                        #   소성 유동이 지배적이라 흐름 모양엔 영향이 작고, 탄성파 속도
-                                       #   (= 안정 dt)만 바뀐다. 1900 kg/m³ 에서 38 m/s.
+                                       #   (= 안정 dt)만 바뀐다. 1750 kg/m³ 에서 40 m/s. 반력 크기: 10 배(20 MPa)로 올리면
+                                       #   수동토압 +15 %, substep 27 → 76 (11-10, tools/mpm_validate.py 4 번).
 MPM_POISSON: float = 0.30              # [SPEC] 모래 문헌값
 MPM_FRICTION_DEG: float = 33.0         # [SPEC/TODO] 모래 내부마찰각(물기로 거의 안 바뀜). 실험장 흙으로 교정
 MPM_DILATION_DEG: float = 3.0          # [TODO] 팽창각 ψ (비연합 유동, CB-Geo `dilation`)
 # [SPEC/TODO] 겉보기(모관) 점착력. 축축한 모래 문헌 1~5 kPa(포화도 중간에서 최대, 포화에 가까울수록 작다).
-#   3 kPa → 무지지 기둥이 서는 높이 2c·tan(45°+φ/2)/γ ≈ 0.6 m, 연직 절토 ≈ 1.2 m. 건조 모래는 0.
-MPM_COHESION_PA: float = 3.0e3
-# [TODO] 인장 강도(CB-Geo `tension_cutoff`). 모관 인장 ≈ 수백 Pa~1 kPa. 꼭짓점 c·cot φ(4.6 kPa) 이하여야 한다.
-MPM_TENSION_CUTOFF_PA: float = 1.0e3
+#   기본 1.5 kPa(건조 0 과 축축 3 kPa 의 중간) → 무지지 기둥이 서는 높이 2c·tan(45°+φ/2)/γ ≈ 0.32 m, 연직 절토 ≈ 0.64 m
+#   (축축 3 kPa: 0.6 / 1.2 m).
+MPM_COHESION_PA: float = 1.5e3
+MPM_MOIST_COHESION_PA: float = 3.0e3
+# [TODO] 인장 강도(CB-Geo `tension_cutoff`). 모관 인장 ≈ 수백 Pa~1 kPa. 꼭짓점 c·cot φ(1.5 kPa → 2.3 kPa) 이하여야 한다.
+MPM_TENSION_CUTOFF_PA: float = 0.5e3
+MPM_MOIST_TENSION_CUTOFF_PA: float = 1.0e3
 MPM_BUCKET_FRICTION: float = 0.47      # [TODO] 흙-강판 마찰 tan(25°). 문헌대 20~30°
 MPM_BUCKET_SKIN_M: float = 0.0         # [SIM] 버킷 경계조건을 거는 절점: sdf < skin (A/B 는 docs/soil_mpm.md)
 # [SIM] MPM 버킷 벽 안쪽면을 보이는 버킷 면보다 이만큼 안으로 둔다. USD 콜라이더는 뒤판·바닥판은 보이는 면을
@@ -490,12 +699,34 @@ MPM_DEFLECTION_TAU_S: float = 0.3
 #   공용 값은 brick·LiDAR·데모 재생 검증을 건드리지 않으려고 그대로 뒀다. 실기 유압 감쇠는 [TODO].
 MPM_DRIVE_DAMPING: float = 2.5e5
 # [SIM] 텔레옵 '유압 압력-유량 특성': 흙 반력(팔에 거는 완화된 wrench)의 관절 토크가 반력을 거스르는 방향이면
-#   관절 속도 × √(1 − |τ|/(DRIVE_MAX_FORCE × 이 비율)), 0 이하면 정지. 없으면 버킷 바닥을 흙에 빠르게 찍을 때
+#   관절 속도 × √(1 − |τ|/(관절 토크 한계 arm_max_torque() × 이 비율)), 0 이하면 정지. 아래 수치는 한계가 네 관절
+#   공통 200 kN·m 였던 11-01 실측이다. 없으면 버킷 바닥을 흙에 빠르게 찍을 때
 #   (팁 ≈ 2.5 m/s) 반력 316 kN 이 구동 한계(200 kN·m)를 넘어 붐이 4 m 튀었다(11-01 실측).
 #   비율 0.7 은 스크립트 사이클 끌기(스틱 흙 토크 p90 164 kN·m)보다 낮아 텔레옵 끌기가 멈췄다 → 0.9.
 #   안 된 것: MPM 버킷을 실측 쪽으로 당기기(거리 상한 5 cm) → 부가질량 불안정이 살아나 2.3 MN 충돌. 켜고 끄는
 #   정지·릴리프(목표를 실측으로 점프) → 0.6 m 씩 통통 튐.
 TELEOP_STALL_FRACTION: float = 0.9
+# ── PhysX PBD 입자 흙 (비교용, sim_isaac/smoke_soil_pbd.py, 11-03) ─────────────────────
+# Isaac Sim 내장 PhysX 입자(PBD, 위치 기반 동역학)로 같은 더미를 만들어 MPM 과 같은 스크립트 사이클로 비교한다.
+# PBD 는 입자끼리 접촉·마찰·점착(cohesion)을 푸는 알갱이 모델이라 Mohr-Coulomb 강도(점착력 kPa·내부마찰각)가 없다 —
+# 마찰·점착 계수는 단위 없는 PBD 값이고 흙 시험으로 맞출 길이 없다. 입자 위치는 텐서 API 가 없어 USD 점으로 읽는다
+# (/physics/updateParticlesToUsd). 입자는 GPU 에서만 돈다(enableGPUDynamics) — 팔은 같은 씬에서 GPU 동역학으로 돈다.
+# ⚠️ 11-03 실측(Isaac Sim 6.2.0): **PBD 입자는 굴착기(articulation) 링크에 힘을 되돌리지 않는다** — 버킷에 입자 958 kg 을 넣어도
+#   붐 토크 변화 0.0 kN·m(같은 질량 강체 상자는 29 kN·m, 계산값과 일치). 일반 강체는 입자 위에 선다(양방향). 그래서 흙이
+#   버킷을 못 막고(흙 속 처짐 0.005 rad, MPM 0.116), 퍼 담는 양이 MPM 의 1/10 이다. 알갱이 입자엔 cohesion·adhesion 이
+#   결과를 바꾸지 않았다(0~1.0 같은 숫자). 자세한 표는 docs/soil_mpm.md 'PhysX 입자 비교'.
+PBD_PARTICLE_SPACING_M: float = 0.05   # [SIM] = MPM 입자 간격 (같은 더미 = 같은 입자 수 8.8 만·같은 질량)
+# [SIM] 입자 반지름(solid rest offset) / 간격. 0.5 면 놓는 순간 맞닿고, 흔든 격자(jitter)면 겹쳐 튀었다(probe 11-03: 1 s 에
+#   입자가 5 m 솟음) → 흔들지 않은 격자 + 0.48.
+PBD_REST_OFFSET_RATIO: float = 0.48
+PBD_SOLVER_ITERATIONS: int = 16        # [SIM]
+PBD_FRICTION: float = 0.65             # [SIM] 입자–입자·입자–강체 마찰 ≈ tan 33° (MPM_FRICTION_DEG 와 같은 각)
+PBD_COHESION: float = 0.0              # [SIM] PBD 점착(단위 없음). 0 = 건조 모래. 축축한 모래와 맞출 값은 [TODO]
+PBD_ADHESION: float = 0.0              # [SIM] 입자–강체 부착
+PBD_MAX_VELOCITY: float = 20.0         # [SIM] 입자 속도 상한 (m/s)
+PBD_MAX_DEPENETRATION_VELOCITY: float = 1.0   # [SIM] 겹침 풀 때 속도 상한 (m/s)
+# [SIM] 흩어짐 판정: 처음 더미 중심에서 이 반경 밖이고 드롭존·버킷 밖인 입자 = 흩어진 흙(튄 흙 포함).
+SOIL_SCATTER_R_M: float = 3.5
 # [SIM] 텔레옵 목표가 실측보다 앞설 수 있는 최대 (windup 방지). 넘으면 끊지 않고 앞선 만큼 속도를 연속으로
 #   줄인다(TeleopValves). 예전엔 넘으면 그 step 을 버렸다 — 0.01 은 버킷 한 step 증분(1.35/60 = 0.0225)보다 작아
 #   버킷이 아예 안 움직였고, 0.03 도 끌기 중 '1 step 움직이고 몇 step 멈춤'을 6 Hz 로 반복해 MPM 버킷이

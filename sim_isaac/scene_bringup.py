@@ -49,7 +49,7 @@ simulation_app = SimulationApp({"headless": bool(args.headless)})
 import numpy as np                                                     # noqa: E402
 
 from _bootstrap import (USD_PATH, add_dome_light, align_base_z, banner,  # noqa: E402
-                        get_stage, load_api, pin_base_to_world,
+                        apply_machine_mass, get_stage, load_api, pin_base_to_world,
                         set_arm_drive_gains)
 
 from excavator_core import interface as I                              # noqa: E402
@@ -156,9 +156,10 @@ def main() -> int:
     pp = "/World/excavator"
     api["add_reference_to_stage"](usd_path=str(USD_PATH), prim_path=pp)
     align_base_z(stage, pp, f"{pp}/base_link", I.BASE_Z_V1)
+    apply_machine_mass(stage, pp)
     pin_base_to_world(stage, f"{pp}/base_link")
     set_arm_drive_gains(stage, I.DRIVE_STIFFNESS, I.DRIVE_DAMPING,
-                        I.DRIVE_MAX_FORCE, I.DRIVE_MAX_VELOCITY)
+                        I.arm_max_torque(), I.arm_max_velocity())
 
     base = np.array([0.0, 0.0, I.BASE_Z_V1])
     pile_center = np.array([args.pile_x, args.pile_y, 0.3])

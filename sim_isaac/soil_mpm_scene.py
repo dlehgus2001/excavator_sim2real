@@ -8,6 +8,9 @@
   2. world.step()  — PhysX 가 팔을 움직인다
   3. MPM 버킷 자세 = FK(관절 목표 + 저역통과(실측 − 목표)) 까지 MPM 을 진행 → 새 반력
      (실측 자세를 그대로 쓰면 부가질량 불안정으로 떨린다 — I.MPM_DEFLECTION_TAU_S 설명)
+stance(I.BASE_STANCES): pinned = base 고정, pad = 0.6 m 지지대 위에 바퀴로(base 1.435 m), ground = 지면에 바퀴로
+(base 0.835 m, 실기처럼). pad·ground 는 free base(_bootstrap.stand_base_on_pad).
+매 step base_link 실측 자세를 geom 에 넣어 MPM 링크 껍질(차체 포함)·흙 토크가 들리고 기운 차체를 따라간다.
 PhysX 버킷 링크 자세는 지표·검증용으로 읽는다. 흙은 렌더 전용 UsdGeom.Points
 (+ 선택: LiDAR·depth 가 볼 수 있는 표면 높이장 메시, 충돌 없음)로 보인다.
 
@@ -141,14 +144,16 @@ class SurfaceMesh:
 
 
 class SoilMPMScene:
-    """굴착기(base 고정) + 드롭존 + MPM 흙. `step(q_target)` 이 물리 1 step."""
+    """굴착기(stance: 고정 / 지지대 위 / 지면에 바퀴로) + 드롭존 + MPM 흙. `step(q_target)` 이 물리 1 step.
+    free_base=True 는 옛 이름(= stance "pad")."""
 
     def __init__(self, simulation_app, headless=True, device=None, seed=0, render_every=2,
-                 surface=False, lidar=False, material: S.Material | None = None):
+                 surface=False, lidar=False, material: S.Material | None = None, free_base: bool = False,
+                 stance: str | None = None):
         import soil_mpm  # noqa: F401  (ASCII temp → Warp)
         from soil_mpm import MPMSoil
         from _boulder_scene import load_scene_helpers
-        from _bootstrap import (load_api, get_stage, USD_PATH, align_base_z, pin_base_to_world,
+        from _bootstrap import (load_api, get_stage, USD_PATH, align_base_z, mount_base,
                                 set_arm_drive_gains, add_dome_light)
         self.app, self.headless, self.render_every = simulation_app, headless, max(1, int(render_every))
         self.helpers = h = load_scene_helpers(simulation_app)
@@ -161,11 +166,13 @@ class SoilMPMScene:
         add_dome_light(stage, intensity=h.args.light)
         self.pp = '/World/excavator'
         self.api['add_reference_to_stage'](usd_path=str(USD_PATH), prim_path=self.pp)
-        align_base_z(stage, self.pp, self.pp + '/base_link', I.BASE_Z_V1, verbose=False)
-        pin_base_to_world(stage, self.pp + '/base_link', verbose=False)
-        set_arm_drive_gains(stage, I.DRIVE_STIFFNESS, I.MPM_DRIVE_DAMPING, I.DRIVE_MAX_FORCE, I.DRIVE_MAX_VELOCITY,
+        self.stance = stance or ('pad' if free_base else 'pinned')
+        self.free_base, self.base_z = I.stance_base(self.stance)
+        align_base_z(stage, self.pp, self.pp + '/base_link', self.base_z, verbose=False)
+        self.support_z = mount_base(stage, self.pp, self.free_base, self.base_z, verbose=False)
+        set_arm_drive_gains(stage, I.DRIVE_STIFFNESS, I.MPM_DRIVE_DAMPING, I.arm_max_torque(), I.arm_max_velocity(),
                             verbose=False)
-        self.geom = K.geom_from_scene([0, 0, I.BASE_Z_V1])
+        self.geom = self.geom0 = K.geom_from_scene([0, 0, self.base_z])   # free base 면 매 step 실측 자세
         h.add_drop_zone(stage, *I.DROP_NOMINAL[:2], 1.5, wall_h=I.BB_BOX_WALL_TOP)
         self.panel_error_m = read_bucket_panels(stage, self.pp + '/bucket')
         # 흙
@@ -199,6 +206,11 @@ class SoilMPMScene:
         self.link_index = [view.get_body_index(n) for n in S.ARM_LINKS]
         self.physics_view = view._physics_view
         self.full = np.asarray(self.robot.get_joint_positions()).ravel().copy()
+        self.base_reader, self.base = None, None
+        if self.free_base:
+            from sim_sensors import BaseReader
+            self.base_reader = BaseReader(self.robot, support_z=self.support_z, ref_z=self.base_z)
+            self._update_base()
         self._zero_wrench()
         self.mpm_pose = S.MPMBucketPose(1, self.geom)
         self.mpm_vs_physx_m = 0.
@@ -206,6 +218,15 @@ class SoilMPMScene:
         self.last_report = None
 
     # ── 상태 ────────────────────────────────────────────────────────────────────
+    def _update_base(self):
+        """free base: 실측 base 자세 → self.geom (MPM 링크 자세·흙 토크·FK 가 쓴다), self.base = BaseState."""
+        if self.base_reader is None:
+            return
+        p, R, self.base = self.base_reader.state()
+        self.geom = self.geom0.with_base_pose(p, R)
+        if hasattr(self, 'mpm_pose'):
+            self.mpm_pose.geom = self.geom
+
     def q(self):
         return np.asarray(self.robot.get_joint_positions()).ravel()[self.arm]
 
@@ -247,6 +268,7 @@ class SoilMPMScene:
         self.robot.apply_action(self.api['ArticulationAction'](joint_positions=self.full,
                                                                joint_velocities=np.zeros_like(self.full)))
         self.world.step(render=False)
+        self._update_base()
         self.mpm_pose.reset()
         self.soil.set_bucket(*S.link_poses_fk(q, self.geom))
 
@@ -255,8 +277,11 @@ class SoilMPMScene:
         self.soil.settle(seconds)
 
     def reset_soil(self, q, settle_s=1.0):
-        """흙을 처음 더미로 되돌리고 팔을 q 로 옮긴 뒤 가라앉힌다. 남아 있던 흙 반력도 지운다."""
+        """흙을 처음 더미로 되돌리고 팔을 q 로 옮긴 뒤 가라앉힌다. 남아 있던 흙 반력도 지운다.
+        free base 면 들리거나 밀린 차체도 처음 자리로 돌린다."""
         self.soil.reset_envs([0], self.pile0)
+        if self.base_reader is not None:
+            self.base_reader.reset()
         self.teleport(q)
         self._zero_wrench()
         self.settle_soil(settle_s)
@@ -293,6 +318,7 @@ class SoilMPMScene:
         self._apply_wrench()
         render = (not self.headless) and self.steps % self.render_every == 0
         self.world.step(render=False)
+        self._update_base()
         piv, R = self.mpm_pose(q_target, self.q(), links=True)       # [1,5,3]: 링크 전부
         rep = self.soil.step(piv, R)
         measured, _ = self.bucket_pose()

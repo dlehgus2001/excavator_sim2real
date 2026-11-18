@@ -47,7 +47,7 @@ def main():
         from isaacsim import SimulationApp
         app=SimulationApp({'headless':args.headless})
         import numpy as np
-        from _bootstrap import load_api,get_stage,USD_PATH,align_base_z,pin_base_to_world,set_arm_drive_gains,add_dome_light
+        from _bootstrap import load_api,get_stage,USD_PATH,align_base_z,pin_base_to_world,set_arm_drive_gains,add_dome_light,apply_machine_mass
         from _boulder_scene import load_scene_helpers
         from excavator_core import interface as I,kinematics as K,lidar as LD
         from excavator_core.motion import MotionInterface,FixedDig,FixedDump,ChunkExecutor,ReplayChunkPolicy
@@ -70,8 +70,9 @@ def main():
         pp='/World/excavator'
         api['add_reference_to_stage'](usd_path=str(USD_PATH),prim_path=pp)
         align_base_z(stage,pp,pp+'/base_link',I.BASE_Z_V1)
+        apply_machine_mass(stage,pp)
         pin_base_to_world(stage,pp+'/base_link')
-        set_arm_drive_gains(stage,I.DRIVE_STIFFNESS,I.DRIVE_DAMPING,I.DRIVE_MAX_FORCE,I.DRIVE_MAX_VELOCITY)
+        set_arm_drive_gains(stage,I.DRIVE_STIFFNESS,I.DRIVE_DAMPING,I.arm_max_torque(), I.arm_max_velocity())
         geom=K.geom_from_scene([0,0,I.BASE_Z_V1]); axis=LD.cab_origin(geom)
         defaults=scene.args
         drop=np.array([defaults.drop_x,defaults.drop_y])

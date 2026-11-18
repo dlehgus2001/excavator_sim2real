@@ -55,6 +55,15 @@ LiDAR (`--lidar`)
     C:\\isaacsim\\python.bat sim_isaac\\collect_boulder_demo.py --randomize --size-min 0.1 --size-max 0.4
     C:\\isaacsim\\python.bat sim_isaac\\collect_boulder_demo.py --randomize --friction 0.4 --seed 3
     C:\\isaacsim\\python.bat sim_isaac\\collect_boulder_demo.py --lidar            # Ouster 점군 + pile 검출
+    C:\\isaacsim\\python.bat sim_isaac\\collect_boulder_demo.py --stance pad       # 0.6 m 지지대 위 (base 1.435 m)
+    C:\\isaacsim\\python.bat sim_isaac\\collect_boulder_demo.py --stance pinned    # base 고정 (들림 없음)
+
+서는 방식 (`--stance`, interface.BASE_STANCES)
+  기본 ground: 고정하지 않고 지면에 바퀴로 세운다(base 0.835 m, 실기처럼). pad 는 0.6 m 지지대 위(base 1.435 m),
+  pinned 는 base 를 월드에 고정(바퀴가 0.6 m 떠 보인다 — 옛 기본). `--free-base` 는 pad 의 옛 이름.
+  버킷으로 땅을 세게 누르거나 멀리 뻗어 무거운 걸 들면 차체가 들리고 기운다. 매 step base 자세를 읽어
+  FK·담김 판정·LiDAR self-filter 에 넣고, 패널·콘솔에 들린 바퀴와 기울기를 낸다. B 리셋은 차체 자세도
+  처음으로 되돌린다. 데모 npz 에 base_pose (T,12) = [xyz, R 행 우선 9]·free_base·stance·base_z 가 더 기록된다.
 """
 
 from __future__ import annotations
@@ -134,17 +143,25 @@ parser.add_argument("--lidar-show", type=int, default=None,
 parser.add_argument("--lidar-every", type=float, default=1.0, help="pile 검출 주기(s)")
 parser.add_argument("--lidar-pitch", type=float, default=None,
                     help="LiDAR 숙임 각(도). 기본 front=LIDAR_FRONT_PITCH_DEG, cab=LIDAR_PITCH_DEG")
+from _bootstrap import add_stance_arg, stance_from_args             # noqa: E402  (Isaac 없이 불러도 된다)
+from excavator_core import interface as I                            # noqa: E402  (_bootstrap 이 ROOT 를 sys.path 에)
+add_stance_arg(parser, I.BASE_STANCE_GUI)
 args = parser.parse_args()
+args.stance = stance_from_args(args)
+args.free_base, args.base_z = I.stance_base(args.stance)
 
 from isaacsim import SimulationApp                                    # noqa: E402
 
-simulation_app = SimulationApp({"headless": args.headless})
+from _bootstrap import korean_font_args                               # noqa: E402  (스크립트 폴더는 sys.path 에 있다)
+
+simulation_app = SimulationApp({"headless": args.headless,
+                                "extra_args": [] if args.headless else korean_font_args()})
 
 import numpy as np                                                    # noqa: E402
 
 from _bootstrap import (ROOT, USD_PATH, _try, add_dome_light,        # noqa: E402
                         align_base_z, banner, get_stage, load_api,
-                        pin_base_to_world, set_arm_drive_gains)
+                        mount_base, set_arm_drive_gains)
 
 from excavator_core import interface as I                            # noqa: E402
 from excavator_core import kinematics as K                           # noqa: E402
@@ -279,13 +296,17 @@ def make_panel(pending, lidar=False):
     except Exception as ex:
         print(f"  조작 패널 생성 실패(무시): {type(ex).__name__}: {ex}")
         return None
-    win = ui.Window("Excavator Teleop", width=340, height=520 if lidar else 430)
+    win = ui.Window("Excavator Teleop", width=340, height=540 if lidar else 450)
+    try:                                                 # 뷰포트를 가리지 않게 Property 칸에 붙인다
+        win.deferred_dock_in("Property", ui.DockPolicy.CURRENT_WINDOW_IS_ACTIVE)
+    except Exception:
+        pass
     labels = {}
     with win.frame:
         with ui.VStack(spacing=6):
             labels["status"] = ui.Label("○ 대기 (R = 녹화 시작)", height=28,
                                         style={"font_size": 20})
-            labels["detail"] = ui.Label("", height=40, word_wrap=True)
+            labels["detail"] = ui.Label("", height=80, word_wrap=True)
             ui.Button("R  녹화 시작 / 정지+저장", height=34, clicked_fn=lambda: pending.append("R"))
             ui.Button("B  돌더미 리셋 (새 에피소드)", height=30, clicked_fn=lambda: pending.append("B"))
             ui.Button("X  마지막 저장 삭제", height=30, clicked_fn=lambda: pending.append("X"))
@@ -526,14 +547,14 @@ def main() -> int:
 
     pp = "/World/excavator"
     api["add_reference_to_stage"](usd_path=str(USD_PATH), prim_path=pp)
-    align_base_z(stage, pp, f"{pp}/base_link", I.BASE_Z_V1)
-    pin_base_to_world(stage, f"{pp}/base_link")
+    align_base_z(stage, pp, f"{pp}/base_link", args.base_z)
+    support_z = mount_base(stage, pp, args.free_base, args.base_z)
     set_arm_drive_gains(stage, I.DRIVE_STIFFNESS, I.DRIVE_DAMPING,
-                        I.DRIVE_MAX_FORCE, I.DRIVE_MAX_VELOCITY)
+                        I.arm_max_torque(), I.arm_max_velocity())
 
-    base = np.array([0.0, 0.0, I.BASE_Z_V1])
-    geom = K.geom_from_scene(base)
-    axis_xy = geom.base_xyz[:2] + geom.p_cab[:2]        # cab 회전축 xy
+    base = np.array([0.0, 0.0, args.base_z])
+    geom = geom0 = K.geom_from_scene(base)              # free base 면 geom 은 매 step 실측 자세로 바뀐다
+    axis_xy = geom.cab_origin[:2]                       # cab 회전축 xy
     pile_xy = np.array([args.pile_x, args.pile_y])
     dvec = pile_xy - axis_xy
     pile_az = math.atan2(dvec[1], dvec[0])              # cab 를 더미 쪽으로
@@ -596,8 +617,8 @@ def main() -> int:
 
     def sensor_pose(q_cab):
         """센서 world 위치·자세 (FK). front 는 고정, cab 은 cab 과 같이 돈다."""
-        if mount == "front":
-            return LD.lidar_pose_fixed(geom, mount=front, pitch_deg=pitch)
+        if mount == "front":                            # 삼각대는 땅에 서 있다 → 시작 기하
+            return LD.lidar_pose_fixed(geom0, mount=front, pitch_deg=pitch)
         return LD.lidar_pose(q_cab, geom, pitch_deg=pitch)
 
     if args.lidar:                                       # 프림 생성은 reset 전
@@ -634,8 +655,36 @@ def main() -> int:
     print(f"  시작 cab az={math.degrees(start_cab):+.0f}° (파일 {math.degrees(pile_az):+.0f}° "
           f"각폭±{math.degrees(half_w):.0f}° → 브릭 밖). 조작: 파일로 스윙→퍼기→드롭존 스윙→붓기")
     arm_tgt = np.array([*START_ARM, start_cab])
+    if abs(args.base_z - I.BASE_Z_V1) > 1e-6:
+        # 시작 자세는 base 1.435 m 기준이다. 지면에 서면(0.835 m) 버킷도 0.6 m 내려가 brick 더미 가장자리에 걸린 채
+        # 시작했다(GUI 11-03) → tip world 위치·버킷 피치를 1.435 m 때와 같게 IK 로 다시 푼다.
+        tip0 = K.forward(arm_tgt, K.geom_from_scene([0.0, 0.0, I.BASE_Z_V1]))[0]
+        q_ik, ik_err = K.inverse(tip0, q0=arm_tgt, target_pitch=float(K.bucket_pitch(arm_tgt)[0]),
+                                 geom=geom0, iters=400)
+        if ik_err < 1e-3 and np.all(q_ik >= I.JLIM_LO) and np.all(q_ik <= I.JLIM_HI):
+            arm_tgt = q_ik
+        print(f"  시작 자세(base {args.base_z:.3f} m): {np.round(arm_tgt, 3).tolist()}  tip z {tip0[2]:.2f} m")
     q_full[arm] = arm_tgt
     robot.set_joint_positions(q_full)
+    breader = None
+    if args.free_base:
+        from sim_sensors import BaseReader
+        breader = BaseReader(robot, support_z=support_z, ref_z=args.base_z)
+    from excavator_core.base_state import LiftTracker
+    base_info = {"state": None, "lifts": LiftTracker(), "t": 0.0}
+
+    def update_base():
+        """free base: 실측 base 자세로 geom 을 바꾸고 들림 상태를 기록한다. 들림이 시작·끝날 때(최대값과 함께) 알린다."""
+        nonlocal geom
+        if breader is None:
+            return
+        p, R, st = breader.state()
+        geom = geom0.with_base_pose(p, R)
+        base_info["state"] = st
+        base_info["t"] += 1.0 / I.PHYSICS_HZ
+        msg = base_info["lifts"].update(st, base_info["t"])
+        if msg:
+            print("\n  " + msg)
 
     def bucket_cavity(q):
         """버킷 캐비티 중심 ≈ 버킷피벗과 tip 의 중점 (담김 판정 기준점)."""
@@ -673,6 +722,7 @@ def main() -> int:
     for _ in range(200):
         robot.apply_action(AA(joint_positions=q_full))
         world.step(render=not args.headless)
+    update_base()
     n_pre = count_delivered(bio.positions())
     if n_pre:
         print(f"  ⚠ 안정화 직후 드롭존 안에 이미 돌 {n_pre}개 — 배달 수에서는 빠진다")
@@ -788,6 +838,7 @@ def main() -> int:
             q_full[arm] = arm_tgt
             robot.apply_action(AA(joint_positions=q_full))
             world.step(render=True)
+            update_base()
             if k % 6 == 0:                                    # 10 Hz = 회전 1번
                 q_now = np.asarray(robot.get_joint_positions()).ravel()[arm]
                 lidar_update(q_now, bio.positions(), t=k / I.PHYSICS_HZ,
@@ -811,10 +862,10 @@ def main() -> int:
     prev = {n: False for n in ("R", "B", "X", "L")}
     last_saved = {"path": None}
     prev_q = arm_tgt.copy()
-    rec = {"on": False, "acts": [], "obs": [], "cap_max": 0, "init": None, "last": 0}
+    rec = {"on": False, "acts": [], "obs": [], "base": [], "cap_max": 0, "init": None, "last": 0}
 
     def start_rec():
-        rec.update(on=True, acts=[], obs=[], cap_max=0, init=bio.positions(), last=step)
+        rec.update(on=True, acts=[], obs=[], base=[], cap_max=0, init=bio.positions(), last=step)
         print("\n  ● 녹화 시작")
 
     def stop_and_save(q_now):
@@ -843,6 +894,9 @@ def main() -> int:
             cap_radius=args.cap_radius,
             control_hz=I.CONTROL_HZ, joint_order=np.array(I.JOINT_NAMES),
             dist=np.array(json.dumps(dist)),        # 작업물체 분포(분포→전략 분석용)
+            free_base=bool(args.free_base), stance=np.array(args.stance), base_z=args.base_z,
+            base_pose=np.asarray(rec["base"], dtype=np.float64).reshape(-1, 12),   # [xyz, R 행 우선]
+            support_z=np.nan if support_z is None else support_z,
             note=np.array("boulder pick-place teleop; obs=v1 DEMO_OBS_LAYOUT(drop_rel filled)"))
         last_saved["path"] = path
         print(f"\n  ■ 저장 {path.name}  ({len(acts)} step, {len(acts)/I.CONTROL_HZ:.1f}s)  "
@@ -850,6 +904,8 @@ def main() -> int:
 
     def respawn():
         ok = bio.reset(init_pos, quats)
+        if breader is not None:                          # 들리거나 밀린 차체도 처음 자리로
+            breader.reset()
         for _ in range(150):
             robot.apply_action(AA(joint_positions=q_full)); world.step(render=not args.headless)
         print(f"\n  ↺ 돌더미 리셋 {'완료' if ok else '실패(API 시그니처 확인 필요)'}")
@@ -858,6 +914,9 @@ def main() -> int:
             lmap.n_scans = 0
 
     while simulation_app.is_running():
+        if not world.is_playing():                       # GUI 정지(■)·창 닫는 중엔 물리 뷰가 없다 — 화면만 갱신
+            simulation_app.update()
+            continue
         # 팔 증분 조작
         if not down("SPACE"):
             d = np.zeros(4)
@@ -870,7 +929,10 @@ def main() -> int:
         q_full[arm] = arm_tgt
         robot.apply_action(AA(joint_positions=q_full))
         world.step(render=not args.headless)
+        if not simulation_app.is_running() or not world.is_playing():
+            continue                                     # 창을 닫으면 물리 백엔드가 먼저 내려간다(11-03 종료 시 예외)
         step += 1
+        update_base()
 
         q_now = np.asarray(robot.get_joint_positions()).ravel()[arm]
 
@@ -921,6 +983,7 @@ def main() -> int:
             o[I.DEMO_OBS_LAYOUT["prev_action"]] = prev_act
             rec["acts"].append(arm_tgt.copy())
             rec["obs"].append(o)
+            rec["base"].append(np.r_[geom.base_xyz, geom.base_rot.ravel()])
             prev_q = q_now.copy()
 
         # LiDAR pile 검출 (주기)
@@ -934,15 +997,18 @@ def main() -> int:
             cap_live = count_captured(q_now, pos_live)
             deliv_live = count_delivered(pos_live, base=rec["init"] if rec["on"] else None)
             state = f"●REC {len(rec['acts'])}f" if rec["on"] else "정지"
+            bst = base_info["state"]
+            base_txt = "" if bst is None else "\n" + bst.summary() + "\n" + base_info["lifts"].panel_line()
             if panel is not None:
                 saved = last_saved["path"].name if last_saved["path"] is not None else "-"
                 panel(f"● 녹화 중  {len(rec['acts']) / I.CONTROL_HZ:5.1f} s" if rec["on"]
                       else "○ 대기 (R = 녹화 시작)",
-                      f"담김 {cap_live}  ·  배달 {deliv_live}/{args.n}\n마지막 저장: {saved}",
+                      f"담김 {cap_live}  ·  배달 {deliv_live}/{args.n}\n마지막 저장: {saved}{base_txt}",
                       lid["text"])
             print(f"  [{state}] boom{arm_tgt[0]:+.2f} stick{arm_tgt[1]:+.2f} "
                   f"bkt{arm_tgt[2]:+.2f} cab{np.degrees(arm_tgt[3]):+5.0f}°   "
-                  f"담김 {cap_live} · 배달 {deliv_live}/{args.n}")
+                  f"담김 {cap_live} · 배달 {deliv_live}/{args.n}"
+                  + ("" if bst is None else f"   기울기 {bst.tilt_deg:.1f}°"))
 
     return 0
 

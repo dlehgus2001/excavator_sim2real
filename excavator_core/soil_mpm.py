@@ -82,7 +82,7 @@ def bucket_pose_fk(q, geom: K.ArmGeometry = K.GEOM_V1):
     """관절각 (boom, stick, bucket, cab) → 버킷 링크 (pivot world [3], R world←bucket [3,3])."""
     q = np.asarray(q, float).ravel()
     pivot = K.arm_joint_positions(q, geom)[3]
-    return pivot, euler_rotation((0., float(q[:3].sum()), float(q[3])))
+    return pivot, geom.base_rot @ euler_rotation((0., float(q[:3].sum()), float(q[3])))
 
 
 ARM_LINKS = ('base_link', 'cab', 'boom', 'stick', 'bucket')   # 흙과 닿는 링크 (USD 이름) — 이 순서가 body 번호
@@ -90,12 +90,13 @@ BUCKET_BODY = ARM_LINKS.index('bucket')
 
 
 def link_poses_fk(q, geom: K.ArmGeometry = K.GEOM_V1):
-    """관절각 → ARM_LINKS 각 링크 원점 world 위치 [5,3] 와 회전 [5,3,3] (base 는 고정, 회전 없음)."""
+    """관절각 → ARM_LINKS 각 링크 원점 world 위치 [5,3] 와 회전 [5,3,3]. base 자세 = geom (free base 면 실측)."""
     q = np.asarray(q, float).ravel()
     j = K.arm_joint_positions(q, geom)
     b, s_, k, c = q
+    rb = geom.base_rot
     P = np.array([geom.base_xyz, j[0], j[1], j[2], j[3]], float)
-    R = np.stack([np.eye(3)] + [euler_rotation((0., a, float(c))) for a in (0., b, b + s_, b + s_ + k)])
+    R = np.stack([rb] + [rb @ euler_rotation((0., a, float(c))) for a in (0., b, b + s_, b + s_ + k)])
     return P, R
 
 
@@ -138,8 +139,8 @@ def soil_joint_torques(q, point, force, torque, geom: K.ArmGeometry = K.GEOM_V1,
     j = K.arm_joint_positions(q, geom)
     point, force, torque = (np.asarray(v, float) for v in (point, force, torque))
     c = float(np.asarray(q, float).ravel()[3])
-    y = np.array([-np.sin(c), np.cos(c), 0.])
-    axes, origins = (y, y, y, np.array([0., 0., 1.])), (j[1], j[2], j[3], j[0])
+    y = geom.base_rot @ np.array([-np.sin(c), np.cos(c), 0.])
+    axes, origins = (y, y, y, geom.base_rot[:, 2]), (j[1], j[2], j[3], j[0])
     depth = ARM_LINKS.index(link)                                  # base 0, cab 1, boom 2, stick 3, bucket 4
     moves = (depth >= 2, depth >= 3, depth >= 4, depth >= 1)       # boom, stick, bucket, cab 관절
     return np.array([a @ (torque + np.cross(point - o, force)) if m else 0.
@@ -167,13 +168,16 @@ class TeleopValves:
     """
 
     def __init__(self, q, rate_max=I.BB_RATE_MAX, dt: float = 1 / I.PHYSICS_HZ, tau: float = I.TELEOP_VALVE_TAU_S,
-                 stall_torque: float = I.TELEOP_STALL_FRACTION * I.DRIVE_MAX_FORCE,
-                 lead: float = I.TELEOP_TARGET_LEAD_RAD, lo=I.JLIM_LO, hi=I.JLIM_HI,
+                 stall_torque=None, lead: float = I.TELEOP_TARGET_LEAD_RAD, lo=I.JLIM_LO, hi=I.JLIM_HI,
                  stiffness: float = I.DRIVE_STIFFNESS, relief_tau: float = I.TELEOP_VALVE_TAU_S):
         self.rate_max = np.asarray(rate_max, float)
         self.dt, self.k = dt, min(1., dt / tau) if tau > 0 else 1.
-        self.stall_torque, self.lead = stall_torque, lead
-        self.relief_dev = stall_torque / stiffness            # 드라이브 토크 ≈ 강성 × (목표 − 실측)
+        # 관절별 정지 토크 [4] (스칼라를 주면 네 관절 공통). 기본 = 관절 토크 한계 × TELEOP_STALL_FRACTION
+        self.stall_torque = np.broadcast_to(np.asarray(
+            I.TELEOP_STALL_FRACTION * I.arm_max_torque() if stall_torque is None else stall_torque, float),
+            np.shape(q)).copy()
+        self.lead = lead
+        self.relief_dev = self.stall_torque / stiffness       # 드라이브 토크 ≈ 강성 × (목표 − 실측), 관절별 [4]
         self.k_relief = min(1., dt / relief_tau) if relief_tau > 0 else 1.
         self.lo, self.hi = np.asarray(lo, float), np.asarray(hi, float)
         self.reset(q)
@@ -195,7 +199,7 @@ class TeleopValves:
         self.rate += self.k * (self.spool - self.rate)
         v = self.rate.copy()
         against = v * tau < 0
-        v[against] *= np.sqrt(np.clip(1 - np.abs(tau[against]) / self.stall_torque, 0., 1.))   # 오리피스 유량 ∝ √ΔP
+        v[against] *= np.sqrt(np.clip(1 - np.abs(tau[against]) / self.stall_torque[against], 0., 1.))   # 오리피스 유량 ∝ √ΔP
         self.stalled = against & (np.abs(tau) >= self.stall_torque)
         ahead = (self.target - q) * np.sign(v)                       # 움직이는 쪽으로 앞선 양
         v *= np.clip(1 - ahead / self.lead, 0., 1.)
@@ -289,6 +293,26 @@ class Material:
 
 
 DRY_SAND = Material(density=I.MPM_DRY_DENSITY, cohesion=0., tension_cutoff=0.)   # 무점착 기준 (~11-01 기본값)
+MOIST_SAND = Material(density=I.MPM_MOIST_DENSITY, cohesion=I.MPM_MOIST_COHESION_PA,
+                      tension_cutoff=I.MPM_MOIST_TENSION_CUTOFF_PA)   # 축축한 모래 (11-02~03 기본값)
+
+# 이름으로 고르는 흙 프리셋 (스크립트 --material · 텔레옵 GUI 버튼). 순서 = 건조 → 중간 → 축축.
+MATERIALS = {"dry": DRY_SAND, "default": Material(), "moist": MOIST_SAND}
+MATERIAL_LABELS = {"dry": "건조 모래", "default": "중간 (기본)", "moist": "축축한 모래"}
+
+
+def material_from_name(name: str | None) -> Material:
+    """'dry' | 'default' | 'moist' (None = 'default') → Material."""
+    key = name or "default"
+    if key not in MATERIALS:
+        raise ValueError(f"unknown soil material {name!r}; choose one of {tuple(MATERIALS)}")
+    return MATERIALS[key]
+
+
+def material_summary(m: Material) -> str:
+    """패널·로그용 한 줄: ρ · c · 인장 · φ."""
+    return (f"ρ {m.density:.0f} kg/m³ · c {m.cohesion / 1e3:g} kPa · "
+            f"인장 {m.tension_cutoff / 1e3:g} kPa · φ {m.friction:g}°")
 
 
 def stable_dt(material: Material, dx: float = I.MPM_DX_M, v_max: float = 0., cfl: float = I.MPM_CFL) -> float:
@@ -441,6 +465,25 @@ def in_drop_zone(points_world, center_xy=I.DROP_NOMINAL[:2], radius: float = I.B
     return (np.hypot(p[:, 0] - center_xy[0], p[:, 1] - center_xy[1]) < radius) & (p[:, 2] < top)
 
 
+def pile_shape(points_world, center_xy=I.PILE_NOMINAL[:2]) -> dict:
+    """더미 모양: 높이(상위 0.5 % 입자 z), 95 % 입자 반경, 평균 경사(°, 높이/반경). 흙 모델 비교(MPM vs PhysX 입자)에 쓴다.
+    꼭짓점이 아니라 분위수라 무너지지 않은 처음 원뿔(1.56 m)도 ≈ 1.25 m 다 — 처음 값과 비교한다."""
+    p = np.asarray(points_world, float)
+    r = np.hypot(p[:, 0] - center_xy[0], p[:, 1] - center_xy[1])
+    top, r95 = float(np.percentile(p[:, 2], 99.5)), float(np.percentile(r, 95))
+    return dict(top_z_m=top, r95_m=r95, slope_deg=float(np.degrees(np.arctan2(top, max(r95, 1e-6)))))
+
+
+def scattered_mask(points_world, pivot=None, R=None, center_xy=I.PILE_NOMINAL[:2],
+                   radius: float = I.SOIL_SCATTER_R_M) -> np.ndarray:
+    """흩어진 흙: 처음 더미 중심에서 radius 밖이면서 드롭존·버킷 밖인 입자 (튄 흙·흘린 흙)."""
+    p = np.asarray(points_world, float)
+    m = (np.hypot(p[:, 0] - center_xy[0], p[:, 1] - center_xy[1]) > radius) & ~in_drop_zone(p)
+    if pivot is not None:
+        m &= ~in_bucket(p, pivot, R)
+    return m
+
+
 def surface_heightfield(points, lo, hi, res: float = I.MPM_SURFACE_RES_M, particle_h: float | None = None):
     """입자 → 흙 윗면 높이장 (셀별 최고 입자 + 반 간격). 빈 셀은 0 (지면). 렌더·LiDAR 용."""
     lo, hi = np.asarray(lo, float), np.asarray(hi, float)
@@ -521,6 +564,21 @@ def dig_cycle_segments(pile_xy=I.PILE_NOMINAL[:2], drop_xy=I.DROP_NOMINAL[:2], g
             ('lift', np.r_[near + u * .2, max(2.6, top)], carry_pitch, 1.0),
             ('carry_hold', np.r_[near + u * .2, max(2.6, top)], carry_pitch, CYCLE_HOLD_S),
             ('swing', over_box, carry_pitch, 1.0)]
+
+
+def cycle_entry(q_now, Q, dt: float = 1 / I.PHYSICS_HZ, rate_max=I.BB_RATE_MAX, min_s: float = 2.0):
+    """지금 관절 목표 q_now 에서 계획 Q [T,4] 의 첫 자세로 부드럽게(smoothstep) 이어 붙인 관절 목표열 [n + T, 4].
+
+    cab 은 연속 회전이라(I.CAB_CONTINUOUS) q_now 가 몇 바퀴 돌아 있을 수 있다 → 계획 전체의 cab 을 2π 의 정수배만큼 옮겨
+    q_now 에 가장 가까운 가지로 맞춘다(같은 자세). 안 맞추면 진입이 그 바퀴 수만큼 되감는다 — 한 바퀴에 2 s 진입이면
+    4.7 rad/s (11-10 검토에서 찾음). 진입 시간은 관절별 속도 한계 안이 되게 늘린다(smoothstep 최고 속도 = 1.5·Δ/T)."""
+    q_now, Q = np.asarray(q_now, float), np.array(Q, float)
+    c = I.JOINT_NAMES.index('cab')
+    Q[:, c] += 2 * math.pi * round((q_now[c] - Q[0, c]) / (2 * math.pi))
+    delta = Q[0] - q_now
+    T = max(min_s, float((1.5 * np.abs(delta) / np.maximum(np.asarray(rate_max, float), 1e-6)).max()))
+    s = np.linspace(0, 1, max(2, int(math.ceil(T / dt)) + 1))[:, None]
+    return np.vstack([q_now + delta * (3 * s ** 2 - 2 * s ** 3), Q])
 
 
 def _cyl(p, axis):

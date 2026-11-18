@@ -33,14 +33,29 @@ def test_mc_elastic_state_untouched_and_tension_goes_to_apex():
     assert zone == 3 and np.allclose(r, 0)
 
 
-def test_default_soil_is_moist_cohesive_sand():
-    """기본 흙 = 축축한 모래: 점착력·인장이 있고 건조 모래보다 무겁다. 등방 인장은 인장 차단에서 멈춘다."""
+def test_default_soil_is_between_dry_and_moist_sand():
+    """기본 흙 = 건조·축축한 모래의 중간(11-03): 점착력·인장이 있고, 밀도·점착력·인장이 두 프리셋 사이. 등방 인장은 인장 차단에서 멈춘다."""
     m = S.Material().validate()
-    assert m.cohesion > 0 and 0 < m.tension_cutoff <= m.apex and m.density > S.DRY_SAND.density
+    S.MOIST_SAND.validate()
+    assert m.cohesion > 0 and 0 < m.tension_cutoff <= m.apex
+    for k in ("density", "cohesion", "tension_cutoff"):
+        assert getattr(S.DRY_SAND, k) < getattr(m, k) < getattr(S.MOIST_SAND, k), k
     r, _ = S.mc_return_principal(np.array([3e3, 3e3, 3e3]), m)
     assert np.allclose(r, m.tension_cutoff)
-    r, zone = S.mc_return_principal(np.array([500., 200., -100.]), m)     # 작은 인장·전단은 탄성으로 버틴다
+    r, zone = S.mc_return_principal(np.array([300., 100., -100.]), m)     # 작은 인장·전단은 탄성으로 버틴다
     assert zone == 0
+
+
+def test_material_presets_by_name():
+    """--material·텔레옵 GUI 버튼이 쓰는 이름표: 건조 → 중간 → 축축 순, None = 기본, 모르는 이름은 거부."""
+    assert list(S.MATERIALS) == ["dry", "default", "moist"] and set(S.MATERIAL_LABELS) == set(S.MATERIALS)
+    assert S.material_from_name(None) == S.Material() == S.material_from_name("default")
+    assert S.material_from_name("dry") is S.DRY_SAND and S.material_from_name("moist") is S.MOIST_SAND
+    rho = [S.material_from_name(k).density for k in S.MATERIALS]
+    assert rho == sorted(rho)
+    assert "1.5 kPa" in S.material_summary(S.Material())
+    with pytest.raises(ValueError):
+        S.material_from_name("wet")
 
 
 def test_mc_return_tensor_is_symmetric_and_coaxial():
@@ -203,19 +218,19 @@ def test_teleop_valves_release_holds_position_without_jump():
     v = S.TeleopValves(q0)
     blocked = np.array([.0, .1, 0, 0])                         # 스틱이 흙에 막혀 0.1 에서 멈춤
     on, off = [np.array([0, 1., 0, 0])] * 60, [np.zeros(4)] * 150
-    nudge = .5 * v.relief_dev                                  # 놓은 뒤 흙이 팔을 조금 밀어도 (릴리프 한계 안)
+    nudge = .5 * v.relief_dev[1]                               # 놓은 뒤 흙이 팔을 조금 밀어도 (스틱 릴리프 한계 안)
     T = _run_valves(v, on + off, lambda t, tgt: np.minimum(tgt, blocked) if t < 60 else blocked + [0, nudge * (t > 150), 0, 0])
     lead_at_release = T[59, 1] - .1
     assert 0 < lead_at_release <= I.TELEOP_TARGET_LEAD_RAD + 1e-9  # 레버를 미는 동안은 펌프가 한계까지 민다
     assert np.abs(np.diff(T[:, 1])).max() <= I.BB_RATE_MAX[1] / I.PHYSICS_HZ + 1e-9   # 어느 step 도 점프 없음
     held = T[150, 1]
-    assert .1 <= held <= .1 + v.relief_dev + 1e-5            # 막힌 자리 + 갇힌 압력 (릴리프 한계 안)
+    assert .1 <= held <= .1 + v.relief_dev[1] + 1e-5         # 막힌 자리 + 갇힌 압력 (릴리프 한계 안)
     assert T[-1, 1] == pytest.approx(held, abs=1e-6)          # 흙이 팔을 조금 밀어도 목표는 그대로
 
 
 def test_teleop_valves_stall_against_soil_but_not_with_it():
     q0 = np.zeros(4)
-    cap = I.TELEOP_STALL_FRACTION * I.DRIVE_MAX_FORCE
+    cap = I.TELEOP_STALL_FRACTION * I.arm_max_torque()[0]            # 붐 (관절별 한계, 작동기 모델)
     for tau, moves in ((-cap, False), (-.5 * cap, True), (+cap, True)):
         v = S.TeleopValves(q0)
         T = _run_valves(v, [np.array([1., 0, 0, 0])] * 60, lambda t, tgt: tgt.copy(),
@@ -233,8 +248,33 @@ def test_teleop_valves_relief_limits_drive_deflection():
     v = S.TeleopValves(q0)
     pushed = np.array([-.05, 0, 0, 0])                         # 흙이 붐을 0.05 rad 밀어 올림, 레버 중립
     T = _run_valves(v, [np.zeros(4)] * 60, lambda t, tgt: pushed)
-    assert T[-1, 0] - pushed[0] == pytest.approx(v.relief_dev, rel=1e-3)
-    assert v.relief_dev * I.DRIVE_STIFFNESS <= I.DRIVE_MAX_FORCE
+    assert T[-1, 0] - pushed[0] == pytest.approx(v.relief_dev[0], rel=1e-3)
+    assert (v.relief_dev * I.DRIVE_STIFFNESS <= I.arm_max_torque()).all()   # 관절별 릴리프 ≤ 관절별 구동 한계
+
+
+def test_teleop_valves_stall_torque_is_per_joint():
+    """정지 토크는 관절별(작동기 모델): 같은 흙 토크에 선회(한계 200 kN·m)는 멈추고 붐(300 kN·m)은 움직인다."""
+    v = S.TeleopValves(np.zeros(4))
+    assert np.allclose(v.stall_torque, I.TELEOP_STALL_FRACTION * I.arm_max_torque())
+    tau = np.full(4, -0.95 * I.arm_max_torque()[3])                  # 선회 한계의 95 % 를 거스른다
+    T = _run_valves(v, [np.array([1., 0, 0, 1.])] * 60, lambda t, tgt: tgt.copy(), lambda t: tau)
+    assert T[-1, 3] < 1e-3 and v.stalled[3] and T[-1, 0] > .1 and not v.stalled[0]
+    scalar = S.TeleopValves(np.zeros(4), stall_torque=1.8e5)         # 스칼라 = 네 관절 공통 (옛 방식)
+    assert np.allclose(scalar.stall_torque, 1.8e5)
+    # 스칼라와 같은 값 4 원소 배열은 step 결과가 같다 — 부호가 섞인 흙 토크(거스름·도움)와 밀려난 실측(릴리프)까지
+    array = S.TeleopValves(np.zeros(4), stall_torque=np.full(4, 1.8e5))
+    mixed = np.array([-1.9e5, +1.9e5, -0.9e5, -0.5e5])               # 붐 정지 / 스틱 도움 / 버킷·선회 감속
+    lever = np.array([1., 1., 1., -1.])
+    q_fn = lambda t, tgt: tgt - np.array([0.02, 0., 0.03, 0.])      # 붐·버킷은 릴리프 편차(0.011)보다 많이 밀려 있다
+    Ta = _run_valves(scalar, [lever] * 90, q_fn, lambda t: mixed)
+    Tb = _run_valves(array, [lever] * 90, q_fn, lambda t: mixed)
+    assert np.array_equal(Ta, Tb) and np.array_equal(scalar.stalled, array.stalled)
+    assert scalar.stalled.tolist() == [True, False, False, False]
+    # 관절별 한계가 다르면 같은 흙 토크에도 관절마다 다르게 선다: 버킷(한계 110 → 정지 99 kN·m)만 멈춘다
+    per = S.TeleopValves(np.zeros(4))
+    _run_valves(per, [np.ones(4)] * 60, lambda t, tgt: tgt.copy(), lambda t: np.full(4, -1.0e5))
+    assert per.stalled.tolist() == [False, False, True, False]
+    assert np.allclose(per.relief_dev, I.TELEOP_STALL_FRACTION * I.arm_max_torque() / I.DRIVE_STIFFNESS)
 
 
 def test_link_poses_fk_matches_arm_chain():
@@ -284,6 +324,29 @@ def test_dig_cycle_plan_is_reachable_smooth_and_above_ground():
     assert np.hypot(*(piv[:2] - I.DROP_NOMINAL[:2])) < .1                  # 드롭존 바로 위에서 쏟는다
 
 
+@pytest.mark.parametrize('turns', [0, 1, -1, 2, -2])
+def test_cycle_entry_takes_nearest_cab_turn_within_rate_limits(turns):
+    """수동으로 cab 을 몇 바퀴 돌린 뒤 자동 사이클에 들어가도 되감지 않고, 진입 속도는 관절 속도 한계 안이다."""
+    _, Q = S.dig_cycle_plan()
+    Q0 = Q.copy()
+    now = Q[0] + np.array([.2, -.3, .5, .4 + 2 * np.pi * turns])     # 계획 시작과 조금 다른 자세, cab 은 turns 바퀴 더
+    run = S.cycle_entry(now, Q)
+    assert np.array_equal(Q, Q0)                                       # 계획 원본은 건드리지 않는다
+    n = len(run) - len(Q)
+    assert np.allclose(run[0], now) and n >= int(2 * I.PHYSICS_HZ)
+    # 계획 구간: 관절각은 cab 만 2π·turns 옮겨졌고 자세(FK)는 같다
+    assert np.allclose(run[n:, :3], Q[:, :3]) and np.allclose(run[n:, 3], Q[:, 3] + 2 * np.pi * turns)
+    assert np.allclose(K.forward(run[n::200]), K.forward(Q[::200]), atol=1e-9)
+    assert abs(run[n, 3] - now[3]) == pytest.approx(.4, abs=1e-9)      # 진입에서 cab 이 움직인 양 = 0.4 rad (되감지 않음)
+    rate = np.abs(np.diff(run[:n + 1], axis=0)).max(0) * I.PHYSICS_HZ
+    assert (rate <= np.asarray(I.BB_RATE_MAX) + 1e-9).all(), rate
+    # 멀리서 들어오면 2 s 로는 속도 한계를 넘는다 → 진입이 길어진다 (cab 3 rad: 1.5·3/0.99 = 4.5 s)
+    far = S.cycle_entry(Q[0] + np.array([0, 0, 0, 3. + 2 * np.pi * turns]), Q)
+    n_far = len(far) - len(Q)
+    assert n_far > int(4.4 * I.PHYSICS_HZ)
+    assert np.abs(np.diff(far[:n_far + 1, 3])).max() * I.PHYSICS_HZ <= I.BB_RATE_MAX[3] + 1e-9
+
+
 # ── GNS 내보내기 (geoelements/gns 형식) ────────────────────────────────────────
 def test_gns_export_format(tmp_path):
     from soil_mpm.gns_export import GNSRecorder, SAND_ID, KINEMATIC_ID
@@ -304,3 +367,15 @@ def test_gns_export_format(tmp_path):
         assert key in meta
     assert meta['dim'] == 3 and meta['sequence_length'] == 8
     assert meta['acc_mean'][2] == pytest.approx(-.02, abs=1e-5)             # z 2차 차분 = −0.02 (float32)
+
+
+def test_pile_shape_and_scattered_mask():
+    from excavator_core import interface as I, soil_mpm as S
+    pts, _ = S.sample_cone(I.PILE_NOMINAL[:2], spacing=0.1, jitter=0.0)
+    shape = S.pile_shape(pts)
+    assert 0.7 * I.MPM_PILE_HEIGHT_M < shape['top_z_m'] < I.MPM_PILE_HEIGHT_M   # 상위 0.5 % 높이 — 꼭짓점보다 낮다
+    assert abs(shape['r95_m'] - I.MPM_PILE_RADIUS_M) < 0.4
+    assert not S.scattered_mask(pts).any()                       # 처음 더미는 흩어진 흙이 없다
+    far = np.array([[I.PILE_NOMINAL[0] + 5.0, I.PILE_NOMINAL[1] - 3.0, 0.05],
+                    [I.DROP_NOMINAL[0], I.DROP_NOMINAL[1], 0.1]])      # 더미 밖 / 드롭존 안
+    assert S.scattered_mask(far).tolist() == [True, False]

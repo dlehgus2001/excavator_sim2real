@@ -20,9 +20,10 @@ demos/            ep_0044.npz = 참조 데모(운동학 기준).
 
 ### 골든 룰
 1. **`excavator_core/` 는 Isaac 계열을 절대 import 하지 않는다.** `test_no_isaac_imports` 가 검사.
-2. **`tests/` 는 Isaac 없이 전부 통과한다.** 현재 기준선 **82 passed, 1 skipped** (2026-11-02).
+2. **`tests/` 는 Isaac 없이 전부 통과한다.** 현재 기준선 **111 passed, 1 skipped** (2026-11-10, + 관절 한계 2 · 작동기 1 · 밸브 관절별 1 · 사이클 진입 5.
+   11-03: free base 14 · 질량 4 · 흙 지표 1 · 흙 프리셋 1).
    skip 1 = `test_soil_mpm_warp.py`(warp 필요). Isaac 파이썬(`C:\isaacsim\python.bat -m pytest tests`)에선
-   **89 passed** (pytest 는 `python.bat -m pip install pytest` 로 설치).
+   **119 passed** (pytest 는 `python.bat -m pip install pytest` 로 설치).
 3. 상수는 **`excavator_core/interface.py` 한 곳**에서만 정의. sim 은 이걸 읽는다.
 4. 상수에는 출처 태그: `[URDF]` `[SPEC]` `[SIM]` `[FIT]` `[TODO]`. 추정값을 확정처럼 두지 않는다.
 5. 판단·기하(FK/IK·격자·pile 검출)는 core, sim 은 센서값을 채우는 껍데기.
@@ -33,9 +34,57 @@ demos/            ep_0044.npz = 참조 데모(운동학 기준).
 base_link --cab(z)--> cab --boom(y)--> boom --stick(y)--> stick --bucket(y)--> bucket
 P_CAB=(0.688,0,0.218)  P_BOOM=(0.518,-0.138,0.551)  P_STICK=(4.015,0,2.185)
 P_BUCKET=(0.226,0,-3.150)  P_TIP_IN_BUCKET=(0.250,0,-1.433)   관절 부호 +1, offset 없음
-한계: boom[-0.6981,0.5091] stick[-0.7131,1.2217] bucket[-0.1000,2.7800] cab[±π]
+한계(11-10 부터, I.JOINT_LIMITS): boom[-0.6981,1.1345] stick[-1.0297,0.7679] bucket[-0.5236,2.7800] cab 연속(±10 바퀴)
+에셋 원본(I.JOINT_LIMITS_USD):     boom[-0.6981,0.5091] stick[-0.7131,1.2217] bucket[-0.1000,2.7800] cab[±π]
 ```
 URDF FK 가 ep_0044 기록 tip 과 **잔차 2.7e-6 m** 로 일치 (`tools/analyze_demo.py`).
+
+## 실기와 맞춘 것 — 관절 한계·작동기 (2026-11-10, 사용자 "현실과 다른 것들을 찾아서 수정")
+
+실기 기준은 질량 모델과 같은 14 t 급 휠 굴착기 — **Hyundai HW140 사양서**(13.9 t, 4.6 m 모노 붐 + 3.0 m 암: 최대 도달
+8.78 m · 굴착 깊이 5.75 m · 굴착 높이 9.07 m, 버킷 굴착력 87.3 kN, 암 굴착력 55.9 kN, 선회 11.6 rpm). 근거·수식은
+`interface.py` 의 관절 한계·작동기 모델 주석, 수치 단언은 `tests/test_core.py`.
+
+- **관절 한계는 에셋 값이 아니다.** USD/URDF 의 한계는 Unity 게임 컨트롤러 값(`assets/excavator.urdf` 머리말)이라 실기와 달랐다.
+  `_bootstrap.set_arm_joint_limits`(= `set_arm_drive_gains` 가 부른다)가 `I.JOINT_LIMITS` 를 USD 관절에 써 넣는다. USD 파일은 그대로.
+
+  | 관절 | 에셋 | 지금 | 근거 |
+  |---|---|---|---|
+  | stick 접기 | +70° | **+44°** `[SIM]` | 보이는 메시 간섭 스캔: 46.3° 에서 버킷이 붐 밑면에 닿고 55° 부터 스틱이 붐을 관통. 44° = 버킷–붐 0.125 m |
+  | boom 내림 | +29.2° | **+65°** `[SPEC 추정]` | 붐이 수평 아래로 못 내려갔다. 지면 stance 최대 굴착 깊이 3.06 → 5.72 m (HW140 5.75) |
+  | stick 펴기 | −40.9° | **−59°** `[SPEC 추정]` | 최대 도달 8.03 → 8.85 m (HW140 8.78). −72° 에서 스틱 윗귀가 붐에 닿는다 |
+  | bucket 열기 | −5.7° | **−30°** `[SPEC 추정]` | 날끝 선이 스틱 연장선에서 11° → 36° 열림. −70° 에서 스틱에 닿는다 |
+  | cab | ±180° | **연속** `[SPEC]` | ±10 바퀴 유한 한계. ⚠️ 한계를 없애면(±inf) PhysX 가 위치를 ±2π 에서 감아 위치 드라이브가 폭주(실측) |
+
+  boom 올림 −40°·bucket 말기 +159.3° 는 그대로. **최대 굴착 높이는 7.67 m 로 실기 9.07 m 에 못 미친다** — 스틱 + 버킷이 실기보다
+  0.36 m 길어 도달과 높이를 같이 못 맞춘다(에셋 형상). cab 은 폭으로 정규화하지 말고 (sin, cos) 로 넣는다. `[−1,1]` 위치 행동·표본
+  추출처럼 폭이 필요하면 `I.JLIM_*_NOMINAL`(cab ±π). 스크립트 굴착 사이클은 하역 때 버킷을 −0.05 → −0.47 rad 까지 여는 것만 달라졌다.
+  ⚠️ **cab 이 몇 바퀴 돌아 있을 수 있다**: 계획한 관절열(±π 가지)을 누적 각에서 그대로 이어 붙이면 그 바퀴 수만큼 되감는다
+  (한 바퀴를 2 s 에 = 4.7 rad/s, 검토에서 찾음) → 텔레옵 C 자동 사이클은 `S.cycle_entry` 로 가까운 가지에 맞추고 진입 속도도
+  관절 속도 한계 안으로 늘린다. 계획을 누적 각에 붙이는 새 코드는 같은 함수를 쓴다.
+- **작동기 모델 `I.ACTUATOR_MODEL`**: `"spec"`(기본) = 관절별 토크·속도 한계 `I.arm_max_torque()`·`I.arm_max_velocity()` —
+  붐 300 · 스틱 240 · 버킷 110 kN·m, 0.6 / 1.0 / 1.4 / 1.21 rad/s. `"replay"` = 예전 공통값(200 kN·m · 5 rad/s),
+  `view_demo` 기본. `TeleopValves` 정지 토크·스모크 `dig_saturated_fraction` 도 관절별(`max_effort_fraction` 추가).
+- ⚠️ **선회 토크는 아직 200 kN·m `[TODO]`** (실기 ≈ 40 kN·m, 33~47). 강한 위치 서보에 40 kN·m 를 그대로 넣으면 목표를 속도로
+  적분하는 조작에서 릴레이처럼 흔들렸다(Isaac 실측, 0.6 rad/s 로 2 s 돌리고 놓기): 목표 그대로 → ±0.2 rad 로 10 s 넘게,
+  실측 ± 0.15 rad(`BB_TGT_LEAD`) → ±0.08 rad 로 10 s 넘게 (200 kN·m 는 1.6 s 정착). 목표를 '예측 위치 ± 0.005 rad' 로 묶으면
+  0.6 rad/s 에선 섰지만 1 rad/s 이상에선 놓아도 계속 가속했다 → 쓰지 않았다. 내리려면 선회를 속도형(속도 목표 + 감쇠 2.5e5 +
+  앞섬 제한)으로 바꾸고 목표를 만드는 스크립트 전부를 같이 고친다.
+- **남은 차이(안 고침)**: 스틱 PhysX 콜라이더 0.52 m 상자(보이는 스틱 3.8 m), 버킷 폭 1.9 m·≈ 1.4 m³(실기 표준 1.0 m·0.58 m³),
+  팔–cab·차체 self-collision 없음(버킷을 어떻게 두어도 안 닿는 stick 은 붐 각에 따라 19~34° 까지 → `SOIL_TASK_JLIM_HI`),
+  붐 내림 쪽 실린더 면적 절반(드라이브 한계는 양방향 같다), 유압 밸브·관로 동특성 없음.
+- ⚠️ **옛 한계로 학습한 정책**(brick-box PPO·연속 굴착 추종기)은 관측 정규화(관절 한계 폭)와 구동 한계가 바뀌어 다시
+  검증해야 한다. 옛 값은 `I.JOINT_LIMITS_USD` · 작동기 `"replay"`. brick·연속 굴착 스크립트는 이번에 Isaac 에서 다시 돌리지 않았다.
+- **바꾼 뒤 기준선(11-10, `runs/reality_fix`, 중간 흙·실기 질량)** — 전부 판정 통과:
+  smoke 고정 하역 **465 kg**(454), 흙 밖 추종 0.006 / 흙 속 처짐 0.035 rad(0.055), 관절 토크 최대/한계 0.61·0.60·0.44·0.03.
+  ground stance 하역 **406 kg**(470)·기울기 2.2°·들림 0.08 m·밀림 0.07 m(1.25°·0.05·0.04 — 붐·스틱 토크 한계가 올라 차체가 더 들린다).
+  Isaac Lab 4 env **458~463 kg**(447~453). `view_demo --headless`(replay): 추종 평균 0.053 / 최대 0.141 rad(cab — 질량 모델 절의
+  이유 그대로), FK vs 시뮬 최대 0.0005 m — 한계를 덮어써도 11-03 과 같다. `--actuator spec` 는 버킷 추종 0.19 rad: ep_0044 버킷
+  최고 속도 1.35 rad/s 가 속도 한계 1.4 에 붙어 한 번 뒤처지면 못 따라잡는다(토크는 54/110 kN·m, FK 0.0010 m).
+  `tools/mpm_validate.py` 는 **수동토압** 세 항목이 늘었다(매끈한 판 6.4 vs Rankine 6.66 kN/m, 표는 `docs/soil_mpm.md`) — 흙 재료 상수는 그대로.
+  연속 선회 + 자동 사이클(GUI 텔레옵 가상 키 `E:1.5,U:8,C:0.1`, `runs/reality_fix/teleop_turns`): cab −0.71 → 6.55 rad(2π 를 넘는다)
+  를 0.92 rad/s 로 추종 오차 0.016 rad, C 진입은 가까운 가지(5.57 = −0.71 + 2π)로 최고 0.96 rad/s — 되감지 않는다.
+  검토: Codex `gpt-6-astra`(effort high) 읽기 전용 검토 1 회 — 위 되감기 결함·검증 허점·출처 태그를 반영했다.
 
 ## Isaac Sim 6.2.0 확정 사항 (2026-10-19 실측, `6.2.0-rc.14+release.52805`)
 
@@ -45,7 +94,7 @@ URDF FK 가 ep_0044 기록 tip 과 **잔차 2.7e-6 m** 로 일치 (`tools/analyz
 |---|---|
 | `probe_excavator.py` | DOF 순서·관절 한계 4개·드라이브 원본값 모두 6.0.1 과 동일 |
 | `probe_sensors.py` | 관절 읽기 OK, IMU OK (6.0.1 과 동일값) |
-| `view_demo.py --headless` | 추종오차 평균 0.0082 / 최대 0.0197 rad, FK vs 시뮬 최대 0.0003 m |
+| `view_demo.py --headless` | 추종오차 평균 0.0082 / 최대 0.0197 rad, FK vs 시뮬 최대 0.0003 m (USD 원본 질량 = `--mass-model usd`. 실기 질량은 아래 질량 모델) |
 | `scene_bringup.py --headless` | 관절·IMU·RGB-D(848×480, 커버리지 65%) 모두 판독 |
 | `collect_boulder_demo.py` (GUI) | 380 brick 더미·드롭존·키보드 조작 OK (10-20). R·B·X 는 키 이벤트 구독 + `Excavator Teleop` 패널 |
 | `collect_boulder_demo.py --headless --lidar` | 기본 = 정면 고정 삼각대(world 12.7,0, 높이 3 m, 숙임 10°), 512×10 Hz: 약 2.4만 점/회전, 파일 중심 오차 **0.39 m**(앞면만 보여 센서 쪽 치우침), 높이 1.54 m. `--lidar-mount cab --lidar-res 1024`: 5.7만 점, cab 4 초 훑기 60 scan 누적 **0.27 m** (10-20) |
@@ -94,11 +143,54 @@ URDF FK 가 ep_0044 기록 tip 과 **잔차 2.7e-6 m** 로 일치 (`tools/analyz
   상자뿐**이다(보이는 스틱 3.8 m) — PhysX 충돌(brick·지면)에 스틱을 쓸 땐 에셋부터 고친다.
   ⚠️ **보이는 버킷은 윗판이 막혀 있고 입구가 앞(x = 0 면)**인데 USD 버킷 콜라이더엔 윗판이 없고 옆판 안쪽면이 보이는
   벽과 같다 → MPM 은 `S.BUCKET_MPM_PANELS`(옆판 5 cm 안으로 + 윗판)를 쓴다. 안 그러면 흙이 옆벽을 뚫고 나와 보였다(11-01).
-  **기본 흙 = 축축한 모래**(ρ 1900, 겉보기 점착력 3 kPa, 인장 1 kPa — 사용자 결정 11-02), 더미 11 m³(r 2.6/h 1.56).
-  건조 모래는 `S.DRY_SAND`. 완전 포화·수중 흙은 간극수압이 필요해 이 단상 모델로 못 푼다. 축축한 모래는 흙 속에서
-  붐이 구동 한계에 닿아 스크립트 사이클이 0.06~0.1 rad 처진다 → 스모크 판정은 흙 밖 추종 < 0.05 / 흙 속 처짐 < 0.15 rad.
-- base 는 바퀴로 선 free base. 검증·데모 수집 시 `pin_base_to_world()` 로 고정한다.
+  **PhysX 입자(PBD) 비교(11-03, `smoke_soil_pbd.py`)**: PBD 입자는 굴착기 articulation 링크에 **힘을 되돌리지 않는다**(버킷에
+  입자 958 kg → 붐 토크 변화 0, 같은 질량 강체 상자 29 kN·m) → 흙 저항·담기는 양(MPM 의 1/10)·들림을 못 잰다. 보기용만.
+  표는 `docs/soil_mpm.md`.
+  **기본 흙 = 건조·축축한 모래의 중간**(ρ 1750, 겉보기 점착력 1.5 kPa, 인장 0.5 kPa, φ 33° — 사용자 결정 11-03),
+  더미 11 m³(r 2.6/h 1.56). 프리셋: `S.DRY_SAND`(1600·0·0), `S.MOIST_SAND`(1900·3 kPa·1 kPa, 11-02~03 기본),
+  이름표 `S.MATERIALS`·`material_from_name()` — smoke·텔레옵 `--material default|dry|moist`, 텔레옵 GUI 는 **1/2/3 키·패널 버튼**
+  (건조/중간/축축)으로 실행 중 바꾼다(`MPMSoil.set_material` + 더미 리셋 — 파던 흙의 응력이 옛 재료 것이라 리셋한다, 11-03 확인). 완전 포화·수중 흙은 간극수압이 필요해 이 단상 모델로 못 푼다. 중간 흙 기준선
+  (`runs/soil_damp`, 실기 질량): smoke 하역 **454 kg**(축축 572·건조 197), 흙 속 처짐 0.055 rad(축축 0.116), ground 470 kg·
+  들림 0.05 m, Lab 447~453 kg. 스모크 판정은 흙 밖 추종 < 0.05 / 흙 속 처짐 < 0.15 rad.
+  `tools/mpm_validate.py` 는 무점착 검증이라 `S.DRY_SAND` 를 명시한다(기본 재료로 돌려 11-02 부터 실패하던 것, 11-03 수정).
+- **서는 방식 `--stance`(11-03, `I.BASE_STANCES`)**: `pinned` = base 고정·1.435 m(바퀴가 0.6 m 떠 보인다 — 재생·검증·
+  기준선, smoke·Isaac Lab·view_demo 기본), `pad` = 0.6 m 지지대 위 바퀴(1.435 m, 옛 `--free-base`), `ground` = **지면에
+  바퀴로**(0.835 m, 실기처럼 — `collect_boulder_demo`·`teleop_soil_mpm` 기본, 사용자 결정 11-03). 흙 더미·드롭존·brick 은
+  지면 기준이라 그대로고 팔 경로는 IK 가 실측 base 로 푼다. ground 실측(`runs/stance_ground`): smoke 통과·하역 407 kg·
+  흙 반력으로 말기 중 0.11 m·3.4° 들림·밀림 0.08 m, 텔레옵 붐 6 s 내리기 → 0.52 m·18° 들렸다가 붐을 올리면 네 바퀴 접지.
+  brick 시작 자세는 1.435 m 기준이라 ground 에선 버킷이 더미 가장자리에 걸렸다 → tip world 위치·피치를 같게 IK 로 다시 푼다.
 - base_link 높이는 씬 배치값(빈 씬 0.7021 m, ep_0044 씬 1.435 m). `K.geom_from_scene()` 으로 읽어 쓴다.
+- **free base(`--free-base`, 11-02)**: 차체 들림·기울기 재현. `collect_boulder_demo.py`·`teleop_soil_mpm.py`·
+  `smoke_soil_mpm.py`(Isaac Sim). Isaac Lab env 는 아직 고정만. `_bootstrap.mount_base()` → `stand_base_on_pad()`:
+  바퀴로 서면 base 0.835 m(`BASE_Z_ON_WHEELS`)라 씬 기하를 지키려 바퀴 아래 **0.6 m 지지대**를 깔고 base 1.435 m 에
+  세운다. 매 step `sim_sensors.BaseReader` 로 base 자세를 읽어 `geom.with_base_pose()` → FK·MPM 링크 껍질·흙 토크·
+  LiDAR self-filter 가 기운 차체를 따라간다. 판정은 core `base_state.py`(바퀴 간격 > 2 cm = 들림).
+  검증 `sim_isaac/probe_free_base.py`: 버킷으로 땅을 누르면 앞 0.17 m / 뒤 0.21 m 들리고 팔을 들면 돌아온다.
+  ⚠️ `FilteredPairsAPI` 를 articulation 링크에 걸면 **articulation 전체**가 상대와 안 부딪힌다(지면 뚫고 낙하) →
+  CollisionGroup 으로 거른다. ⚠️ 원기둥 바퀴의 점 접촉은 브레이크를 잡아도 0.1~0.25 mg 에 미끄러졌다 → 바퀴에
+  접지면 상자(`WHEEL_PATCH_SIZE_M`)를 달아 그걸로만 지지대에 닿게 했다. ⚠️ **USD 바퀴는 20 kg·차체 8 t(질량비 400:1)라
+  PhysX 접촉 마찰이 μ·mg 를 못 버텼다**(접지면 상자로도 0.4 mg 에 미끄러짐, GUI 굴착 한 번에 차체 0.36 m 끌려옴) →
+  free base 는 바퀴를 실기 수준 `WHEEL_MASS_KG`(350 kg/코너)로 바꾸고 차체에서 빼 총질량·무게중심을 유지한다
+  (`_bootstrap.set_wheel_mass`). 이제 μ 0.4/0.8/1.6 → 미끄럼 ≈ 0.45/0.8/> 0.94 mg, 스크립트 굴착 한 번에 밀림
+  0.23 → 0.11 m(이 사이클의 흙 견인력 최대 125 kN > μmg 94 kN 이라 실기도 밀릴 수준), GUI 사이클 0.36 → 0.08 m (11-03).
+  붐을 계속 내리면 버킷이 받친 채 차체가 0.6~1.2 m·20~28° 까지 들린다(cab 이 돌아 있으면 옆으로 구른다. 정적 전도각
+  ≈ 36°, USD 원본 질량 기준 — 실기 질량 모델에선 ≈ 29°). 붐 구동 200 kN·m 가 앞 들림에 필요한 ≈ 120 kN·m 보다 커서다 — 실기도 붐으로 차체를 들어 올린다.
+  들림 보고는 `base_state.LiftTracker`(사건이 끝날 때 최대값). GUI 패널 한글은 `korean_font_args()` 를 SimulationApp
+  `extra_args` 로 준다(Kit 기본 글꼴 아틀라스엔 한글이 없어 '???' — omni.ui 스타일 font 만으론 안 됐다).
+  MPM 흙은 지지대를 모른다(`[TODO]`).
+- **질량 모델(11-03, `I.MASS_MODEL`, 고정·free 공통)**: USD 원본(하부 8 t · 상부 3 t · 앞 작업장치 0.85 t = 11.9 t)은
+  14 t 급 실기(운전 질량 14.1~14.6 t, 앞 작업장치 ≈ 2.5 t, 카운터웨이트 ≈ 2.5~3 t)와 달랐고, **USD 스틱 질량중심이 스틱
+  관절 위**(관성 7.9 kg·m², 0.5 m 상자 수준)·붐 질량중심이 굽은 붐이 아닌 관절 중점이었다. `"spec"`(기본):
+  `_bootstrap.apply_machine_mass()` 가 붐 1100·암 실린더 150·스틱 600·버킷 실린더 100·버킷 500 kg(`ARM_LINK_MASS_KG`
+  `[SPEC 추정]` — 부품 질량표는 공개 자료로 못 찾음)으로 바꾸고, 붐·스틱·버킷 질량중심·관성은 **보이는 메시를 균일 강판
+  껍질**로 계산한다(core `mass_props`, 스틱 질량중심 (0.08, 0, −1.25)). 카운터웨이트 3 t 를 하부에서 cab 뒤로 옮긴다 → 총
+  13.5 t, 무게중심은 휠베이스 가운데 앞 0.34 m·지지면 위 1.5 m(옆 정적 전도각 ≈ 29°). `mount_base()` 가 부르고, base 를 직접
+  고정하는 스크립트는 따로 부른다(두 번 불러도 한 번만 적용). `"usd"` = 원본(옛 기준선·학습된 정책 재현, `view_demo --mass-model`).
+  바뀐 기준선(`runs/mass_spec`): smoke 하역 572 kg, Lab 573~586 kg, free smoke 345~353 kg·기울기 ≈ 4°·밀림 0.1 m,
+  probe 들림 앞 0.17 / 뒤 0.21 m(그대로). ⚠️ **데모 재생 cab 추종이 0.020 → 0.14 rad**: ep_0044 는 선회를 0.1~0.2 s 만에
+  0 ↔ 0.9 rad/s 로 바꾼다(8 rad/s²). 상부 관성 ≈ 5 만 kg·m² 에선 ≈ 400 kN·m 가 필요해 구동 한계 200 kN·m 에 걸린다(원본 질량도
+  이미 204 kN·m 로 한계에 닿아 있었다). 실기(선회 토크 수십 kN·m)도 못 내는 가속이라 게인으로 맞추지 않았다 — 감쇠 1e5~6e5
+  A/B 도 0.09~0.10 rad. FK 대조(0.0005 m)는 그대로. 실기 선회 토크·질량 실측은 `[TODO]`.
 
 ## 기능의 현재 상태
 
@@ -106,7 +198,7 @@ URDF FK 가 ep_0044 기록 tip 과 **잔차 2.7e-6 m** 로 일치 (`tools/analyz
 |---|---|---|
 | brick(boulder) 상호작용 | `sim_isaac/collect_boulder_demo.py` | 6.2.0 동작(GUI 확인). 키보드 텔레옵 scoop→swing→드롭존 dump, 데모 npz 저장 |
 | 관절 각도 센싱 | `excavator_core/sensors.py`, `sim_isaac/sim_sensors.py` | **흉내 수준으로 고정**(sim 관절값 → `JointState`). 엔코더 모델링은 각자 확장 |
-| 흙(MPM)–굴착기 상호작용 | `soil_mpm/solver.py`(Warp), `excavator_core/soil_mpm.py`, `sim_isaac/soil_mpm_scene.py`·`smoke_soil_mpm.py`·`teleop_soil_mpm.py`, `sim_isaac/isaaclab_soil_mpm_env.py`·`run_isaaclab_soil_mpm.py` | Kumar lab(UT Austin) CB-Geo Mohr-Coulomb·마찰 접촉 이식, 양방향 결합(버킷·스틱·붐·cab·차체 전부와 충돌, 11-01). Isaac Sim·Lab(4 env) 스크립트 사이클 통과(11-02 축축한 모래·11 m³ 더미, ≈ 530 kg 하역). 키보드 텔레옵 GUI 확인(11-01, brick 과 같은 키 + B 리셋·C 자동 사이클·P 캡처). 재료 보정은 `[TODO]`. **`docs/soil_mpm.md`** |
+| 흙(MPM)–굴착기 상호작용 | `soil_mpm/solver.py`(Warp), `excavator_core/soil_mpm.py`, `sim_isaac/soil_mpm_scene.py`·`smoke_soil_mpm.py`·`teleop_soil_mpm.py`, `sim_isaac/isaaclab_soil_mpm_env.py`·`run_isaaclab_soil_mpm.py` | Kumar lab(UT Austin) CB-Geo Mohr-Coulomb·마찰 접촉 이식, 양방향 결합(버킷·스틱·붐·cab·차체 전부와 충돌, 11-01). Isaac Sim·Lab(4 env) 스크립트 사이클 통과(11 m³ 더미, 11-03 기본 = 건조·축축 중간 흙·실기 질량 ≈ 450 kg 하역). 키보드 텔레옵 GUI 확인(11-01, brick 과 같은 키 + B 리셋·C 자동 사이클·P 캡처·1/2/3 흙 재료). 재료 보정은 `[TODO]`. **`docs/soil_mpm.md`** |
 | 3D LiDAR pile 검출 | `excavator_core/lidar.py`(self-filter·누적 지도·검출) + `gridmap.py`, `sim_sensors.OusterSim`, `collect_boulder_demo.py --lidar` | 6.2.0 동작(GUI 확인 10-20). 정면 고정(기본)/cab 장착 선택. 장착 위치·숙임·SR 최대거리는 `[TODO]` — 실험장 배치·데이터시트로 확정 |
 
 brick 특성: 직육면체 5종(analytic box collider → 수백 개도 실시간), HCP 원뿔 더미 world(4,−3),

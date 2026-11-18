@@ -11,13 +11,15 @@ kinematics.py — 굴착기 팔 FK / IK  (순수 파이썬 + numpy)
 좌표계
 ------
   world : z 위. base_link 원점은 (0, 0, base_z).
+  base  : 고정(pin) 씬은 수평·정면(base_rot = I). free base(바퀴로 선 차체)는 sim 이 매 step
+          읽은 base_link 자세를 `with_base_pose` 로 넣는다 — 들리거나 기울면 체인 전체가 같이 돈다.
   cab θ : 팔이 놓인 수직 평면의 방위. world +x 에서 반시계.
   관절 부호는 URDF 와 동일 (+1). zero offset 없음.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 
@@ -43,6 +45,7 @@ class ArmGeometry:
 
     base_xyz 는 **씬 배치값**이다. 로봇 속성이 아니므로 sim 스크립트가
     실제 프림 자세를 읽어 넣어야 한다 (`geom_from_scene`).
+    base_rot 은 base_link → world 회전 (3,3). 고정 씬은 단위행렬, free base 는 실측 자세.
     """
 
     p_cab: np.ndarray = None
@@ -52,12 +55,14 @@ class ArmGeometry:
     p_tip: np.ndarray = None
     base_xyz: np.ndarray = None
     scale: float = SCALE_V1
+    base_rot: np.ndarray = None
 
     @staticmethod
-    def build(scale: float = SCALE_V1, base_xyz=None) -> "ArmGeometry":
+    def build(scale: float = SCALE_V1, base_xyz=None, base_rot=None) -> "ArmGeometry":
         s = float(scale)
         if base_xyz is None:
             base_xyz = np.array([0.0, 0.0, BASE_Z_V1])
+        rot = np.eye(3) if base_rot is None else np.asarray(base_rot, dtype=np.float64).reshape(3, 3)
         return ArmGeometry(
             p_cab=P_CAB * s,
             p_boom=P_BOOM * s,
@@ -66,16 +71,27 @@ class ArmGeometry:
             p_tip=P_TIP_IN_BUCKET * s,
             base_xyz=np.asarray(base_xyz, dtype=np.float64).reshape(3),
             scale=s,
+            base_rot=rot,
         )
 
     @property
     def base_z(self) -> float:
         return float(self.base_xyz[2])
 
+    @property
+    def cab_origin(self) -> np.ndarray:
+        """cab 회전축 원점 world (3,) = base + R_base · p_cab."""
+        return self.base_xyz + self.base_rot @ self.p_cab
 
-def geom_from_scene(base_xyz, scale: float = SCALE_V1) -> ArmGeometry:
-    """시뮬/실기에서 읽은 base_link 월드 위치로 기하를 만든다."""
-    return ArmGeometry.build(scale, base_xyz)
+    def with_base_pose(self, base_xyz, base_rot=None) -> "ArmGeometry":
+        """같은 팔, 다른 base 자세 (free base 의 매 step 실측). base_rot 없으면 수평."""
+        rot = np.eye(3) if base_rot is None else np.asarray(base_rot, dtype=np.float64).reshape(3, 3)
+        return replace(self, base_xyz=np.asarray(base_xyz, dtype=np.float64).reshape(3), base_rot=rot)
+
+
+def geom_from_scene(base_xyz, scale: float = SCALE_V1, base_rot=None) -> ArmGeometry:
+    """시뮬/실기에서 읽은 base_link 월드 위치(·회전)로 기하를 만든다."""
+    return ArmGeometry.build(scale, base_xyz, base_rot)
 
 
 # v1 데모(ep_0044) 재현 전용. 이 base 높이에서만 FK 가 기록과 일치한다.
@@ -105,11 +121,11 @@ def forward(q: np.ndarray, geom: ArmGeometry = GEOM_V1) -> np.ndarray:
     반환 : (..., 3) tip world xyz (m)
     """
     q = np.atleast_2d(np.asarray(q, dtype=np.float64))
-    base = geom.base_xyz
+    base, rb = geom.base_xyz, geom.base_rot
     out = np.empty((len(q), 3))
     for i, (b, s_, k, c) in enumerate(q):
-        rot = _rz(c)
-        p = base + geom.p_cab
+        rot = rb @ _rz(c)
+        p = base + rb @ geom.p_cab
         p = p + rot @ geom.p_boom
         rot = rot @ _ry(b)
         p = p + rot @ geom.p_stick
@@ -128,9 +144,8 @@ def arm_joint_positions(q: np.ndarray, geom: ArmGeometry = GEOM_V1) -> np.ndarra
     """
     q = np.asarray(q, dtype=np.float64).ravel()
     b, s_, k, c = q
-    base = geom.base_xyz
-    rot = _rz(c)
-    j0 = base + geom.p_cab
+    rot = geom.base_rot @ _rz(c)
+    j0 = geom.cab_origin
     j1 = j0 + rot @ geom.p_boom
     rot = rot @ _ry(b)
     j2 = j1 + rot @ geom.p_stick
@@ -141,19 +156,33 @@ def arm_joint_positions(q: np.ndarray, geom: ArmGeometry = GEOM_V1) -> np.ndarra
     return np.array([j0, j1, j2, j3, j4])
 
 
-def bucket_pitch(q: np.ndarray) -> np.ndarray:
+def arm_plane_tilt(cab: float, geom: ArmGeometry = GEOM_V1) -> float:
+    """팔 평면(cab 이 정한 수직면)이 base 와 함께 앞으로 숙은 각 (rad, + = 앞이 내려감 = 관절 피치와 같은 부호).
+
+    수평 base 면 0. base 가 기울면 cab 전방축 x_c = R_base·Rz(cab)·x̂ 의 수평 아래 각이다. base 의 옆 기울기
+    (팔 평면 축 둘레 roll)는 피치를 바꾸지 않으므로 무시한다.
+    """
+    xc = geom.base_rot @ _rz(float(cab))[:, 0]
+    return float(np.arctan2(-xc[2], np.hypot(xc[0], xc[1])))
+
+
+def bucket_pitch(q: np.ndarray, geom: ArmGeometry | None = None) -> np.ndarray:
     """버킷의 절대 피치각 (rad). y축 회전이 셋 다 같은 축이라 단순 합.
 
     수평 기준 부호는 URDF 와 동일. 굴착 자세 판정에 쓴다.
+    geom 을 주면 기운 base 의 팔 평면 숙임(arm_plane_tilt)을 더해 **수평 기준**으로 낸다. 안 주면 base 기준.
     """
     q = np.atleast_2d(np.asarray(q, dtype=np.float64))
-    return q[:, 0] + q[:, 1] + q[:, 2]
+    rel = q[:, 0] + q[:, 1] + q[:, 2]
+    if geom is None:
+        return rel
+    return rel + np.array([arm_plane_tilt(c, geom) for c in q[:, 3]])
 
 
 def cyl_to_world(r: float, theta: float, z: float,
                  geom: ArmGeometry = GEOM_V1) -> np.ndarray:
     """원통좌표 (r, θ, z) → world xyz. tip_cylindrical 의 역. 반경 재타겟에 쓴다."""
-    axis = geom.base_xyz[:2] + geom.p_cab[:2]
+    axis = geom.cab_origin[:2]
     return np.array([axis[0] + r * np.cos(theta), axis[1] + r * np.sin(theta), float(z)])
 
 
@@ -164,7 +193,7 @@ def tip_cylindrical(q: np.ndarray, geom: ArmGeometry = GEOM_V1) -> np.ndarray:
     직교좌표보다 이 표현이 동작을 훨씬 잘 드러낸다.
     """
     p = forward(q, geom)
-    axis_xy = geom.base_xyz[:2] + geom.p_cab[:2]
+    axis_xy = geom.cab_origin[:2]
     dx, dy = p[:, 0] - axis_xy[0], p[:, 1] - axis_xy[1]
     return np.stack([np.hypot(dx, dy), np.arctan2(dy, dx), p[:, 2]], axis=1)
 
@@ -186,15 +215,16 @@ def inverse(
     cab 은 방위에서 해석적으로 정하고, 나머지 3관절을 수치로 푼다.
     반환: (q(4,), 잔차 norm)
 
-    target_pitch 를 주면 4번째 오차항으로 함께 최소화한다(가중 0.3 rad^-1).
+    target_pitch 를 주면 4번째 오차항으로 함께 최소화한다(가중 0.3 rad^-1). 피치는 **수평 기준**
+    (bucket_pitch(q, geom)) — 기운 base 에서도 버킷의 월드 자세를 맞춘다. 수평 base 면 관절 합과 같다.
     해가 없으면 도달 가능한 최근접점으로 수렴한다 — 잔차를 보고 판단할 것.
     """
     target_xyz = np.asarray(target_xyz, dtype=np.float64).reshape(3)
 
-    # cab 초기값: tip 방위. 팔에 측방 오프셋(p_boom.y = -0.138 m)이 있어
+    # cab 초기값: tip 방위(base 프레임 — cab 관절각은 base 기준이다). 팔에 측방 오프셋(p_boom.y = -0.138 m)이 있어
     # 이 값은 정확한 해가 아니다 — 아래 반복에서 cab 도 함께 푼다.
-    axis = geom.base_xyz + geom.p_cab
-    cab0 = float(np.arctan2(target_xyz[1] - axis[1], target_xyz[0] - axis[0]))
+    d = geom.base_rot.T @ (target_xyz - geom.cab_origin)
+    cab0 = float(np.arctan2(d[1], d[0]))
 
     q = np.array([0.0, 0.0, 0.5, cab0]) if q0 is None else np.asarray(q0, float).copy()
     if q0 is None:
@@ -204,7 +234,7 @@ def inverse(
         e = forward(qq, geom)[0] - target_xyz
         if target_pitch is None:
             return e
-        return np.append(e, 0.3 * (bucket_pitch(qq)[0] - target_pitch))
+        return np.append(e, 0.3 * (bucket_pitch(qq, geom)[0] - target_pitch))
 
     m = 3 if target_pitch is None else 4
     for _ in range(iters):
