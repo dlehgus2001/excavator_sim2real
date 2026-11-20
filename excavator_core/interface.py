@@ -991,3 +991,61 @@ TELEOP_TARGET_LEAD_RAD: float = 0.03
 #   토크 ±200 kN·m. 놓을 때 목표를 실측으로 점프시키면 MPM 버킷이 한 step 에 4 m/s 로 움직여 흙을 튀겼다(11-01).
 #   실기 조이스틱→실린더 응답은 [TODO] (PC-490 로그로 확정).
 TELEOP_VALVE_TAU_S: float = 0.1
+# ─────────────────────────────────────────────────────────────────────
+#  실기 모형 흙 — 높이맵 + 경험식 (절토·터파기 씬, 11-20, core soil_height · sim_isaac/teleop_real.py --site)
+#
+#  흙 = 1 cm 격자 높이맵을 메시로 덮은 것(입자·MPM 아님). 반영하는 경험식은 셋뿐이다:
+#    ① 절삭 저항 = McKyes(1985) 의 2 차원 쐐기식(기본 굴삭 방정식, FEE) F = w(γd²N_γ + c·d·N_c + q·d·N_q), 파괴면 각 β 는
+#       F 를 최소로 하는 값. 매끈한 연직 벽(ρ 90°, δ 0)이면 Rankine 수동토압과 같다(테스트).
+#    ② 안식각: 이웃 셀과의 경사가 tan(안식각)을 넘으면 넘친 흙이 흘러내린다(열 침식식 완화).
+#    ③ 토량환산계수 L(흐트러진 / 자연 상태 부피): 원지반을 깎으면 L 배로 부푼다. 한 번 흐트러진 흙은 다시 안 부푼다.
+#  흙은 버킷에만 힘을 준다(붐·암·차체는 흙을 지나간다). 굴착기는 단단한 바닥(PhysX 상자)에 선다 — 흙 메시는 보기·
+#  깎기용이고, 충돌은 '파낼 수 없는 바닥'만 맡는다. 흙은 실제 크기 흙이다(모형을 실제 흙에서 쓰니 축척하지 않는다).
+# ─────────────────────────────────────────────────────────────────────
+REAL_SOIL_RES_M: float = 0.01                       # [SIM] 높이맵 셀 (버킷 폭 12 cm = 12 칸)
+REAL_SOIL_EXTENT_M = ((-0.6, 1.6), (-0.9, 0.9))     # [SIM] 높이맵 범위 world (x, y). 밖은 평평한 지면 그림만
+# 흙 프리셋 — 밀도·점착력은 MPM 흙과 같은 값(이름도 같다: dry · default · moist), 내부마찰각 MPM_FRICTION_DEG.
+#   안식각 [SPEC 문헌]: 건조 모래 30~35°, 축축한 모래 40~45°(겉보기 점착력이 경사를 세운다). 중간은 그 사이.
+#   토량환산계수 L [SPEC 표준품셈 토량환산계수]: 모래 1.10~1.20, 보통 흙 1.20~1.30.
+#   흙–강판 마찰각 δ = atan(MPM_BUCKET_FRICTION) = 25°.
+REAL_SOIL_MATERIALS: dict[str, dict] = {
+    "dry": dict(density=MPM_DRY_DENSITY, cohesion_pa=0.0, friction_deg=MPM_FRICTION_DEG, repose_deg=33.0, swell=1.12),
+    "default": dict(density=MPM_DENSITY, cohesion_pa=MPM_COHESION_PA, friction_deg=MPM_FRICTION_DEG, repose_deg=38.0,
+                    swell=1.15),
+    "moist": dict(density=MPM_MOIST_DENSITY, cohesion_pa=MPM_MOIST_COHESION_PA, friction_deg=MPM_FRICTION_DEG,
+                  repose_deg=45.0, swell=1.20),
+}
+REAL_SOIL_WALL_FRICTION_DEG: float = float(np.degrees(np.arctan(MPM_BUCKET_FRICTION)))   # [TODO] 흙–강판 δ
+REAL_SOIL_RAKE_CLIP_DEG = (30.0, 110.0)             # [SIM] 날 경사각 ρ 범위 (0° 쪽 = 판으로 미끄러지기 → 쐐기식이 cot ρ 로 커진다,
+                                                    #   110° 넘으면 쐐기 없음). 버킷 날의 굴착 경사는 보통 30~60°
+REAL_SOIL_NORMAL_RATIO: float = 0.2                 # [SPEC 문헌] 굴착 저항 법선/접선 ψ (Fedorov·Zelenin 0.1~0.45), 흙 밖으로
+REAL_SOIL_MAX_DEPTH_M: float = 0.15                 # [SIM] 쐐기식에 넣는 절삭 깊이 상한 (버킷 깊이 ≈ 0.12 m)
+REAL_SOIL_RING_M: float = 0.03                      # [SIM] 절삭 깊이 기준면 = 버킷 앞·뒤(팔 방향) 이만큼 안의 흙 높이
+REAL_SOIL_PUSH_R_M: float = 0.06                    # [SIM] 밀린 흙(등으로 밀기·넘침)을 쌓는 버킷 둘레 고리 폭 (옆 포함, 가까울수록 많이)
+REAL_SOIL_AHEAD_WEIGHT: float = 5.0                 # [SIM] 기준면 평균에서 움직이는 쪽(앞) 무게 = 1 + 이 값 × 그 쪽 성분
+REAL_SOIL_SPEED_EPS_M_S: float = 0.01               # [SIM] 저항 = FEE × v / (v + ε) — 멈추면 저항이 사라진다(정지 마찰 없음)
+REAL_SOIL_FORCE_ALPHA: float = 0.3                  # [SIM] 버킷에 거는 힘 저역통과 (물리 step 당)
+REAL_SOIL_SEPARATE_V_M_S: float = 0.01              # [SIM] 소산 조건: 작용점이 흙에서 떨어지는 속도가 이 이상이면 그 쪽 힘 성분 0
+                                                    #   (흙은 밀어내지 않는다 — 양의 일 금지), 아래는 비례
+REAL_SOIL_CONTACT_TOL_M: float = 0.005              # [SIM] 버킷 아랫면 − 그 밑 흙 ≤ 이 값이면 접촉 (저항 그대로)
+REAL_SOIL_CONTACT_BAND_M: float = 0.010             # [SIM] 틈이 tol 에서 tol + 이 값까지 늘면 저항이 0 으로 준다 (켜고 끄기 대신)
+REAL_SOIL_LATERAL_MIN: float = 0.2                  # [SIM] 옆판 저항은 날끝 명령 속도의 옆 성분이 이 비율 넘을 때만 (선회 명령)
+REAL_SOIL_PASSIVE_V_M_S: float = 0.02               # [SIM] 레버가 안 미는데 접촉한 버킷이 이 속도 넘게 내려가면 실측 속도로 받친다
+REAL_SOIL_MOUTH_IN_COS: float = 0.1                 # [SIM] 입 방향 · 움직임 방향 > 이 값이면 깎인 흙이 버킷에 든다, 아니면 앞으로 밀린다
+REAL_SOIL_HOLD_DEG = (50.0, 140.0)                  # [SIM] 입 법선이 위에서 이 각 이하면 가득 담고, 이 각에서 다 쏟는다(사이는 직선)
+REAL_SOIL_SPILL_RATE: float = 3.0                   # [SIM] 담을 수 있는 양을 넘으면 초당 버킷 용량 × 이 비율로 쏟는다
+REAL_SOIL_SPILL_R_M: float = 0.05                   # [SIM] 쏟은 흙이 떨어지는 원 반경 (입술 아래, 가운데가 많이)
+REAL_SOIL_SPILL_MAX_RISE_M: float = 0.010           # [SIM] 쏟을 때 한 칸이 한 step 에 솟는 상한 (넘는 양은 버킷에 남아 다음 step 에).
+                                                    #   반경 5 cm 원뿔이면 한 step 26 mL = 가득 찬 버킷을 ≈ 1 s 에 쏟는다 (4 mm 면 2.5 s 넘게 걸렸다)
+REAL_SOIL_RELAX_ITERS: int = 4                      # [SIM] 물리 step 당 안식각 완화 반복 (한 번에 넘친 경사의 절반을 옮긴다).
+                                                    #   1 이면 가득 찬 버킷이 미는 흙이 1~2 cm 폭 날개로 섰다(11-20 GUI)
+# 절토(cut) 씬: 굴착기 앞에 흙 더미. 굴착기는 원지반(z = 0, 단단 — 더 못 판다) 위. 더미는 모든 프리셋 안식각보다 낮은
+#   32° 로 쌓아 처음부터 안정. 발치 0.40 m = 궤도 앞끝(0.23 m)에서 17 cm 앞, 마루 0.72 m 는 높이 0.20 m 에서 날끝 도달
+#   거리(0.87 m) 안. 위는 둥근 직사각형(반경 = 반폭).
+REAL_CUT_SITE: dict = dict(toe_x=0.40, height=0.20, slope_deg=32.0, top_len=0.25, top_half_width=0.20)
+# 터파기(trench) 씬: 평지(z = 0) 를 depth 까지 팔 수 있다(그 아래는 단단한 바닥). 굴착기 밑 pad 는 단단(못 판다).
+#   목표 = 폭 0.16 m(버킷 12 cm + 여유) × 길이 0.37 m × 깊이 0.20 m 를 팔 평면 위에. 날끝 도달: z −0.20 에서 x 0.06~0.78 m.
+REAL_TRENCH_SITE: dict = dict(depth=0.20, target_x=(0.33, 0.70), target_half_width=0.08,
+                              pad_x=(-0.30, 0.27), pad_half_width=0.17)
+REAL_SOIL_COLOR = (0.47, 0.36, 0.25)                # [보기] 흙 (흐트러진 흙은 조금 밝게)
+REAL_SOIL_LOOSE_COLOR = (0.60, 0.48, 0.35)

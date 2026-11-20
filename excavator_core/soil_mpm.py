@@ -189,6 +189,7 @@ class TeleopValves:
         self.stalled = np.zeros(self.target.shape, bool)
         self.unwind = np.zeros_like(self.target)    # 레버를 놓을 때 남은 앞섬 — τ 로 풀어 준다
         self.lever = np.zeros_like(self.target)
+        self.intent = np.zeros_like(self.target)
         return self.target.copy()
 
     def _open_rate(self, lever, q) -> np.ndarray:
@@ -202,6 +203,7 @@ class TeleopValves:
         q = np.asarray(q_measured, float)
         tau = np.zeros_like(q) if tau_soil is None else np.asarray(tau_soil, float)
         v = self._open_rate(lever, q)
+        self.intent = v.copy()                       # 흙 반력으로 줄이기 전 레버가 여는 관절 속도 (흙 저항 방향용 — soil_height)
         against = v * tau < 0
         v[against] *= np.sqrt(np.clip(1 - np.abs(tau[against]) / self.stall_torque[against], 0., 1.))   # 오리피스 유량 ∝ √ΔP
         self.stalled = against & (np.abs(tau) >= self.stall_torque)

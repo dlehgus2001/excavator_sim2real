@@ -186,9 +186,19 @@ $env:PYTHONIOENCODING = "utf-8"                              # 콘솔 한글 깨
 ```powershell
 <ISAAC>\python.bat sim_isaac\teleop_real.py                 # 궤도로 땅에 서서 키보드 조종 (GUI)
 <ISAAC>\python.bat sim_isaac\teleop_real.py --stance pinned # 하부 고정
-<ISAAC>\python.bat sim_isaac\teleop_real.py --view side     # 시작 카메라: iso(기본)·side·cab·rear·front·bucket
+<ISAAC>\python.bat sim_isaac\teleop_real.py --view side     # 시작 카메라: iso(기본)·side·cab·rear·front·bucket·work
+<ISAAC>\python.bat sim_isaac\teleop_real.py --site cut      # 절토: 흙 위에 서서 앞 흙 더미(높이 20 cm)를 깎는다
+<ISAAC>\python.bat sim_isaac\teleop_real.py --site trench   # 터파기: 평지를 20 cm 까지 판다 (노란 선 = 목표)
+<ISAAC>\python.bat sim_isaac\teleop_real.py --site trench --material dry   # 흙: dry · default(기본) · moist
 <ISAAC>\python.bat sim_isaac\view_urdf.py                   # 모델만 보기 (관절이 사인파로 움직임, --still = 정지)
 ```
+`--site` 흙은 1 cm 높이맵을 메시로 덮은 간단한 흙이다(MPM 아님): 버킷이 지나간 자리를 깎아 담고(용량 ≈ 1.5 L),
+절삭 저항은 McKyes 쐐기식, 흐트러진 흙은 안식각(건조 33 · 중간 38 · 축축 45°)으로 흘러내리고, 원지반 벽은 자립고
+(4c/γ·tan(45°+φ/2), 중간 흙 0.64 m) 보다 낮으면 선다(건조 모래는 무너진다). 깊게 파면 흙 토크로 밸브가 느려지고 멈춘다.
+| 키 (`--site`) | 동작 |
+|---|---|
+| R | 흙 처음대로 |
+| 1 / 2 / 3 | 흙 재료 건조 / 중간 / 축축 (지형은 그대로) |
 | 키 | 동작 |
 |---|---|
 | Q / E | 붐 내림 / 올림 |

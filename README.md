@@ -18,6 +18,7 @@ The brick, soil (MPM), LiDAR and Isaac Lab scenes still run on the earlier **ful
 | Capability | What you get | Entry point |
 |---|---|---|
 | **Real scaled machine (default)** | Tracks standing on the ground (lift/tilt/slide reported), self-collision stops, PC490LC-11 look and real-time pacing. Valve response follows the **hydraulic model measured on the Jetson** (`excavator_core/hydraulics.py`): delay, first-order lag, deadzone, per-direction gain, the bucket's encoder-space link ratio, and boom+stick flow sharing. Swing is locked as on the real machine. The bucket limits (−32…119°) and joint speed limits are measured. Boom/stick limits and torques are still estimates from the old sim. | `sim_isaac/teleop_real.py` |
+| **Earthwork sites on simple soil (real machine)** | `--site cut`: the machine stands on soil with a 20 cm pile in front to cut. `--site trench`: flat ground you can dig down to 20 cm, target outlined. The soil is a 1 cm height map drawn as a mesh, not particles: the bucket carves it and carries up to ≈ 1.5 L, cutting resistance follows the McKyes wedge equation (equals Rankine passive pressure for a smooth vertical wall), loose soil slumps to its angle of repose, undisturbed walls stand below the cohesive stand-up height, and cut soil bulks by the swell factor. The soil torque slows the hydraulic valves, so deep cuts stall. | `sim_isaac/teleop_real.py --site`, `excavator_core/soil_height.py` |
 | **Brick (boulder) interaction** | Keyboard teleop: scoop from a brick pile → swing → dump into a fenced drop zone. Episodes are saved as demonstrations. Brick size/mass/friction distributions are configurable. | `sim_isaac/collect_boulder_demo.py` |
 | **3D LiDAR pile detection** | Simulated Ouster OS1 128-channel RTX LiDAR on a fixed tripod facing the machine (or cab-mounted). Self-filtering of the machine, an accumulated height map, and pile detection compared against ground truth. | `collect_boulder_demo.py --lidar` |
 | **Joint-angle sensing** | Joint angles read from the simulator into a hardware-style sensor contract (`JointState`). Kept at an *emulation* level on purpose — model your own encoder on top. | `excavator_core/sensors.py`, `sim_isaac/sim_sensors.py` |
@@ -59,6 +60,8 @@ python tools\analyze_demo.py              # expect: FK residual mean 2.71e-06 m
 $env:PYTHONIOENCODING = "utf-8"           # avoid garbled Korean console output
 <ISAAC>\python.bat sim_isaac\teleop_real.py
 <ISAAC>\python.bat sim_isaac\teleop_real.py --stance pinned --view side   # base pinned, side camera
+<ISAAC>\python.bat sim_isaac\teleop_real.py --site cut       # cut: soil pile (20 cm) in front of the machine
+<ISAAC>\python.bat sim_isaac\teleop_real.py --site trench    # trench: dig flat ground down to 20 cm (yellow outline)
 
 # 3b. Full-scale sim checks
 <ISAAC>\python.bat sim_isaac\probe_excavator.py
@@ -81,7 +84,8 @@ Expected values for each step are listed in `SETUP.md` (Steps 5–7-L, default m
 
 Click the viewport once so the Isaac window has keyboard focus. Both scripts share the arm keys. In
 `teleop_real.py`, `B` resets the pose and base and `P` saves a screenshot to `runs/teleop_real/`. `R` / `X` / `L` and
-the brick-pile reset below apply only to `collect_boulder_demo.py`. `teleop_real.py` keeps sim time equal to
+the brick-pile reset below apply only to `collect_boulder_demo.py`. With `--site cut|trench` (earthwork sites on simple
+height-map soil), `R` resets the soil and `1` / `2` / `3` switch the soil to dry / default / moist. `teleop_real.py` keeps sim time equal to
 wall time by default. It skips rendering frames when the GPU cannot keep up; `--no-realtime` turns this off.
 
 | Key | Action |
