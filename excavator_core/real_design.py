@@ -708,6 +708,10 @@ def _linkage_consts():
     return pin, S, E_b, a, b, side
 
 
+H_WEB_T = 0.80          # H 링크 가로 웹의 위치 (E→J 의 비율). 링크를 실측 보정식에 맞춘 뒤(11-19) 가운데(0.55)면 버킷 −18° 에서
+                        # 암 끝을 지났다 → J 쪽으로. 실측 범위 전체에서 암과 ≥ 1.5 cm (test_design_clearances_from_review)
+
+
 def linkage_stick_2d(q_bucket):
     """버킷 관절각 → 암 좌표 (x, z) 의 (가이드 축 S, H 핀 E, 만나는 핀 J). 4 절이 안 닫히면 가장 가까운 자세로."""
     pin, S, E_b, a, b, side = _linkage_consts()

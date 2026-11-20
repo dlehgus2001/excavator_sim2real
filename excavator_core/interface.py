@@ -446,10 +446,14 @@ REAL_DESIGN_GEOM: dict = {
     "idler_r": 0.041, "sprocket_r": (0.0415, 0.0345), "final_drive_r": 0.028, "lower_roller_r": 0.0115,
     "carrier_roller_r": 0.010, "rail": (0.004, 0.004), "rail_dy": 0.010, "upper_sag": 0.0025,
 }
-# [보기용 추정] 버킷 링크 장치 (암 좌표 가이드 링크 축 · 버킷 좌표 H 링크 핀). 버킷 실린더 로드 = 두 링크가 만나는 핀(4절 링크).
+# 버킷 링크 장치 (암 좌표 가이드 링크 축 · 버킷 좌표 H 링크 핀). 버킷 실린더 로드 = 두 링크가 만나는 핀(4절 링크).
 #   위치는 버킷 관절각 rest_bucket_q 일 때 암 좌표 (x, z) 로 잡고, 두 링크 길이는 그 자세에서 정한다.
-REAL_BUCKET_LINKAGE = dict(guide_pivot_stick=(0.205, 0.022), h_pin_rest_stick=(0.247, 0.032),
-                           joint_rest_stick=(0.214, 0.060), rest_bucket_q=0.9)
+#   [FIT 실측 11-19] Jetson 버킷 엔코더 보정식(REAL_HYD["bucket"]["calib_poly"])에 맞춘 치수 — 가정: 엔코더 = 가이드 링크가
+#   암에 대해 도는 각(부호·영점도 같이 맞춤). tools/fit_bucket_linkage.py, 엔코더 RMS 0.53°, 가이드 4.5 · H 링크 6.5 cm,
+#   실측 범위 −32 ~ 119° 전체에서 닫힌다. 처음 사진 추정(가이드 축 (0.205, 0.022) 등)은 링크비 ≈ 1.05(실측 1.8~6)였고
+#   −22° 근처에서 링크가 뒤집혔다. ⚠️ 줄자로 핀 위치를 재면 이 FIT 대신 쓴다 [TODO].
+REAL_BUCKET_LINKAGE = dict(guide_pivot_stick=(0.1821, 0.0010), h_pin_rest_stick=(0.2219, -0.0090),
+                           joint_rest_stick=(0.1864, 0.0455), rest_bucket_q=0.9)
 REAL_TRACK_LENGTH_M: float = 5.385 / 14.5           # [SPEC] K
 REAL_TRACK_CENTER_X_M: float = 0.045                # [REAL 영상] 궤도 앞뒤 중심 (선회축 5.3 cm 기준)
 REAL_TRACK_HEIGHT_M: float = 0.095                  # [REAL 영상] 궤도 높이 (사양서에 없다)
@@ -487,9 +491,43 @@ REAL_TIME_SCALE: float = float(np.sqrt(REAL_SHAPE_SCALE))
 #          넣으면 릴레이처럼 흔들렸다, 11-10 실측. 예전 시뮬도 실기 ≈ 40 의 5 배인 200 kN·m)
 REAL_JOINT_MAX_TORQUE: dict[str, float] = {k: v * REAL_TORQUE_SCALE for k, v in {
     "boom": 1.50e6 * 0.9, "stick": 214e3 * (3.41 + 2.39), "bucket": 275e3 * 2.39, "cab": 5 * 131.6e3}.items()}
-#  속도 한계 = 예전 시뮬의 관절별 값 그대로 [추정] (끝에서 끝까지 2~3 s). [TODO] 레버를 끝까지 밀고 시간 재기.
-#    Froude 축척이면 ×√14.5 = 3.8 배 빨라야 하지만 RC 모형의 유압은 원본을 닮게 줄인 것이 아니다.
-REAL_JOINT_MAX_VELOCITY: dict[str, float] = dict(JOINT_MAX_VELOCITY)
+#  속도 한계 [REAL] = Jetson 실측 최대 (99.5 % 분위, 공중 동작, 워크스테이션 인계 11-19): 붐 24 · 암 28 · 버킷 78 °/s.
+#    버킷은 링크 기구 때문에 각도에 따라 크게 변한다(아래 REAL_HYD). 선회는 실기 운용에서 안 쓴다 → 예전 시뮬 값 그대로 [추정].
+#    (예전 추정 0.6 / 1.0 / 1.4 rad/s 보다 붐·암이 느리다.)
+REAL_JOINT_MAX_VELOCITY: dict[str, float] = {"boom": 0.42, "stick": 0.49, "bucket": 1.37, "cab": JOINT_MAX_VELOCITY["cab"]}
+
+# ── 실기 유압 응답 모델 [REAL] (Jetson 시스템 식별 2026-11-19, data/sysid_pumpfixed_20261119_131422, 공중 동작) ─────────────
+#  기준 운용 조건 (시뮬도 이렇게 가정): 송신기 FlySky PL18EV Lite 설정 고정, 펌프 채널 0.0 고정(믹스 없음), **선회 안 씀**.
+#  명령 u = 송신기 HID 정규화값(±1 = ±100%). 스틱을 끝까지 밀어도 ≈ ±0.55~0.60 → 행동 범위 REAL_VALVE_U_RANGE.
+#  부호 + = 붐 내림 / 암 접기 / 버킷 접기 (URDF 관절 + 와 같다). 붐 u 는 송신기 중립 오프셋 +0.082 를 뺀 값.
+#  모형: v = 1차지연_τ( f(u(t − delay)) ),  f(u) = k⁺(u − d⁺) (u > d⁺) · k⁻(u + d⁻) (u < −d⁻) · 0.
+#    붐·암 v = 관절 °/s.  버킷 v = **엔코더(링크) °/s** — 관절 공간 상수 이득은 R² 0.46 으로 안 맞았다. 관절각 q = calib_poly(x)
+#    (x = 엔코더 deg, np.polyval 내림차순, 유효 x −4 ~ 40°), 관절 속도 = dq/dx · v_enc. 유효 범위 밖은 끝의 dq/dx 로 잡는다.
+#  붐 + 암 동시 조작: 암 속도 × 0.82 (유량 분배), 붐 × 0.98. 지연엔 송신기 USB → 무선 → 수신기 → 밸브가 다 들어 있다
+#    (자율 조작 경로가 생기면 다시 잴 것). 흙 부하에서의 속도 저하는 흙상자 뒤 [TODO].
+REAL_HYD: dict = {
+    "boom":   dict(delay_s=0.040, tau_s=0.023, k_pos=51.0, d_pos=0.211, k_neg=39.9, d_neg=0.039, r2=0.96),
+    "stick":  dict(delay_s=0.035, tau_s=0.010, k_pos=57.2, d_pos=0.175, k_neg=50.1, d_neg=0.092, r2=0.95),
+    "bucket": dict(delay_s=0.0, tau_s=0.073, k_pos=111.4, d_pos=0.168, k_neg=71.7, d_neg=0.130, r2=0.93,
+                   space="encoder_deg", enc_valid_deg=(-4.0, 40.0), calib_wrap_center_deg=20.287,
+                   calib_poly=(2.01364503e-06, -0.000255102955, 0.0118298654, -0.241942054, 3.88703805, 11.6753994)),
+}
+REAL_HYD_COUPLING: dict[str, float] = {"boom_with_stick": 0.98, "stick_with_boom": 0.82}
+REAL_BOOM_U_NEUTRAL_OFFSET: float = 0.082          # [REAL] 원시 붐 명령의 중립 — REAL_HYD 의 u 는 이걸 뺀 값
+REAL_VALVE_U_RANGE: dict[str, tuple[float, float]] = {   # [REAL] 행동 클리핑 (붐은 오프셋 뺀 값 기준)
+    "boom": (-0.60, 0.55), "stick": (-0.60, 0.60), "bucket": (-0.60, 0.60)}
+REAL_SWING_USED: bool = False                       # [REAL] 실기 운용에서 선회 안 씀 → cab 관절 고정
+REAL_CMD_HZ: float = 100.0                          # [REAL] 실기 밸브 명령 주기
+REAL_JOINT_SENSE_HZ: float = 200.0                  # [REAL] 실기 관절각 주기 (정책은 10~20 Hz 로 내고 사이는 유지 권장)
+#  도메인 랜덤화 권장 범위 [REAL 인계 11-19] — 실기 모형용 학습 환경(아직 없음)을 만들 때 쓴다.
+REAL_DR: dict = {
+    "delay_s": {"boom": (0.030, 0.050), "stick": (0.030, 0.050), "bucket": (0.0, 0.020)},
+    "deadzone_abs": 0.03,                           # d⁺·d⁻ ± (방향별 차이·측정 산포)
+    "gain_frac": 0.10,                              # k⁺·k⁻ ± 10 % (자세·하중)
+    "obs_bias_deg": {"boom": 0.5, "stick": 1.5, "bucket": 2.0, "bucket_near_end": 4.0},   # 고정 편향 (보정 RMSE)
+    "obs_noise_std_deg": 0.1,                       # 정지 상태 측정
+    "bucket_full_curl_bias_deg": 10.0,              # 끝까지 접힘 근처 관측 편향 최대 (센서 고정부 유격, 수리 전까지)
+}
 #  드라이브 게인 [SIM] — 예전 시뮬처럼 **토크 한계에서의 처짐(τ_max / 강성)이 같게**: 강성 = 예전 강성 × (실기 붐 토크 한계 /
 #    예전 붐 토크 한계) → 1.9e3 N·m/rad. 감쇠는 감쇠/강성 시간 상수(예전 1.6 ms)를 시간 축척 √s 로 → 0.8 N·m·s/rad.
 #    처음엔 예전 강성을 그대로 s⁴ 축척(430)했는데, 예전 시뮬은 14 t 기계·실기는 49 t 기계를 줄인 것이라 상대적으로 물러
@@ -518,12 +556,23 @@ REAL_JOINT_LIMITS_SIM: dict[str, tuple[float, float]] = {
 #    귀 반경 REAL_BUCKET_EAR_R_M 안 제외). 붐 위·아래, 암 펴기, 버킷 말기는 위 한계 안에서 닿지 않았다.
 REAL_CONTACT_ANGLE_DEG: dict[str, tuple[float | None, float | None]] = {
     "stick": (None, 151.0),       # 암을 접으면 붐 몸통 밑면에 닿는다
-    "bucket": (-16.0, None),      # 버킷을 펴면 등판 윗날이 암 앞면에 닿는다
+    "bucket": (-34.5, None),      # 버킷을 펴면 힌지 뒤 등판이 암 끝 윗면에 닿는다 (귀 반경 아래 값으로)
 }
 REAL_CONTACT_MARGIN_DEG: float = 1.0
-REAL_BUCKET_EAR_R_M: float = 0.028    # [추정] 버킷 힌지 보스·귀 반경 — 이 안은 귀가 암을 양옆에서 감싼다
+#  [FIT 실측 11-19] 버킷 힌지 브래킷(귀)이 암을 양옆에서 감싸는 반경 — 이 안의 버킷 등판은 암과 겹쳐도 닿은 것으로 보지 않는다.
+#    처음 추정 0.028 이면 −16° 에서 닿았는데 실기는 −32° 까지 펴진다(아래 REAL_JOINT_LIMITS_MEASURED) → 간섭 스캔이 −34.5° 에서
+#    처음 닿는 0.039 (PC490 버킷 브래킷 ≈ 0.6 m ÷ 14.5 = 0.041 과 비슷).
+REAL_BUCKET_EAR_R_M: float = 0.039
+#  [REAL] Jetson 실측 관절 범위 (워크스테이션 인계 11-19, 사람이 조작한 기록의 최소·최대 — 기계 한계보다 약간 안쪽일 수 있다).
+#    버킷 −32 ~ 119° = 카메라 직접 측정, 119° 는 기계적 끝 → **한계로 쓴다**. 붐 −61 ~ 41° · 암 65 ~ 153° 는 보정 범위(붐
+#    −42 ~ −9°, 암 82 ~ 133°) 밖을 외삽한 값이라 신뢰도가 낮다(암 마커가 유압 밸브에 가려졌다) → 참고만, 재보정 뒤 한계로 [TODO].
+REAL_JOINT_LIMITS_MEASURED: dict[str, tuple[float, float]] = {"bucket": (np.radians(-32.0), np.radians(119.0))}
+REAL_JOINT_RANGE_OBSERVED_LOWCONF: dict[str, tuple[float, float]] = {
+    "boom": (np.radians(-61.0), np.radians(41.0)), "stick": (np.radians(65.0), np.radians(153.0))}
+#  관절 한계 = 실측이 있는 관절은 실측, 없는 관절은 예전 시뮬 기반 ∩ 간섭 (이웃 링크 닿는 각 − 1°).
 REAL_JOINT_LIMITS: dict[str, tuple[float, float]] = {
-    n: (max(lo, np.radians(REAL_CONTACT_ANGLE_DEG[n][0] + REAL_CONTACT_MARGIN_DEG))
+    n: REAL_JOINT_LIMITS_MEASURED[n] if n in REAL_JOINT_LIMITS_MEASURED else
+       (max(lo, np.radians(REAL_CONTACT_ANGLE_DEG[n][0] + REAL_CONTACT_MARGIN_DEG))
         if n in REAL_CONTACT_ANGLE_DEG and REAL_CONTACT_ANGLE_DEG[n][0] is not None else lo,
         min(hi, np.radians(REAL_CONTACT_ANGLE_DEG[n][1] - REAL_CONTACT_MARGIN_DEG))
         if n in REAL_CONTACT_ANGLE_DEG and REAL_CONTACT_ANGLE_DEG[n][1] is not None else hi)

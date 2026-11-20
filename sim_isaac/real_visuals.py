@@ -163,7 +163,8 @@ class HydCylinders:
         uu = (J - E) / max(np.linalg.norm(J - E), 1e-9)
         ul = Rs.T @ uu
         n_w = Rs @ np.array([-ul[2], 0.0, ul[0]])
-        m = E + 0.55 * (J - E)
+        from excavator_core.real_design import H_WEB_T
+        m = E + H_WEB_T * (J - E)
         mw = m - 0.010 * n_w
         self.web.place(mw - ys * 0.029, ys, 0.058, side=uu)
         for k, sgn in enumerate((1.0, -1.0)):

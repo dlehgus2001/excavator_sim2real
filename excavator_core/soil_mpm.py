@@ -191,13 +191,17 @@ class TeleopValves:
         self.lever = np.zeros_like(self.target)
         return self.target.copy()
 
+    def _open_rate(self, lever, q) -> np.ndarray:
+        """레버 → 스풀이 여는 관절 속도 (rad/s). 실측 유압 모델을 쓰는 하위 클래스가 바꾼다 (hydraulics.MeasuredValves)."""
+        self.spool += self.k * (lever * self.rate_max - self.spool)
+        self.rate += self.k * (self.spool - self.rate)
+        return self.rate.copy()
+
     def step(self, lever, q_measured, tau_soil=None) -> np.ndarray:
         lever = np.asarray(lever, float)
         q = np.asarray(q_measured, float)
         tau = np.zeros_like(q) if tau_soil is None else np.asarray(tau_soil, float)
-        self.spool += self.k * (lever * self.rate_max - self.spool)
-        self.rate += self.k * (self.spool - self.rate)
-        v = self.rate.copy()
+        v = self._open_rate(lever, q)
         against = v * tau < 0
         v[against] *= np.sqrt(np.clip(1 - np.abs(tau[against]) / self.stall_torque[against], 0., 1.))   # 오리피스 유량 ∝ √ΔP
         self.stalled = against & (np.abs(tau) >= self.stall_torque)

@@ -6,15 +6,17 @@ teleop_real.py — **실기 모형(Fumotec PC-490 1:14.5)을 키보드로 조종
     μ = I.BASE_PAD_FRICTION(예전 free base 와 같은 값), 반발 0. 궤도는 하부에 붙어 있다(브레이크 잠근 바퀴와 같다).
     버킷으로 땅을 누르거나 팔을 뻗어 흔들면 차체가 들리고·기울고·밀린다 — 패널·콘솔에 들림(궤도 모서리 간격)·기울기·밀림.
     `--stance pinned` = 하부 고정.
-  - **유압 밸브** (excavator_core.soil_mpm.TeleopValves, 예전 텔레옵과 같은 클래스): 키 → 레버 → 스풀(속도가 0.3 s
-    남짓에 걸쳐 부드럽게) · 목표 앞섬 제한 · 실린더 끝 쿠션 · 릴리프(드라이브가 한계에 닿으면 목표가 물러남) · 키를
-    놓으면 그 자리 유지. 정지 토크 = 실기 토크 한계 × TELEOP_STALL_FRACTION, 강성 = 실기 드라이브 강성.
-    흙이 없어 '흙 반력으로 느려지기'는 일어나지 않는다(땅을 누르면 릴리프가 받는다).
-  - 관절 한계·토크·속도·드라이브 = interface.REAL_* (예전 시뮬 기반, 보정 전).
+  - **유압 밸브 = Jetson 실측 모델** (excavator_core.hydraulics.MeasuredValves, 11-19): 키 → 송신기 스틱 끝까지 민 명령 u
+    (붐 −0.60 ~ +0.55 · 암·버킷 ±0.60) → 지연(붐 40 · 암 35 ms) · 1 차 지연 · 데드존 · 방향별 이득 · 붐+암 동시 조작 시 암
+    × 0.82, 버킷은 엔코더(링크) 공간에서 보정식으로 관절 속도. 그 뒤는 예전 TeleopValves 그대로 — 목표 앞섬 제한 · 실린더
+    끝 쿠션 · 릴리프(드라이브가 한계에 닿으면 목표가 물러남) · 키를 놓으면 그 자리 유지. 정지 토크 = 실기 토크 한계 ×
+    TELEOP_STALL_FRACTION. 흙이 없어 '흙 반력으로 느려지기'는 일어나지 않는다(땅을 누르면 릴리프가 받는다).
+  - **선회 잠금**(실기 운용 조건 — 선회 안 씀). `--swing` 이면 U/O 로 예전 스풀 선회.
+  - 버킷 한계 −32 ~ 119° · 관절 속도 한계 = 실측. 붐·암 한계와 토크·드라이브는 예전 시뮬 기반(보정 전).
 
 조작 (예전 텔레옵과 같은 키)
   Q / E   boom 내림 / 올림           W / S   stick 접기 / 펴기
-  D / A   bucket 말기 / 펴기          U / O   cab 좌 / 우 선회
+  D / A   bucket 말기 / 펴기          U / O   cab 좌 / 우 선회 (--swing 일 때만)
   SPACE   누르는 동안 팔 정지         B   자세·차체 리셋     P   화면 캡처 → runs/teleop_real/
   키가 안 먹으면 뷰포트를 한 번 클릭해 Isaac 창에 포커스를 준다.
 
@@ -57,7 +59,8 @@ def parser():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--stance', choices=('ground', 'pinned'), default='ground')
     p.add_argument('--view', choices=tuple(VIEWS), default='iso', help='시작 카메라: iso · side · cab(운전실 쪽) · rear')
-    p.add_argument('--speed', type=float, default=1.0, help='관절 속도 배율 (BB_RATE_MAX 기준, ≤ 1 권장)')
+    p.add_argument('--swing', action='store_true',
+                   help='선회(U/O) 풀기 — 실기 운용 조건(I.REAL_SWING_USED)은 선회를 안 써 기본 잠금')
     p.add_argument('--keys', default='', help='검증용 가상 키 순서 "이름:초,..."')
     p.add_argument('--max-s', type=float, default=0., help='검증용: sim 이 이 시간을 넘으면 종료 (0 = 무제한)')
     p.add_argument('--out', default=None, help='검증용: summary.json·스크린샷 폴더')
@@ -88,7 +91,7 @@ def make_panel(pending):
             ui.Button('P  화면 캡처', height=28, clicked_fn=lambda: pending.append('P'))
             ui.Label('키를 누르고 있는 동안 관절이 움직인다\n(키가 안 먹으면 뷰포트를 한 번 클릭)\n\n'
                      'Q / E   boom 내림 / 올림\nW / S   stick 접기 / 펴기\nD / A   bucket 말기 / 펴기\n'
-                     'U / O   cab 좌 / 우 선회\nSPACE   누르는 동안 팔 정지', word_wrap=True)
+                     'U / O   cab 좌 / 우 선회 (--swing)\nSPACE   누르는 동안 팔 정지', word_wrap=True)
 
     def update(stats):
         labels['stats'].text = stats
@@ -205,9 +208,10 @@ def run(args, app, report):
         world.step(render=not args.headless)
         cylinders.update(read_links())
     p0 = base_pose()[0] if free else None
-    valves = S.TeleopValves(Q0, rate_max=np.asarray(I.BB_RATE_MAX) * args.speed,
-                            stall_torque=I.TELEOP_STALL_FRACTION * tau_max, lo=lo, hi=hi,
-                            stiffness=I.REAL_DRIVE_STIFFNESS)
+    from excavator_core.hydraulics import MeasuredValves
+    swing = args.swing or I.REAL_SWING_USED
+    valves = MeasuredValves(Q0, swing=swing, stall_torque=I.TELEOP_STALL_FRACTION * tau_max, lo=lo, hi=hi,
+                            stiffness=I.REAL_DRIVE_STIFFNESS)       # 실측 유압 모델 (지연·1차 지연·데드존·방향별 이득)
     pending = []
     keys = Keys(args.keys, pending, args.headless)
     panel = None if args.headless else make_panel(pending)
@@ -249,7 +253,8 @@ def run(args, app, report):
         lever = np.zeros(4)
         if not keys.down('SPACE', t):
             lever = np.array([keys.down('Q', t) - keys.down('E', t), keys.down('W', t) - keys.down('S', t),
-                              keys.down('D', t) - keys.down('A', t), keys.down('U', t) - keys.down('O', t)], float)
+                              keys.down('D', t) - keys.down('A', t),
+                              (keys.down('U', t) - keys.down('O', t)) if swing else 0], float)
         tgt = valves.step(lever, q_now)
         full[arm] = tgt
         robot.apply_action(Action(joint_positions=full.copy()))
@@ -283,13 +288,14 @@ def run(args, app, report):
                 if msg:
                     print('\n  ' + msg, flush=True)
             if args.out:
-                trace.append(dict(t=t, q=q_now.tolist(), tgt=tgt.tolist(), lever=lever.tolist(),
+                trace.append(dict(t=t, q=q_now.tolist(), tgt=tgt.tolist(), lever=lever.tolist(), u=valves.u.tolist(),
                                   effort_frac=(eff / tau_max).tolist(),
                                   **({} if st is None else dict(tilt_deg=st.tilt_deg, pitch_deg=st.pitch_deg,
                                                                 roll_deg=st.roll_deg, clearance_m=st.clearance_m.tolist(),
                                                                 slide_m=slide))))
             if panel:
-                panel[0](f"관절 (rad)  {np.array2string(q_now, precision=2)}\n"
+                panel[0](f"관절 (deg)  {np.array2string(np.degrees(q_now[:3]), precision=1)}\n"
+                         f"밸브 u  {np.array2string(valves.u, precision=2)}  (선회 {'사용' if swing else '잠금'})\n"
                          f"토크/한계  {np.array2string(eff / tau_max, precision=2)}\n"
                          f"릴리프·정지  {'예' if valves.stalled.any() else '-'}\n\n"
                          + ('하부 고정' if st is None else

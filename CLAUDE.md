@@ -27,10 +27,10 @@ demos/            ep_0044.npz = 참조 데모(운동학 기준).
 
 ### 골든 룰
 1. **`excavator_core/` 는 Isaac 계열을 절대 import 하지 않는다.** `test_no_isaac_imports` 가 검사.
-2. **`tests/` 는 Isaac 없이 전부 통과한다.** 현재 기준선 **133 passed, 1 skipped** (2026-11-18 + URDF 내보내기 6 · 실기 URDF 2 · 실기 형상·물리·궤도·간섭·디자인 14. 11-10: + 관절 한계 2 · 작동기 1 · 밸브 관절별 1 · 사이클 진입 5.
+2. **`tests/` 는 Isaac 없이 전부 통과한다.** 현재 기준선 **141 passed, 1 skipped** (2026-11-19 + 실측 유압 모델 8. 11-18 + URDF 내보내기 6 · 실기 URDF 2 · 실기 형상·물리·궤도·간섭·디자인 14. 11-10: + 관절 한계 2 · 작동기 1 · 밸브 관절별 1 · 사이클 진입 5.
    11-03: free base 14 · 질량 4 · 흙 지표 1 · 흙 프리셋 1).
    skip 1 = `test_soil_mpm_warp.py`(warp 필요). Isaac 파이썬(`C:\isaacsim\python.bat -m pytest tests`)에선
-   **141 passed** (pytest 는 `python.bat -m pip install pytest` 로 설치).
+   **149 passed** (pytest 는 `python.bat -m pip install pytest` 로 설치).
 3. 상수는 **`excavator_core/interface.py` 한 곳**에서만 정의. sim 은 이걸 읽는다.
 4. 상수에는 출처 태그: `[URDF]` `[SPEC]` `[SIM]` `[FIT]` `[TODO]`. 추정값을 확정처럼 두지 않는다.
 5. 판단·기하(FK/IK·격자·pile 검출)는 core, sim 은 센서값을 채우는 껍데기.
@@ -52,6 +52,22 @@ URDF FK 가 ep_0044 기록 tip 과 **잔차 2.7e-6 m** 로 일치 (`tools/analyz
 붐 49 · 암 23.5 · 버킷 핀→날끝 16.5 cm 인데 에셋 ÷14.5 는 31.5 / 21.8 / 10.0 cm. 실기 URDF 는
 **`assets/urdf_real/excavator_real.urdf`** + `meshes/*.stl`(`tools/export_real_urdf.py`, 값 `I.REAL_*`, FK `kinematics.geom_real`):
 base_link = 선회축이 지면과 만나는 점, 관절각 0 = 링크 일직선·붐 수평(엔코더 offset 은 보정 대상), 한계·토크는 모름.
+**Jetson 실측 반영(11-19, 워크스테이션 인계 `hydraulic_params.yaml`·README)** — 아래 "예전 시뮬처럼" 값보다 우선:
+① 버킷 한계 **−32 ~ 119°** `[REAL]`(카메라 실측, 119° = 기계적 끝, `REAL_JOINT_LIMITS_MEASURED`). 붐 −61 ~ 41 · 암 65 ~ 153° 는
+보정 범위 밖 외삽이라 참고만(`REAL_JOINT_RANGE_OBSERVED_LOWCONF`, 암 마커 옮겨 재보정 뒤 한계로 `[TODO]`). 처음 형상은 버킷이
+−16° 에서 암에 닿았다 → 힌지 귀 반경 0.028 → **0.039 `[FIT]`**(간섭 첫 접촉 −34.5°, PC490 브래킷 ÷ 14.5 ≈ 0.041).
+② 관절 속도 한계 **붐 0.42 · 암 0.49 · 버킷 1.37 rad/s**(실측 99.5 %, 예전 추정 0.6 / 1.0 / 1.4). 선회는 실기 운용에서 안 쓴다.
+③ **유압 응답 모델 core `hydraulics`** (`I.REAL_HYD`): v = 1차지연_τ(f(u(t − 지연))), 데드존·방향별 이득(붐 40 ms·23 ms,
+암 35·10, 버킷 0·73, R² 0.93~0.96), 버킷은 **엔코더(링크) 공간** + 보정 5 차식 `calib_poly`(유효 x −4 ~ 40°, 밖은 끝 기울기 —
+5 차 외삽은 폭주), 붐+암 동시면 암 × 0.82. u 범위 붐 −0.60 ~ +0.55(중립 오프셋 0.082 뺀 값)·나머지 ±0.60. `MeasuredValves`
+= 키 → 스틱 끝 u → 모델 → 예전 TeleopValves(앞섬·쿠션·릴리프). `teleop_real` 은 이걸 쓰고 **선회 잠금**(`--swing` 으로 풂).
+Isaac 헤드리스(`runs/measured_valves_check`): 붐 올림 21.9 · 암 접기 24.3 °/s(모델 22.4 / 24.3), 버킷 ≤ 70.7 °/s.
+④ **버킷 4 절 링크 = 엔코더 보정식에 FIT**(`tools/fit_bucket_linkage.py`, 가정: 엔코더 = 가이드 링크 각, RMS 0.53°): 가이드 4.5 ·
+H 링크 6.5 cm, −32 ~ 119° 에서 닫힘(GUI `runs/measured_side` 실측 −32.0 ~ 119.0°). 사진 추정 링크는 링크비 1.05(실측 1.8~6)에
+−22° 에서 뒤집혔다. H 웹은 J 쪽 0.8 로(`H_WEB_T`). 줄자로 핀을 재면 FIT 대신 `[TODO]`.
+⑤ 도메인 랜덤화 범위·주기(명령 100 / 관절 200 Hz) = `I.REAL_DR`·`REAL_CMD_HZ` — 실기 모형 학습 환경(아직 없음)용.
+⚠️ 인계 문서는 "엔코더 −4 ~ 40° ≈ q −25 ~ 95°" 라 했지만 보정식은 q −8.6 ~ 90.3° 를 준다(Jetson 쪽 확인 `[TODO]`).
+흙상자 제안(길이 0.9~1.0 × 폭 0.5~0.6 × 깊이 0.3 m, 날끝 범위 선회축 앞 0.05~0.86 m·지면 아래 0.5 m)은 흙 결합 때.
 형상(`core real_shape`, 보이는 형상 = 충돌 형상) = Komatsu PC490LC-11 사양서 치수 ÷ 14.5(궤도·상부·높이·폭, 사양 붐 7000 /
 암 3400 mm 가 줄자와 맞아 축척 확인) + 영상 옆모습을 민 메시(붐·암·버킷). 붐·암 폭은 PC490 추정 0.8 / 0.6 m ÷ 14.5(공개 자료 없음).
 **물리는 "예전 시뮬 모델처럼"(사용자 11-18, 전부 나중에 보정)**: 질량 전체 19 kg(사용자 18~20 kg)을 사양서 부품 비율로 ·
@@ -72,7 +88,8 @@ importer 공용 함수 `_bootstrap.use_ascii_tempdir`·`import_urdf_stage`(view_
 **관통 막기(11-18, 사용자 "부딪히면 멈추게")**: ① 처음 형상은 상부를 폭 전체로 채우고 붐 끝이 꽉 찬 판이라 기본 자세에서부터
 붐 발이 상부에·암이 붐 끝에 묻혀 있었다 → 실기처럼 상부 앞 가운데 **홈**(붐 발 자리)·붐 끝 **포크**(암을 감쌈). ② PhysX 자기
 충돌은 관절로 바로 이어진 두 링크를 검사하지 않는다 → 이웃 쌍은 간섭 스캔(core `real_shape.adjacent_contacts`, 옆으로 겹치는
-부분끼리의 옆모습)으로 찾은 **닿는 각 − 1°** 에서 관절 한계로 멈춘다(`REAL_CONTACT_ANGLE_DEG`: 암 접기 151° · 버킷 펴기 −16°,
+부분끼리의 옆모습)으로 찾은 **닿는 각 − 1°** 에서 관절 한계로 멈춘다(`REAL_CONTACT_ANGLE_DEG`: 암 접기 151° · 버킷 펴기 −16°
+(11-19 실측 뒤 귀 반경 0.039 로 −34.5°, 버킷 한계는 실측 −32°),
 나머지는 시뮬 기반 한계 안에서 안 닿음 → `REAL_JOINT_LIMITS_SIM` 과 교집합). ③ 이웃이 아닌 쌍(버킷 ↔ 붐·상부·궤도 등)은
 importer `allow_self_collision` 으로 부딪혀 멈춘다. 헤드리스 점검(`runs/teleop_real_collide`): 암 접기는 150° 에서 서고, 버킷을
 말면 붐에 닿아 1.6 rad 에서 멈춘다(토크/한계 ≈ 1, 발산 없음). GUI 캡처로 눈으로 확인.

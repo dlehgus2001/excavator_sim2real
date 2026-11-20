@@ -156,7 +156,7 @@ def test_design_clearances_from_review():
     for q in np.linspace(lo, hi, 200):                        # real_visuals.HydCylinders.update 의 웹 위치 (암 좌표)
         S, E, J = RD.linkage_stick_2d(q)
         u = (J - E) / np.linalg.norm(J - E)
-        c = E + 0.55 * (J - E) - 0.010 * np.array([-u[1], u[0]])
+        c = E + RD.H_WEB_T * (J - E) - 0.010 * np.array([-u[1], u[0]])
         ring = c + 0.0035 * np.c_[np.cos(np.linspace(0, 2 * np.pi, 16)), np.sin(np.linspace(0, 2 * np.pi, 16))]
         assert not RS._pip(ring, stick).any(), np.degrees(q)
 
