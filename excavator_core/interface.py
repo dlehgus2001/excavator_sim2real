@@ -566,7 +566,13 @@ REAL_BUCKET_EAR_R_M: float = 0.039
 #  [REAL] Jetson 실측 관절 범위 (워크스테이션 인계 11-19, 사람이 조작한 기록의 최소·최대 — 기계 한계보다 약간 안쪽일 수 있다).
 #    버킷 −32 ~ 119° = 카메라 직접 측정, 119° 는 기계적 끝 → **한계로 쓴다**. 붐 −61 ~ 41° · 암 65 ~ 153° 는 보정 범위(붐
 #    −42 ~ −9°, 암 82 ~ 133°) 밖을 외삽한 값이라 신뢰도가 낮다(암 마커가 유압 밸브에 가려졌다) → 참고만, 재보정 뒤 한계로 [TODO].
-REAL_JOINT_LIMITS_MEASURED: dict[str, tuple[float, float]] = {"bucket": (np.radians(-32.0), np.radians(119.0))}
+#  [REAL 영상 11-20] IMG_0547.MOV: 암만 구동(상부·붐·버킷 관절 고정). ArUco 0/1/2/3 = 4/3/2/3 cm.
+#    평면 원근 보정 + 고정 버킷 마커의 회전 궤적으로 암 핀 추정. 끝 정지 구간 약 31.7 ~ 154.6° → 32 ~ 155°
+#    (수동 핀 중심·마커 평면 차이로 약 ±2° 추정). 실측을 우선하며, 기존 근사 형상·간섭값은 바꾸지 않는다.
+REAL_JOINT_LIMITS_MEASURED: dict[str, tuple[float, float]] = {
+    "bucket": (np.radians(-32.0), np.radians(119.0)),
+    "stick": (np.radians(32.0), np.radians(155.0)),
+}
 REAL_JOINT_RANGE_OBSERVED_LOWCONF: dict[str, tuple[float, float]] = {
     "boom": (np.radians(-61.0), np.radians(41.0)), "stick": (np.radians(65.0), np.radians(153.0))}
 #  관절 한계 = 실측이 있는 관절은 실측, 없는 관절은 예전 시뮬 기반 ∩ 간섭 (이웃 링크 닿는 각 − 1°).

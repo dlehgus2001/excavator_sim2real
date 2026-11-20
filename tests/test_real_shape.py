@@ -193,8 +193,8 @@ def test_bucket_linkage_closes_over_range():
     assert E0 == pytest.approx(Lk["h_pin_rest_stick"], abs=1e-9) and J0 == pytest.approx(Lk["joint_rest_stick"], abs=1e-6)
 
 
-def test_real_joint_limits_are_sim_poses():
-    """실기 한계 = 예전 시뮬 한계와 같은 물리 자세: 붐 현의 수평 각, 이웃 현 사이 각이 같다."""
+def test_real_joint_limits_use_measurements_or_sim_envelope():
+    """시뮬 기준선은 같은 물리 자세로 환산하되, 최종 한계는 실측이 있으면 실측을 우선한다."""
     from excavator_core import kinematics as K
 
     def chords(q, geom):
@@ -209,22 +209,32 @@ def test_real_joint_limits_are_sim_poses():
         qr = np.array([I.REAL_JOINT_LIMITS_SIM[n][side] for n in I.JOINT_NAMES[:3]] + [0.0])
         assert chords(qr, gr) == pytest.approx(chords(qs, gs), abs=1e-9)
     assert I.REAL_JOINT_LIMITS["cab"] == I.JOINT_LIMITS["cab"]
-    for n in I.JOINT_NAMES:                                   # 간섭 한계는 시뮬 한계 안쪽으로만 좁힌다
-        assert I.REAL_JOINT_LIMITS_SIM[n][0] <= I.REAL_JOINT_LIMITS[n][0] <= I.REAL_JOINT_LIMITS[n][1] \
-            <= I.REAL_JOINT_LIMITS_SIM[n][1]
+    assert np.degrees(I.REAL_JOINT_LIMITS["stick"]) == pytest.approx((32.0, 155.0))  # IMG_0547, 암만 구동
+    for n in I.JOINT_NAMES:
+        if n in I.REAL_JOINT_LIMITS_MEASURED:                  # 실측은 예전 시뮬 범위보다 우선한다
+            assert I.REAL_JOINT_LIMITS[n] == I.REAL_JOINT_LIMITS_MEASURED[n]
+        else:                                               # 미실측 관절의 간섭 한계만 시뮬 범위 안으로 좁힌다
+            assert I.REAL_JOINT_LIMITS_SIM[n][0] <= I.REAL_JOINT_LIMITS[n][0] <= I.REAL_JOINT_LIMITS[n][1] \
+                <= I.REAL_JOINT_LIMITS_SIM[n][1]
 
 
-def test_real_joint_limits_stop_before_adjacent_contact():
-    """관절 하나씩 한계 끝까지 돌려도 이웃 링크가 안 닿고, 간섭으로 정한 쪽은 한계 너머 2° 안에서 닿는다."""
+def test_real_approximate_geometry_contact_envelope():
+    """근사 형상의 간섭 한계까지 비접촉. 실측이 근사 형상의 한계를 넘으면 그 부분은 형상 보정 대상이다."""
     q0 = np.array([-0.75, 1.6, 0.9, 0.0])
     assert RS.adjacent_contacts(q0) == []
     for j, n in enumerate(I.JOINT_NAMES[:3]):
         for side in (0, 1):
             end = I.REAL_JOINT_LIMITS[n][side]
+            c = I.REAL_CONTACT_ANGLE_DEG.get(n, (None, None))[side]
+            if n in I.REAL_JOINT_LIMITS_MEASURED:
+                # 영상으로 확장한 암 범위는 기존 근사 형상의 검증 범위 밖이다(형상은 바꾸지 않는다).
+                end = np.clip(end, *I.REAL_JOINT_LIMITS_SIM[n])
+                if c is not None:
+                    geometry_end = np.radians(c + (-I.REAL_CONTACT_MARGIN_DEG if side else I.REAL_CONTACT_MARGIN_DEG))
+                    end = min(end, geometry_end) if side else max(end, geometry_end)
             for a in np.linspace(q0[j], end, 120):
                 q = q0.copy(); q[j] = a
                 assert RS.adjacent_contacts(q) == [], (n, side, np.degrees(a))
-            c = I.REAL_CONTACT_ANGLE_DEG.get(n, (None, None))[side]
             if c is not None:
                 q = q0.copy(); q[j] = np.radians(c + (0.3 if side else -0.3))
                 assert RS.adjacent_contacts(q) != [], (n, side)

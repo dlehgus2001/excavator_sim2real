@@ -270,7 +270,7 @@
     <parent link="boom" />
     <child link="stick" />
     <axis xyz="0 1 0" />
-    <limit effort="33.3703" velocity="0.49" lower="0.967859" upper="2.61799" />
+    <limit effort="33.3703" velocity="0.49" lower="0.558505" upper="2.70526" />
   </joint>
   <link name="bucket">
     <visual name="bucket_visual_0">
