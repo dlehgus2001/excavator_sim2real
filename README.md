@@ -62,6 +62,7 @@ $env:PYTHONIOENCODING = "utf-8"           # avoid garbled Korean console output
 <ISAAC>\python.bat sim_isaac\teleop_real.py --stance pinned --view side   # base pinned, side camera
 <ISAAC>\python.bat sim_isaac\teleop_real.py --site cut       # cut: soil pile (20 cm) in front of the machine
 <ISAAC>\python.bat sim_isaac\teleop_real.py --site trench    # trench: dig flat ground down to 20 cm (yellow outline)
+<ISAAC>\python.bat sim_isaac\teleop_real.py --heightmap assets\terrain\soilbox_20261120.npz --material default  # calibrated soilbox terrain
 
 # 3b. Full-scale sim checks
 <ISAAC>\python.bat sim_isaac\probe_excavator.py

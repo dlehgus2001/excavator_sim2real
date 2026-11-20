@@ -339,6 +339,26 @@ def make_site(kind: str, extent=I.REAL_SOIL_EXTENT_M, res: float = I.REAL_SOIL_R
     raise ValueError(f"unknown site {kind!r}; choose 'cut' or 'trench'")
 
 
+def load_heightmap_site(path) -> Site:
+    """Load a numeric terrain NPZ in machine/world coordinates (no robot changes).
+
+    Required: height_m[nx,ny], x0_m, y0_m, resolution_m, floor_z_m.
+    Unlike recorder captures, terrain artifacts never need pickle support.
+    """
+    with np.load(path, allow_pickle=False) as data:
+        h = np.array(data["height_m"], dtype=float, copy=True)
+        x0, y0, res, floor = (float(data[k]) for k in
+                             ("x0_m", "y0_m", "resolution_m", "floor_z_m"))
+    if h.ndim != 2 or min(h.shape) < 2 or not np.isfinite(h).all():
+        raise ValueError("height_m must be a finite 2D grid with at least 2 cells per axis")
+    if not np.isfinite([x0, y0, res, floor]).all() or res <= 0:
+        raise ValueError("terrain coordinates/floor must be finite and resolution positive")
+    if np.any(h < floor):
+        raise ValueError("terrain surface is below its rigid floor")
+    f = HeightField(x0, y0, res, h, np.full_like(h, floor))
+    return Site("heightmap", f, rigid_floor_z=floor)
+
+
 # ─────────────────────────────────────────────────────────────────────
 #  버킷 형상 (버킷 링크 좌표 x 날끝 쪽 · z 등 쪽)
 # ─────────────────────────────────────────────────────────────────────

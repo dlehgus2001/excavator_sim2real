@@ -1,0 +1,60 @@
+{
+  "source": "C:\\Users\\이도현\\Downloads\\soilbox_calib_20261120_120504",
+  "resolution_m": 0.01,
+  "shape": [
+    243,
+    243
+  ],
+  "material": "default",
+  "frame": "machine heading/xy; calibrated box floor z=0",
+  "base_calibration": {
+    "xyz": [
+      -0.07375671275751708,
+      -0.045832133304234496,
+      0.012631595594459654
+    ],
+    "quat_xyzw": [
+      0.0,
+      0.0,
+      0.9015096660876125,
+      -0.43275896518801443
+    ]
+  },
+  "box_size_m": [
+    1.8,
+    1.8
+  ],
+  "wall_margin_m": 0.04,
+  "cloud_points": 2595669,
+  "accepted_points": 237381,
+  "measured_cells": 11244,
+  "soil_cells": 29585,
+  "observed_fraction": 0.3800574615514619,
+  "height_range_m": [
+    0.0,
+    0.20931211683614132
+  ],
+  "volume_m3": 0.04435993313392864,
+  "denoise_median_cells": 3,
+  "denoise_gaussian_sigma_cells": 0.65,
+  "measured_rmse_m": 0.003710940116889301,
+  "state_codes": {
+    "0": "measured median",
+    "1": "interpolated/occluded",
+    "2": "outside box",
+    "3": "unobserved machine support at z=0"
+  },
+  "masks_m": {
+    "body_x": [
+      -0.28,
+      0.24
+    ],
+    "body_half_width": 0.18,
+    "arm_x": [
+      0.15,
+      0.78
+    ],
+    "arm_half_width": 0.085
+  },
+  "notes": "No measured stick angle; conservative arm strip masked. Hidden terrain uses harmonic interpolation."
+}

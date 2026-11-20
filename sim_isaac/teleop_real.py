@@ -59,7 +59,7 @@ from excavator_core import interface as I, soil_mpm as S  # noqa: E402
 Q0 = np.array([-0.75, 1.6, 0.9, 0.0])             # 시작 자세: 붐 43° 올림 · 암 92° 접음 · 버킷 52° 말기 (실기 관절각)
 MATERIAL_KEYS = {'KEY_1': 'dry', 'KEY_2': 'default', 'KEY_3': 'moist'}   # --site 흙 재료 (I.REAL_SOIL_MATERIALS)
 MATERIAL_KO = {'dry': '건조 모래', 'default': '중간(약간 축축)', 'moist': '축축한 모래'}
-SITE_KO = {'cut': '절토', 'trench': '터파기'}
+SITE_KO = {'cut': '절토', 'trench': '터파기', 'heightmap': '실측 지형'}
 CMD = ('B', 'P', 'R') + tuple(MATERIAL_KEYS)
 VIEWS = {                                          # 카메라 (eye, target) world m — 실기 크기
     'iso': ((0.55, -1.25, 0.6), (0.25, 0.0, 0.18)),    # 오른쪽 앞 위
@@ -77,10 +77,12 @@ def parser():
     p.add_argument('--stance', choices=('ground', 'pinned'), default='ground')
     p.add_argument('--view', choices=tuple(VIEWS), default=None,
                    help='시작 카메라: iso · side · cab(운전실 쪽) · rear · work (기본 iso, --site 면 work)')
-    p.add_argument('--site', choices=('none', 'cut', 'trench'), default='none',
+    p.add_argument('--site', choices=('none', 'cut', 'trench', 'heightmap'), default='none',
                    help='흙 작업장: cut = 절토(앞에 흙 더미) · trench = 터파기(평지를 0.2 m 까지). none = 흙 없음')
     p.add_argument('--material', choices=tuple(I.REAL_SOIL_MATERIALS), default='default',
                    help='--site 흙 재료 (실행 중 1/2/3 키)')
+    p.add_argument('--heightmap', type=Path, default=None,
+                   help='복원한 지형 NPZ. 지정하면 실측 지형 작업장 사용 (굴착기 설정은 그대로)')
     p.add_argument('--swing', action='store_true',
                    help='선회(U/O) 풀기 — 실기 운용 조건(I.REAL_SWING_USED)은 선회를 안 써 기본 잠금')
     p.add_argument('--keys', default='', help='검증용 가상 키 순서 "이름:초,..."')
@@ -200,7 +202,7 @@ def run(args, app, report):
     else:                                               # 흙 작업장: 단단한 바닥 상자(보이지 않음) + 높이맵 흙 메시
         from excavator_core import soil_height as SH
         from soil_height_scene import HeightSoilScene
-        site = SH.make_site(args.site)
+        site = SH.load_heightmap_site(args.heightmap) if args.site == 'heightmap' else SH.make_site(args.site)
         soil_scene = HeightSoilScene(stage, site, friction=I.BASE_PAD_FRICTION)
         print(f'  흙 작업장 {args.site}: 높이맵 {site.field.shape} × {site.field.res * 100:.0f} cm, 단단한 바닥 z '
               f'{site.rigid_floor_z:+.2f} m (pad {site.pad}), 마찰 μ {I.BASE_PAD_FRICTION} — 콜라이더 {soil_scene.n_colliders} 개')
@@ -436,6 +438,8 @@ def run(args, app, report):
                       soil_ledger_drift_m3=soil.invariant() - inv0,
                       soil_max_force_n=soil_hud['max_force_n'], soil_max_depth_m=soil_hud['max_depth_m'],
                       soil_max_load_kg=soil_hud['max_load_kg'], soil_max_tau_frac=soil_hud['max_tau_frac'].tolist())
+        if args.heightmap:
+            report['heightmap'] = str(args.heightmap.resolve())
     if args.out:
         (Path(args.out) / 'trace.json').write_text(json.dumps(trace), encoding='utf-8')
     report['status'] = 'passed' if report['finite'] else 'failed'
@@ -443,6 +447,12 @@ def run(args, app, report):
 
 def main(argv=None):
     args = parser().parse_args(argv)
+    if args.heightmap is not None:
+        args.site = 'heightmap'
+        if not args.heightmap.is_file():
+            parser().error(f'heightmap does not exist: {args.heightmap}')
+    elif args.site == 'heightmap':
+        parser().error('--site heightmap requires --heightmap PATH')
     report = dict(status='starting')
     if args.out:
         Path(args.out).mkdir(parents=True, exist_ok=True)
