@@ -13,6 +13,8 @@ v3 (11-18): Codex(gpt-6-astra, effort high) 읽기 전용 디자인 검토 14 �
 
 from __future__ import annotations
 
+from functools import lru_cache
+
 import numpy as np
 
 from . import interface as I
@@ -559,12 +561,55 @@ def _ears(add, link, name, poly, y_bands, color):
         add(link, f"{name}_{k}", bevel_extrude(np.asarray(poly, float), ya, yb, 0.0007), C[color])
 
 
+def bucket_visual_back():
+    """보이는 버킷 등 외곽 (버킷 좌표 x, z): 날 밑 → 등 → 윗판(핀 아래로 곧게) → 윗날. 60 점 (검토 2차: 30 점은 각이 보였다).
+    REAL_BUCKET_BACK 은 힌지 핀을 감싸 링크 장치가 버킷 속을 지났다(11-21) → 등 여섯 점 + G["bucket_top"]."""
+    return smooth(np.vstack([np.asarray(I.REAL_BUCKET_BACK[:6], float), np.asarray(G["bucket_top"], float)]), 60)
+
+
+def bucket_visual_side():
+    """보이는 버킷 옆모습 닫힌 다각형 (등 외곽 + 입 테두리) — 옆판·담긴 흙 그림·링크 틈 검사가 같이 쓴다."""
+    return RS._clean(np.vstack([bucket_visual_back(), smooth(G["bucket_mouth"], 16)[1:-1]]))
+
+
+def _hull(pts):
+    """2 차원 볼록 껍질 (반시계)."""
+    p = sorted(map(tuple, np.asarray(pts, float)))
+    cross = lambda o, a, b: (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+    lo, up = [], []
+    for seq, out in ((p, lo), (p[::-1], up)):
+        for q in seq:
+            while len(out) >= 2 and cross(out[-2], out[-1], q) <= 0:
+                out.pop()
+            out.append(q)
+    return np.array(lo[:-1] + up[:-1])
+
+
+def bucket_bracket(E_b=None):
+    """버킷 윗판 위 브래킷 옆모습 (버킷 좌표): 암–버킷 핀(원점)·H 링크 핀 E_b 의 두 보스와 윗판 발(핀을 윗판에 내린 점을
+    판 방향으로 foot_extra 더 벌리고 판 속으로 foot_sink)의 볼록 껍질. PC490 버킷처럼 두 핀이 판 위 한 쌍의 브래킷에 있다."""
+    if E_b is None:
+        E_b = _linkage_consts()[2]
+    E_b = np.asarray(E_b, float)
+    k = G["bucket_bracket"]
+    top = np.asarray(G["bucket_top"], float)
+    L, P2 = top[-1], top[0]
+    d = (P2 - L) / np.linalg.norm(P2 - L)
+    n = np.array([d[1], -d[0]])
+    if n @ (np.array([0.1, 0.05]) - L) < 0:                 # n = 버킷 속 쪽
+        n = -n
+    ang = np.linspace(0, 2 * np.pi, 24, endpoint=False)
+    ring = lambda c, r: np.asarray(c) + r * np.c_[np.cos(ang), np.sin(ang)]
+    t = sorted(((c - L) @ d for c in (np.zeros(2), E_b)))
+    feet = [L + d * (t[0] - k["foot_extra"]) + n * k["foot_sink"], L + d * (t[1] + k["foot_extra"]) + n * k["foot_sink"]]
+    return _hull(np.vstack([ring((0.0, 0.0), k["r_arm"]), ring(E_b, k["r_link"]), feet]))
+
+
 def bucket_visual():
-    """버킷 보이는 메시 (충돌 bucket_mesh 와 별개): 매끈한 등판 · 깊은 C 입 · 얇은 판 · 가늘어지는 톱니."""
+    """버킷 보이는 메시 (충돌 bucket_mesh 와 별개): 매끈한 등판 · 깊은 C 입 · 핀 아래 윗판 · 얇은 판 · 가늘어지는 톱니."""
     hw = I.REAL_BUCKET_WIDTH_M / 2
-    back = smooth(I.REAL_BUCKET_BACK, 60)                    # 60 점 (검토 2차: 30 점은 각이 보였다)
-    mouth = smooth(G["bucket_mouth"], 16)
-    side = RS._clean(np.vstack([back, mouth[1:-1]]))
+    back = bucket_visual_back()
+    side = bucket_visual_side()
     ts, tw = G["bucket_side_t"], G["bucket_wrap_t"]
     parts = {"side_l": RS.extrude(side, hw - ts, hw), "side_r": RS.extrude(side, -hw, -hw + ts)}
     inner = RS._offset_polyline(back, tw, side.mean(0))
@@ -586,7 +631,7 @@ def bucket_visual():
     lip = np.array([(0.144, 0.006), (0.149, 0.010), (0.130, 0.016), (0.128, 0.011)])   # 덜 넓적한 날 (검토 3차)
     parts["cutting_edge"] = bevel_extrude(lip, -hw, hw, 0.0006)
     strips = []                                              # 등판 보강대 (등 곡선을 따라, 세 줄)
-    seg = back[6:48]
+    seg = back[7:36]                                         # 등판만 (윗판 시작점 (0.016, 0.105) = 36.9 번째 점 앞까지)
     out = seg + 0.002 * (seg - side.mean(0)) / np.linalg.norm(seg - side.mean(0), axis=1, keepdims=True)
     band = np.vstack([seg, out[::-1]])
     for y in (-0.035, 0.0, 0.035):
@@ -664,10 +709,12 @@ def _arm(add):
     add("bucket", "cutting_edge", parts["cutting_edge"], C["teeth"])
     add("bucket", "wear_strips", parts["wear_strips"], C["bucket"])
     hw = I.REAL_BUCKET_WIDTH_M / 2
-    _ears(add, "bucket", "ear", G["bucket_ear"], ((sw + 0.0015, sw + 0.0065), (-sw - 0.0065, -sw - 0.0015)), "bucket")
     _, _, E_b, _, _, _ = _linkage_consts()                   # H 링크 핀 (버킷 좌표)
-    _pin(add, "bucket", "h", float(E_b[0]), float(E_b[1]), 0.0050, 0.036, boss_r=0.0070, y_inner=0.034, boss_t=0.002,
-         color="bucket")
+    _ears(add, "bucket", "bracket", bucket_bracket(E_b), ((sw + 0.0015, sw + 0.0065), (-sw - 0.0065, -sw - 0.0015)),
+          "bucket")                                          # 윗판 위 브래킷 한 쌍 (두 핀을 받친다)
+    LV = I.REAL_LINKAGE_VISUAL
+    _pin(add, "bucket", "h", float(E_b[0]), float(E_b[1]), LV["h_pin_r"], LV["h_pin_half"], boss_r=0.0070,
+         y_inner=LV["h_pin_half"] - 0.002, boss_t=0.002, color="bucket")
     for sgn, nm in ((1, "l"), (-1, "r")):                     # 옆 커터 (어두운 강철)
         y0 = sgn * (hw - 0.0005)
         add("bucket", f"side_cutter_{nm}", RS.extrude(np.array([(0.105, 0.040), (0.145, 0.008), (0.150, 0.014),
@@ -712,18 +759,123 @@ H_WEB_T = 0.80          # H 링크 가로 웹의 위치 (E→J 의 비율). 링�
                         # 암 끝을 지났다 → J 쪽으로. 실측 범위 전체에서 암과 ≥ 1.5 cm (test_design_clearances_from_review)
 
 
+def linkage_solve(S, E_b, a, b, side, qs):
+    """4 절 풀이 (배열): 버킷 관절각 qs [n] → 암 좌표 E [n,2] · J [n,2] · 축–H 핀 거리 L [n]. 안 닫히면 가장 가까운 자세."""
+    qs = np.atleast_1d(np.asarray(qs, float))
+    pin = np.array([I.REAL_STICK_LEN_M, 0.0])
+    c, s = np.cos(qs), np.sin(qs)
+    E_b = np.asarray(E_b, float)
+    E = pin + np.c_[c * E_b[0] + s * E_b[1], -s * E_b[0] + c * E_b[1]]      # pin + Rot(−q) E_b
+    d = E - np.asarray(S, float)
+    L = np.linalg.norm(d, axis=1)
+    Lc = np.clip(L, abs(a - b) + 1e-6, a + b - 1e-6)
+    u = d / np.maximum(L, 1e-9)[:, None]
+    x = (a * a - b * b + Lc * Lc) / (2 * Lc)
+    h = np.sqrt(np.maximum(a * a - x * x, 0.0))
+    J = np.asarray(S, float) + u * x[:, None] + np.c_[-u[:, 1], u[:, 0]] * side * h[:, None]
+    return E, J, L
+
+
 def linkage_stick_2d(q_bucket):
     """버킷 관절각 → 암 좌표 (x, z) 의 (가이드 축 S, H 핀 E, 만나는 핀 J). 4 절이 안 닫히면 가장 가까운 자세로."""
-    pin, S, E_b, a, b, side = _linkage_consts()
-    E = pin + _rot2(-q_bucket) @ E_b
-    d = E - S
-    L = float(np.linalg.norm(d))
-    L = min(max(L, abs(a - b) + 1e-6), a + b - 1e-6)
-    u = d / max(np.linalg.norm(d), 1e-9)
-    x = (a * a - b * b + L * L) / (2 * L)
-    h = np.sqrt(max(a * a - x * x, 0.0))
-    nrm = np.array([-u[1], u[0]]) * side
-    return S, E, S + u * x + nrm * h
+    _, S, E_b, a, b, side = _linkage_consts()
+    E, J, _ = linkage_solve(S, E_b, a, b, side, [q_bucket])
+    return S, E[0], J[0]
+
+
+def linkage_radii():
+    """링크 장치 부분의 옆모습 반경 [m] — I.REAL_LINKAGE_VISUAL(그림과 같은 값)에서: 만나는 핀 J(링크 눈·로드 눈 중 큰 것),
+    가이드·H 판 반폭, 웹 단면 반대각, 버킷 실린더 로드, 버킷 쪽 H 핀 축."""
+    LV = I.REAL_LINKAGE_VISUAL
+    rod_r = float(next(c[6] for c in I.REAL_HYD_CYLINDERS if c[0] == "bucket_cyl"))
+    return dict(J=max(LV["guide_eye_r"], LV["h_eye_r"], rod_r * LV["rod_eye_k"]), guide=LV["guide_bar"][0] / 2,
+                h=LV["h_bar"][0] / 2, web=float(np.hypot(*LV["web_bar"])) / 2, rod=rod_r, E=LV["h_pin_r"])
+
+
+def cylinder_length_range(n=600, seed=0):
+    """관절 범위에서 실린더별 (최소, 최대) 핀 거리 — core FK(urdf.link_pose)로 (관절 끝 자세도 넣는다). real_visuals 가
+    통·로드 길이를 이걸로 정한다(통 = 0.95 × 최소, 로드 = 최대 − 0.9 × 통)."""
+    from . import urdf as U
+    text = U.build_real_urdf()
+    lo = np.array([I.REAL_JOINT_LIMITS[k][0] for k in I.JOINT_NAMES[:3]])
+    hi = np.array([I.REAL_JOINT_LIMITS[k][1] for k in I.JOINT_NAMES[:3]])
+    corners = np.array(np.meshgrid(*zip(lo, hi), indexing="ij")).reshape(3, -1).T
+    qs = np.vstack([np.random.default_rng(seed).uniform(lo, hi, (n, 3)), corners])
+    qs = np.c_[qs, np.zeros(len(qs))]
+    L = []
+    for q in qs:
+        poses = {k: U.link_pose(text, q, k) for k in ("cab", "boom", "stick", "bucket")}
+        L.append([np.linalg.norm(b - a) for _, a, b, _, _ in RS.hyd_cylinder_segments(poses)])
+    L = np.array(L)
+    return L.min(0), L.max(0)
+
+
+LINKAGE_ROD_CHECK_M = 0.040            # fit 도구의 로드 검사 길이 (J → 실린더 쪽). 테스트는 실제 로드 길이 전체(rod_len)로
+
+
+def _sdist(pts, poly):
+    """점 [n,2] ↔ 닫힌 다각형 부호 거리 (바깥 +, 안 −)."""
+    a = np.asarray(poly, float)
+    b = np.roll(a, -1, axis=0)
+    ab = b - a
+    t = np.clip(((pts[:, None, :] - a[None]) * ab[None]).sum(-1) / np.maximum((ab * ab).sum(-1), 1e-18)[None], 0, 1)
+    dist = np.linalg.norm(pts[:, None, :] - (a[None] + t[..., None] * ab[None]), axis=-1).min(1)
+    return np.where(RS._pip(pts, a), -dist, dist)
+
+
+@lru_cache(maxsize=1)
+def _clearance_shapes():
+    return bucket_visual_side(), fillet(np.asarray(I.REAL_STICK_PROFILE, float), D["fillet"] * 0.8)
+
+
+def linkage_clearance(qs, params=None, n_seg=9, rod_len=LINKAGE_ROD_CHECK_M):
+    """버킷 관절각 qs 에서 링크 장치 각 부분과 (보이는 버킷 몸통 · 브래킷 · 암) 사이 최소 틈 [m] (음수 = 파고듦).
+    params = (S, E_b, a, b, side) (기본: interface 값 — fit 도구가 바꿔 넣는다). 반환 {이름: [len(qs)]}.
+      J_body / J_bracket / J_stick : 만나는 핀(가로 핀·로드 눈, 폭 전체) — 버킷 속·브래킷·암 몸통에 들어가면 안 된다
+      guide_body / guide_bracket   : 가이드 링크 판 (y ±0.025 = 브래킷과 같은 폭 띠)
+      h_body                       : H 링크 판 (브래킷 바깥 y 라 브래킷과는 겹쳐도 된다 — E 에서 붙는다)
+      web_body / web_bracket / web_stick : H 가로 웹 (real_visuals 위치)
+      rod_body / rod_stick         : 버킷 실린더 로드 (J → 실린더 쪽 rod_len; 기본은 fit 용 4 cm)
+      E_stick                      : 버킷 쪽 H 핀 축 (y ±0.036 — 암 가운데 띠도 지난다, Astra 검토 11-21: −32° 에서 0.22 mm 박혔다)
+    버킷 몸통 = bucket_visual_side (속 빈 그릇이지만 속에 링크가 보이면 '버킷 안으로 들어감'), 암 = fillet 옆모습."""
+    if params is None:
+        _, S, E_b, a, b, side = _linkage_consts()
+    else:
+        S, E_b, a, b, side = params
+    qs = np.atleast_1d(np.asarray(qs, float))
+    S, E_b = np.asarray(S, float), np.asarray(E_b, float)
+    E, J, _ = linkage_solve(S, E_b, a, b, side, qs)
+    pin = np.array([I.REAL_STICK_LEN_M, 0.0])
+    c, s = np.cos(qs)[:, None], np.sin(qs)[:, None]
+
+    def to_b(P):                                           # 암 좌표 [n, k, 2] → 버킷 좌표 (Rot(q) (P − pin))
+        v = P - pin
+        return np.stack([c * v[..., 0] - s * v[..., 1], s * v[..., 0] + c * v[..., 1]], -1)
+
+    t = np.linspace(0, 1, n_seg)[None, :, None]
+    seg = lambda A, B: A[:, None, :] + t * (B - A)[:, None, :]
+    u = (J - E) / np.linalg.norm(J - E, axis=1, keepdims=True)
+    web = E + H_WEB_T * (J - E) - I.REAL_LINKAGE_VISUAL["web_off"] * np.c_[-u[:, 1], u[:, 0]]
+    R = linkage_radii()
+    cyl_base = np.asarray(next(c[2] for c in I.REAL_HYD_CYLINDERS if c[0] == "bucket_cyl"), float)[[0, 2]]
+    ur = (cyl_base - J) / np.linalg.norm(cyl_base - J, axis=1, keepdims=True)
+    parts = {"J": (J[:, None, :], R["J"]), "guide": (seg(np.broadcast_to(S, J.shape), J), R["guide"]),
+             "h": (seg(E, J), R["h"]), "web": (web[:, None, :], R["web"]),
+             "rod": (seg(J, J + ur * rod_len), R["rod"]), "E": (E[:, None, :], R["E"])}
+    body, stick = _clearance_shapes()
+    bracket = bucket_bracket(E_b)
+    checks = {"J": ("body", "bracket", "stick"), "guide": ("body", "bracket"), "h": ("body",),
+              "web": ("body", "bracket", "stick"), "rod": ("body", "stick"), "E": ("stick",)}
+    out = {}
+    for nm, (P, r) in parts.items():
+        n, k = P.shape[:2]
+        for what in checks[nm]:
+            if what == "stick":
+                d = _sdist(P.reshape(-1, 2), stick)
+            else:
+                d = _sdist(to_b(P).reshape(-1, 2), body if what == "body" else bracket)
+            out[f"{nm}_{what}"] = d.reshape(n, k).min(1) - r
+    return out
 
 
 HOSE_Y = 0.036          # 관절 호스가 지나는 옆 거리 — 붐 포크(0.0275)·핀 끝(0.032) 바깥 (검토 3차: 몸체를 지났다)

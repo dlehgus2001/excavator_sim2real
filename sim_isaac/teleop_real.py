@@ -12,23 +12,45 @@ teleop_real.py — **실기 모형(Fumotec PC-490 1:14.5)을 키보드로 조종
     × 0.82, 버킷은 엔코더(링크) 공간에서 보정식으로 관절 속도. 그 뒤는 예전 TeleopValves 그대로 — 목표 앞섬 제한 · 실린더
     끝 쿠션 · 릴리프(드라이브가 한계에 닿으면 목표가 물러남) · 키를 놓으면 그 자리 유지. 정지 토크 = 실기 토크 한계 ×
     TELEOP_STALL_FRACTION. 흙이 없어 '흙 반력으로 느려지기'는 일어나지 않는다(땅을 누르면 릴리프가 받는다).
-  - **선회 잠금**(실기 운용 조건 — 선회 안 씀). `--swing` 이면 U/O 로 예전 스풀 선회.
+  - **선회 기본 허용**. U/O 로 예전 스풀 선회, `--no-swing` 이면 선회 잠금.
   - 버킷 한계 −32 ~ 119° · 관절 속도 한계 = 실측. 붐·암 한계와 토크·드라이브는 예전 시뮬 기반(보정 전).
+  - **이동 모드(Tab, 11-20)**: 궤도 주행. W/S 앞/뒤 · A/D 왼쪽/오른쪽 선회(제자리 또는 W/S 와 같이 누르면 완만하게) ·
+    SHIFT 누르는 동안 빠르게. 팔은 그 자세를 유지한다(팔·선회 키는 안 먹는다). 앞뒤는 하부(궤도) 방향 — 상부를 돌려
+    두었으면 운전실이 보는 쪽과 다르다. 궤도 속도 = 사양 Lo 3.0 · Hi 5.5 km/h 의 Froude 축척(0.22 · 0.40 m/s, 가속 0.4 s,
+    excavator_core.travel). 좌우 궤도마다 접지판 링크(보이지 않음, 하부에 고정 관절: 바닥판 3 mm 아래 + 앞뒤 둥근 끝 조각)를
+    두고 궤도마다 PhysX 표면 속도(컨베이어 벨트 방식, world 수평)를 건다 — 힘은 지면 마찰까지라 들린 궤도는 못 밀고,
+    제자리 선회는 옆 끌림 마찰 때문에 미끄럼 없는 값(66 °/s)보다 느리다(Lo 21 °/s). 버킷으로 땅을 눌러 앞이 들려 있으면 뒤
+    궤도 끝으로 밀고 가며 버킷을 끈다. 모드를 바꾸면 밸브의 남은 유량을 비워 팔·선회가 그 자리에 서고, 누르고 있던 키는
+    놓을 때까지 무시한다. 카메라는 차체를 따라간다. `--stance ground`·흙 없음에서만(흙 작업장은 궤도가 높이맵 흙을 못
+    느낀다).
 
 흙 작업장 `--site` (core excavator_core.soil_height, 씬 sim_isaac/soil_height_scene.py, 11-20):
   흙 = 1 cm 높이맵을 메시로 덮은 것 + 경험식(McKyes 쐐기식 절삭 저항 · 안식각 · 원지반 자립고 · 토량환산계수 L).
   굴착기는 흙(단단한 바닥 상자, 보이지 않음) 위에 선다. 절삭 저항 + 담긴 흙 무게를 버킷 링크에 걸고, 그 관절 토크를
   유압 밸브의 압력-유량 특성(tau_soil)에 넣는다 — 깊게 파면 느려지고 정지 토크를 넘으면 멈춘다.
-    cut     절토: 원지반 z = 0(더 못 판다) 위, 굴착기 앞 0.40 m 부터 높이 0.20 m 흙 더미(I.REAL_CUT_SITE).
-    trench  터파기: 평지를 0.20 m 까지 팔 수 있다(그 아래·굴착기 밑 pad 는 단단). 노란 선 = 목표(폭 16 × 길이 37 cm,
-            I.REAL_TRENCH_SITE). 선회가 잠겨 있으니 흙은 팔 평면 위(더 앞이나 가까이)에 쏟는다 — 옆에 쏟으려면 --swing.
+    cut     절토: 원지반 z = 0(목표면, 그 아래 0.20 m 까지 흙 — 터파기와 같은 땅) 위, 굴착기 앞 0.28 m 부터 높이 0.14 m 원뿔 흙 더미 7.4 L(I.REAL_CUT_SITE —
+            버킷 10 번 안에 다 뜬다). 터파기와 같은 덤프 상자가 왼쪽 45°(긴 변 반경 방향)에 있다. 부푼 더미(8.8 L)가
+            상자(9.7 L) 하나에 들어간다. T = 트럭 교대(비우고 대수·부피를 센다).
+    trench  터파기: 평지를 0.20 m 까지 팔 수 있다(그 아래·굴착기 밑 pad 는 단단). 노란 선 = 목표(폭 16 × 길이 37 cm × 깊이 12 cm,
+            I.REAL_TRENCH_SITE). **덤프 상자**(덤프트럭 적재함 모양, 안치수 44 × 20 × 11 cm = 9.7 L — 목표 흙이 다
+            들어간다)가 터파기 방향에서 왼쪽 45°(U 로 선회)에 있다: 붐을 올려 벽 위로 가져가 버킷을 펴면(A) 상자에 쌓이고,
+            가장자리가 벽보다 높아지면 벽 너머로 넘친다. 버킷은 상자 벽에 부딪힌다. `--no-swing` 이면 팔 평면 위에 쏟는다.
   흙 재료 `--material dry|default|moist`(MPM 흙과 같은 이름·밀도·점착력) — 실행 중 1/2/3 키로 바꾼다(흙은 그대로).
+
+작업 모니터(머신 가이던스, 기본 켜짐 · `--no-monitor` 로 끔, core excavator_core.guidance): 실기 운전석 옆 모니터처럼 뷰포트
+왼쪽 창에 목표면 vs 지금 흙·버킷 날끝 — 큰 글씨(날끝이 목표면 위/도달/아래 몇 cm), 라이트바, 옆모습(날끝을 지나는 팔 평면
+단면: 흙·목표면·더 팔 흙·과굴착·기계), 평면도(칸마다 흙 − 목표면 색, 궤도·상부·팔·버킷 날·목표 범위), 날 좌우 끝·거리·
+높이·버킷 각·선회각. 목표면: 터파기 = 노란 범위 안 −0.12 m · 밖 0, 절토 = 원지반 z 0. 실측 지형·흙 없음은 목표면이 없어
+지금 흙(지면) 기준. P 캡처 때 모니터 그림도 `_monitor.png` 로, `--out` 이면 2 s 마다 `monitor_*.png`.
 
 조작 (예전 텔레옵과 같은 키)
   Q / E   boom 내림 / 올림           W / S   stick 접기 / 펴기
-  D / A   bucket 말기 / 펴기          U / O   cab 좌 / 우 선회 (--swing 일 때만)
+  D / A   bucket 말기 / 펴기          U / O   cab 좌 / 우 선회 (기본 허용)
   SPACE   누르는 동안 팔 정지         B   자세·차체 리셋     P   화면 캡처 → runs/teleop_real/
+  TAB     작업 ↔ 이동 모드            (이동 모드) W/S 앞/뒤 · A/D 좌/우 선회 · SHIFT 빠르게 (팔 키는 안 먹음)
   R       흙 처음대로 (--site)       1 / 2 / 3   흙 재료 건조 / 중간 / 축축 (--site)
+  T       트럭 교대 (--site cut|trench: 덤프 상자를 비우고 실어 보낸 트럭 수·부피를 센다)
+  [ / ]   시간 느리게 / 빠르게 (0.1 · 0.25 · 0.5 · 0.75 · 1 배, 시작 값 --speed)
   키가 안 먹으면 뷰포트를 한 번 클릭해 Isaac 창에 포커스를 준다.
 
     C:\\isaacsim\\python.bat sim_isaac\\teleop_real.py
@@ -38,6 +60,8 @@ teleop_real.py — **실기 모형(Fumotec PC-490 1:14.5)을 키보드로 조종
 
 GUI 는 기본으로 **실시간**(시뮬 시간 = 벽시계)이다: 물리는 늘 1/60 s 씩, 화면은 따라잡았을 때만 그린다(최소 4 step 에 한 번).
 물리 매 step 그리던 때는 화면(≈ 28 fps)에 묶여 실시간의 0.46 배로 느렸다. `--no-realtime` = 예전 방식.
+**느리게**: `--speed 0.5` 면 시뮬 시간이 벽시계의 절반으로 흐른다(실행 중 [ ] 키·패널 버튼으로 바꿈). 물리 step·밸브·궤도는
+sim 시간 그대로라 동작·기록(sim 시각)은 같고 사람에게만 느리게 보인다 — 직접 조작해 시연을 모을 때.
 
 검증용: `--keys "Q:3,E:2"` 는 가상 키(이름[+이름]:누르는 초)를 차례로 넣고 `--max-s` 뒤 종료하며 `--out` 에
 summary.json 을 쓴다. ⚠️ 사용자 이름이 한글이라 importer 용 임시 폴더를 영문 경로로 바꾼다(_bootstrap.use_ascii_tempdir).
@@ -60,7 +84,8 @@ Q0 = np.array([-0.75, 1.6, 0.9, 0.0])             # 시작 자세: 붐 43° 올�
 MATERIAL_KEYS = {'KEY_1': 'dry', 'KEY_2': 'default', 'KEY_3': 'moist'}   # --site 흙 재료 (I.REAL_SOIL_MATERIALS)
 MATERIAL_KO = {'dry': '건조 모래', 'default': '중간(약간 축축)', 'moist': '축축한 모래'}
 SITE_KO = {'cut': '절토', 'trench': '터파기', 'heightmap': '실측 지형'}
-CMD = ('B', 'P', 'R') + tuple(MATERIAL_KEYS)
+CMD = ('B', 'P', 'R', 'T', 'TAB', 'LEFT_BRACKET', 'RIGHT_BRACKET') + tuple(MATERIAL_KEYS)
+SHARED_KEYS = ('W', 'S', 'A', 'D', 'Q', 'E', 'U', 'O')   # 작업·이동 모드 키 (TAB 때 누르고 있으면 놓을 때까지 무시)
 VIEWS = {                                          # 카메라 (eye, target) world m — 실기 크기
     'iso': ((0.55, -1.25, 0.6), (0.25, 0.0, 0.18)),    # 오른쪽 앞 위
     'side': ((0.30, -1.30, 0.22), (0.30, 0.0, 0.20)),  # 오른쪽 옆 (팔 평면을 정면으로)
@@ -83,16 +108,31 @@ def parser():
                    help='--site 흙 재료 (실행 중 1/2/3 키)')
     p.add_argument('--heightmap', type=Path, default=None,
                    help='복원한 지형 NPZ. 지정하면 실측 지형 작업장 사용 (굴착기 설정은 그대로)')
-    p.add_argument('--swing', action='store_true',
-                   help='선회(U/O) 풀기 — 실기 운용 조건(I.REAL_SWING_USED)은 선회를 안 써 기본 잠금')
+    p.add_argument('--swing', action=argparse.BooleanOptionalAction, default=I.REAL_SWING_USED,
+                   help='선회(U/O) 허용 (기본 켜짐, --no-swing 으로 잠금)')
+    p.add_argument('--monitor', action=argparse.BooleanOptionalAction, default=True,
+                   help='작업 모니터(머신 가이던스) 창 — 뷰포트 왼쪽 (기본 켜짐)')
     p.add_argument('--keys', default='', help='검증용 가상 키 순서 "이름:초,..."')
     p.add_argument('--max-s', type=float, default=0., help='검증용: sim 이 이 시간을 넘으면 종료 (0 = 무제한)')
     p.add_argument('--out', default=None, help='검증용: summary.json·스크린샷 폴더')
     p.add_argument('--headless', action='store_true', help='검증용 (키보드 없음 — --keys 로)')
     p.add_argument('--no-realtime', action='store_true',
                    help='GUI 에서 물리 매 step 마다 그린다(예전 방식 — 화면이 느리면 시뮬 시간도 그만큼 느리게 흐른다)')
+    p.add_argument('--speed', type=float, default=1.0,
+                   help='GUI 시간 배율 sim 초 / 벽시계 초 (0 < 값 ≤ 1, 예: 0.5 = 절반 속도). 실행 중 [ ] 키로 '
+                        + ' · '.join(f'{s:g}' for s in I.REAL_TELEOP_SPEEDS) + ' 사이를 바꾼다')
     p.add_argument('--tmp', default=None, help='영문 임시 폴더 (기본 C:\\Users\\Public\\excavator_urdf_view)')
     return p
+
+
+def step_speed(cur, d):
+    """시간 배율을 I.REAL_TELEOP_SPEEDS 의 다음 단계로 (d < 0 느리게, > 0 빠르게). 단계 사이 값이면 가까운 쪽 단계로."""
+    steps = I.REAL_TELEOP_SPEEDS
+    if d < 0:
+        lower = [s for s in steps if s < cur - 1e-9]
+        return lower[-1] if lower else steps[0]
+    higher = [s for s in steps if s > cur + 1e-9]
+    return higher[0] if higher else steps[-1]
 
 
 def make_panel(pending, site='none'):
@@ -101,7 +141,7 @@ def make_panel(pending, site='none'):
     except Exception as exc:
         print('  조작 패널 생성 실패(무시): ' + repr(exc))
         return None
-    win = ui.Window('Real Excavator Teleop', width=360, height=760 if site != 'none' else 560)
+    win = ui.Window('Real Excavator Teleop', width=360, height=760 if site != 'none' else 680)
     try:
         win.deferred_dock_in('Property', ui.DockPolicy.CURRENT_WINDOW_IS_ACTIVE)
     except Exception:
@@ -113,19 +153,198 @@ def make_panel(pending, site='none'):
             labels['mode'] = ui.Label(title, height=26, style={'font_size': 18})
             labels['stats'] = ui.Label('', height=400 if site != 'none' else 220, word_wrap=True)
             ui.Button('B  자세·차체 리셋', height=32, clicked_fn=lambda: pending.append('B'))
+            if site == 'none':
+                ui.Button('TAB  작업 ↔ 이동 모드', height=32, clicked_fn=lambda: pending.append('TAB'))
             if site != 'none':
                 ui.Button('R  흙 처음대로', height=28, clicked_fn=lambda: pending.append('R'))
+                if site in ('cut', 'trench'):
+                    ui.Button('T  트럭 교대 (덤프 상자 비우기)', height=28, clicked_fn=lambda: pending.append('T'))
                 with ui.HStack(height=28, spacing=4):
                     for key, name in MATERIAL_KEYS.items():
                         ui.Button(f'{key[-1]} {MATERIAL_KO[name]}', clicked_fn=lambda k=key: pending.append(k))
             ui.Button('P  화면 캡처', height=28, clicked_fn=lambda: pending.append('P'))
+            with ui.HStack(height=28, spacing=4):
+                ui.Button('[  시간 느리게', clicked_fn=lambda: pending.append('LEFT_BRACKET'))
+                ui.Button(']  시간 빠르게', clicked_fn=lambda: pending.append('RIGHT_BRACKET'))
             ui.Label('키를 누르고 있는 동안 관절이 움직인다\n(키가 안 먹으면 뷰포트를 한 번 클릭)\n\n'
                      'Q / E   boom 내림 / 올림\nW / S   stick 접기 / 펴기\nD / A   bucket 말기 / 펴기\n'
-                     'U / O   cab 좌 / 우 선회 (--swing)\nSPACE   누르는 동안 팔 정지', word_wrap=True)
+                     'U / O   cab 좌 / 우 선회\nSPACE   누르는 동안 팔 정지'
+                     + ('\n\n이동 모드 (TAB)\nW / S   앞 / 뒤 (하부 방향)\nA / D   왼쪽 / 오른쪽 선회\n'
+                        'SHIFT   누르는 동안 빠르게' if site == 'none' else ''), word_wrap=True)
 
-    def update(stats):
+    def update(stats, mode=None):
         labels['stats'].text = stats
+        if mode is not None and labels['mode'].text != mode:
+            labels['mode'].text = mode
     return update, win
+
+
+def _abgr(rgb):
+    """omni.ui 색 (0xAABBGGRR)."""
+    r, g, b = (int(c) & 0xFF for c in rgb)
+    return 0xFF000000 | (b << 16) | (g << 8) | r
+
+
+class MonitorWindow:
+    """작업 모니터 창 (core guidance 의 그림 + 글). 실기 머신 가이던스 모니터처럼 운전석 옆 — 뷰포트 왼쪽에 붙인다.
+    그림은 numpy RGBA → ui.ByteImageProvider (10 Hz)."""
+
+    DOCK_RATIO = 0.40                                   # 뷰포트 자리에서 모니터가 차지하는 폭 (0.27 이면 옆모습이 잘렸다)
+
+    def __init__(self, guide):
+        import omni.ui as ui
+        from excavator_core.guidance import image_sizes
+        self.ui, self.guide, self.docked = ui, guide, False
+        self.sizes = image_sizes()
+        (tw, th), (qw, qh) = self.sizes['top'], self.sizes['plan']
+        self.win = ui.Window('Machine Guidance', width=tw + 30, height=th + qh + 300)
+        self.prov = {k: ui.ByteImageProvider() for k in self.sizes}
+        fit = ui.IwpFillPolicy.IWP_PRESERVE_ASPECT_FIT         # 창이 좁으면 비율 그대로 줄인다
+        grey = {'font_size': 14, 'color': 0xFF9A9A9A}
+        with self.win.frame:
+            with ui.ScrollingFrame(horizontal_scrollbar_policy=ui.ScrollBarPolicy.SCROLLBAR_ALWAYS_OFF):
+                with ui.VStack(spacing=4, height=0):
+                    ui.Label('작업 모니터 — 목표면 vs 지금', height=20, style=grey)
+                    self.head = ui.Label('', height=34, style={'font_size': 26})
+                    self.hint = ui.Label('', height=20, style={'font_size': 15})
+                    ui.ImageWithProvider(self.prov['top'], height=th, fill_policy=fit)
+                    ui.Label('라이트바 · 옆모습(날끝 지나는 팔 평면) / 평면도(위 = 앞)', height=18, style=grey)
+                    ui.ImageWithProvider(self.prov['plan'], height=qh, fill_policy=fit)
+                    self.details = ui.Label('', word_wrap=True, height=0, style={'font_size': 15})
+                    ui.Label(guide.legend(), word_wrap=True, height=0, style=grey)
+
+    def dock(self):
+        """뷰포트 왼쪽에 붙인다 (창이 한 번 그려진 뒤에 부른다). 실패하면 떠 있는 창으로 둔다."""
+        self.docked = True
+        try:
+            vp = self.ui.Workspace.get_window('Viewport')
+            if vp is not None:
+                self.win.dock_in(vp, self.ui.DockPosition.LEFT, self.DOCK_RATIO)
+        except Exception as exc:
+            print('  작업 모니터 붙이기 실패(떠 있는 창): ' + repr(exc))
+
+    def update(self, r, imgs=None):
+        text, hint, col = self.guide.headline(r)
+        self.head.text, self.hint.text = text, hint
+        if col != getattr(self, '_col', None):          # 색이 바뀔 때만 (스타일을 다시 쓰면 다시 배치한다)
+            self._col = col
+            self.head.style = {'font_size': 26, 'color': _abgr(col)}
+        self.details.text = self.guide.details(r)
+        for k, img in (imgs or {}).items():
+            self.prov[k].set_data_array(np.ascontiguousarray(img), list(self.sizes[k]))
+
+
+def find_link_prim(stage, name):
+    """가져온 articulation 의 링크(RigidBodyAPI) prim — 이름으로."""
+    from pxr import Usd, UsdPhysics
+    for p in Usd.PrimRange.Stage(stage, Usd.TraverseInstanceProxies()):
+        if p.GetName() == name and p.HasAPI(UsdPhysics.RigidBodyAPI):
+            return p
+    raise RuntimeError(f'링크 {name} 를 못 찾았다')
+
+
+class TrackPads:
+    """좌우 궤도 접지판(excavator_core.travel.track_pads) — 하부(base_link)에 고정 관절로 붙인 링크 둘(보이지 않음): 궤도
+    바닥판 + 앞뒤 1/4 원 끝 조각(궤도 옆모습 아래 절반을 REAL_TRACK_PAD_DROP_M 만큼 키운 것)이라 차체가 숙거나 기울어도
+    지면엔 접지판만 닿는다. 궤도마다 PhysX 표면 속도(PhysxSurfaceVelocityAPI, world 수평). **world.reset() 전에** 만든다.
+    질량·1 차 모멘트·관성은 하부에서 빼 기계 전체를 그대로 둔다(travel.split_pad_mass). 값은 바뀔 때만 USD 에 쓴다."""
+
+    def __init__(self, stage, link='base_link'):
+        from pxr import Gf, PhysxSchema, UsdGeom, UsdPhysics
+        from _bootstrap import _read_mass, _write_mass            # 주축 변환 = core mass_props.principal (Shepperd)
+        from excavator_core.travel import split_pad_mass, track_pads
+        self.Gf = Gf
+        base = find_link_prim(stage, link)
+        parent = base.GetParent()
+        M_base = UsdGeom.Xformable(base).GetLocalTransformation()
+        pads = track_pads()
+        props = _read_mass(base)
+        if not props[0] or not np.trace(props[2]) > 0:
+            raise RuntimeError(f'{link} 의 질량·관성 속성을 못 읽었다 — 접지판 질량을 뺄 수 없다')
+        m_b, c_b, I_b = split_pad_mass(*props, pads)
+        _write_mass(base, m_b, c_b, I_b)
+        self.mass_report = dict(base_mass_kg=(props[0], m_b), base_com_m=(props[1].tolist(), c_b.tolist()))
+        self.attrs, self.paths, self.last = [], [], None
+        for pad in pads:
+            path = parent.GetPath().AppendChild(f'track_pad_{pad.name}')
+            body = UsdGeom.Xform.Define(stage, path)
+            body.AddTransformOp().Set(Gf.Matrix4d().SetTranslate(Gf.Vec3d(*map(float, pad.origin))) * M_base)
+            UsdPhysics.RigidBodyAPI.Apply(body.GetPrim())
+            _write_mass(body.GetPrim(), pad.mass, pad.slab_center, pad.inertia())
+            slab = UsdGeom.Cube.Define(stage, path.AppendChild('slab'))     # 바닥판 (평지에서 받친다)
+            slab.CreateSizeAttr(1.0)
+            xf = UsdGeom.XformCommonAPI(slab)
+            xf.SetTranslate(Gf.Vec3d(*map(float, pad.slab_center)))
+            xf.SetScale(Gf.Vec3f(*map(float, pad.slab_size)))
+            shapes = [slab]
+            for k, pts in enumerate(pad.end_hulls()):        # 앞뒤 끝 1/4 원 조각 (숙거나 들릴 때)
+                n = len(pts) // 2
+                faces = [list(range(n)), list(range(2 * n - 1, n - 1, -1))] + [[i, (i + 1) % n, n + (i + 1) % n, n + i]
+                                                                               for i in range(n)]
+                mesh = UsdGeom.Mesh.Define(stage, path.AppendChild(f'end{k}'))
+                mesh.CreatePointsAttr([Gf.Vec3f(*map(float, q)) for q in pts])
+                mesh.CreateFaceVertexCountsAttr([len(f) for f in faces])
+                mesh.CreateFaceVertexIndicesAttr([i for f in faces for i in f])
+                UsdPhysics.MeshCollisionAPI.Apply(mesh.GetPrim()).CreateApproximationAttr('convexHull')
+                shapes.append(mesh)
+            for sh in shapes:
+                UsdPhysics.CollisionAPI.Apply(sh.GetPrim())
+                UsdGeom.Imageable(sh.GetPrim()).MakeInvisible()
+            joint = UsdPhysics.FixedJoint.Define(stage, parent.GetPath().AppendChild(f'track_pad_{pad.name}_joint'))
+            joint.CreateBody0Rel().SetTargets([base.GetPath()])
+            joint.CreateBody1Rel().SetTargets([path])
+            joint.CreateLocalPos0Attr(Gf.Vec3f(*map(float, pad.origin)))
+            joint.CreateLocalRot0Attr(Gf.Quatf(1, 0, 0, 0))
+            joint.CreateLocalPos1Attr(Gf.Vec3f(0, 0, 0))
+            joint.CreateLocalRot1Attr(Gf.Quatf(1, 0, 0, 0))
+            sv = PhysxSchema.PhysxSurfaceVelocityAPI.Apply(body.GetPrim())
+            sv.CreateSurfaceVelocityEnabledAttr(True)
+            sv.CreateSurfaceVelocityLocalSpaceAttr(True)           # 로컬로 주되 값은 world 수평 방향을 로컬로 돌린 것 (set)
+            sv.CreateSurfaceAngularVelocityAttr(Gf.Vec3f(0, 0, 0))
+            self.attrs.append(sv.CreateSurfaceVelocityAttr(Gf.Vec3f(0, 0, 0)))
+            self.paths.append(str(path))
+
+    def set(self, lin, R_base=None):
+        """lin [2, 3] world m/s — TrackDrive.surface_velocities(R_base). 접지판 로컬(= base_link 축)로 돌려 쓴다."""
+        lin = np.asarray(lin, float)
+        if R_base is not None:
+            lin = lin @ np.asarray(R_base, float)          # (Rᵀ v)ᵀ = vᵀ R
+        key = tuple(np.round(lin.ravel(), 6))
+        if key == self.last:
+            return
+        self.last = key
+        for a, v in zip(self.attrs, np.asarray(lin, float)):
+            a.Set(self.Gf.Vec3f(*map(float, v)))
+
+
+class CameraFollow:
+    """뷰포트 카메라를 차체 이동만큼 평행 이동 (사용자가 돌려 놓은 시점은 그대로)."""
+
+    # 카메라 prim 의 xformOp:translate 를 직접 고치면 뷰포트 카메라 조작기가 덮어써 안 움직였다(11-20 GUI 캡처) →
+    # set_camera_view 와 같은 ViewportCameraState 로 위치·목표점을 같이 옮긴다.
+
+    def __init__(self, stage):
+        self.state = None
+        try:
+            from omni.kit.viewport.utility import get_active_viewport
+            from omni.kit.viewport.utility.camera_state import ViewportCameraState
+            from pxr import Gf
+            vp = get_active_viewport()
+            self.Gf, self.state = Gf, ViewportCameraState(str(vp.camera_path), vp)
+        except Exception as exc:
+            print('  카메라 따라가기 끔: ' + repr(exc))
+
+    def shift(self, d):
+        if self.state is None or not np.any(d):
+            return
+        try:
+            dv = self.Gf.Vec3d(*map(float, d))
+            eye, target = self.state.position_world, self.state.target_world
+            self.state.set_position_world(eye + dv, True)
+            self.state.set_target_world(target + dv, True)
+        except Exception as exc:
+            print('  카메라 따라가기 끔: ' + repr(exc))
+            self.state = None
 
 
 class Keys:
@@ -183,10 +402,13 @@ def run(args, app, report):
                                    fix_base=not free, self_collision=True)
     print(f'  가져온 USD: {usd}  (stance {args.stance})')
     root = stage.GetDefaultPrim()
-    if free:                                            # 궤도 바닥이 지면에 막 닿게 (겹치면 튀어 오른다)
-        UsdGeom.XformCommonAPI(root).SetTranslate(Gf.Vec3d(0, 0, 0.002))
+    can_drive = free and args.site == 'none'           # 흙 작업장: 궤도가 높이맵 흙을 못 느끼고 단단한 바닥 상자 끝에서 떨어진다
+    pad_drop = I.REAL_TRACK_PAD_DROP_M if can_drive else 0.
+    if free:                                            # 궤도 바닥(접지판)이 지면에 막 닿게 (겹치면 튀어 오른다)
+        UsdGeom.XformCommonAPI(root).SetTranslate(Gf.Vec3d(0, 0, 0.002 + pad_drop))
     art = next(p for p in Usd.PrimRange.Stage(stage, Usd.TraverseInstanceProxies())
                if p.HasAPI(UsdPhysics.ArticulationRootAPI))
+    tracks = TrackPads(stage) if can_drive else None   # 궤도 접지판 + 표면 속도 (이동 모드)
     tau_max = np.array([I.REAL_JOINT_MAX_TORQUE[n] for n in I.JOINT_NAMES])
     vel_max = np.array([I.REAL_JOINT_MAX_VELOCITY[n] for n in I.JOINT_NAMES])
     set_arm_drive_gains(stage, I.REAL_DRIVE_STIFFNESS, I.REAL_DRIVE_DAMPING, tau_max, vel_max, joint_limits=False)
@@ -213,6 +435,13 @@ def run(args, app, report):
     arm = [names.index(f'{n}_joint') for n in I.JOINT_NAMES]
     view = robot._articulation_view                     # 예전 BaseReader 처럼 PhysX 링크 자세를 직접 읽는다
     pv, ib = view._physics_view, view.get_body_index('base_link')
+    if tracks is not None:
+        bodies = list(view.body_names)
+        in_art = all(f'track_pad_{n}' in bodies for n in ('left', 'right'))
+        print(f'  궤도 접지판 {tracks.paths} — articulation 링크 {"예" if in_art else "아님 (따로 된 강체 + 고정 관절)"}'
+              f' · 하부 질량 {tracks.mass_report["base_mass_kg"][0]:.3f} → {tracks.mass_report["base_mass_kg"][1]:.3f} kg,'
+              f' 질량중심 {np.round(tracks.mass_report["base_com_m"][0], 4)} → {np.round(tracks.mass_report["base_com_m"][1], 4)}',
+              flush=True)
     if free:
         pose0 = robot.get_world_pose()
     from real_visuals import HydCylinders, link_poses_from_view, polish_materials
@@ -248,7 +477,7 @@ def run(args, app, report):
         cylinders.update(read_links())
     p0 = base_pose()[0] if free else None
     from excavator_core.hydraulics import MeasuredValves
-    swing = args.swing or I.REAL_SWING_USED
+    swing = args.swing
     valves = MeasuredValves(Q0, swing=swing, stall_torque=I.TELEOP_STALL_FRACTION * tau_max, lo=lo, hi=hi,
                             stiffness=I.REAL_DRIVE_STIFFNESS)       # 실측 유압 모델 (지연·1차 지연·데드존·방향별 이득)
     soil = None
@@ -276,21 +505,45 @@ def run(args, app, report):
             a = K.forward(q, geom0)[0]
             b = K.forward(q + valves.intent * dt, geom0)[0]
             return g.base_rot @ (b - a) / dt
+    from excavator_core.travel import TrackDrive
+    drive, driving = TrackDrive(), False
+    follow = None if args.headless or not can_drive else CameraFollow(stage)
+    cam_ref = p0.copy() if follow else None
+    p_start = p0.copy() if free else None
+    title0 = '실기 모형 (1:14.5) 수동 조종' + (f' — {SITE_KO[args.site]}' if args.site != 'none' else '')
+    latched = set()                                     # 모드를 바꿀 때 누르고 있던 키 (놓을 때까지 무시)
     pending = []
     keys = Keys(args.keys, pending, args.headless)
     panel = None if args.headless else make_panel(pending, args.site)
-    corners = RS.track_contact_points()
+    from excavator_core.guidance import GuidanceMonitor, png_bytes
+    guide, monitor, guide_r = GuidanceMonitor(site), None, None     # 작업 모니터 (목표면 vs 지금 흙·날끝)
+    if args.monitor and not args.headless:
+        try:
+            monitor = MonitorWindow(guide)
+        except Exception as exc:
+            print('  작업 모니터 창 생성 실패(무시): ' + repr(exc))
+    corners = RS.track_contact_points() - np.array([0., 0., pad_drop])   # 접지판이 있으면 그 바닥
     lifts = LiftTracker()
-    hud = dict(max_slide_m=0., max_effort_frac=np.zeros(4), max_track_err=np.zeros(4))
+    hud = dict(max_slide_m=0., max_effort_frac=np.zeros(4), max_track_err=np.zeros(4), travel_m=0.,
+               max_travel_tilt_deg=0., max_drive_slide_m=0.)
     trace, step, t_wall0 = [], 0, time.perf_counter()
     shot_dir = Path(args.out) if args.out else ROOT / 'runs/teleop_real'
     tgt = Q0.copy()
-    print('\n  조작: Q/E boom  W/S stick  D/A bucket  U/O cab  SPACE 정지  B 리셋  P 캡처', flush=True)
+    print('\n  조작: Q/E boom  W/S stick  D/A bucket  U/O cab  SPACE 정지  B 리셋  P 캡처'
+          + ('  TAB 이동 모드' if can_drive else ''), flush=True)
     # 실시간 맞추기 (GUI 기본): 물리는 늘 1/60 s 씩, 그리기는 시뮬이 벽시계를 따라잡았을 때만(최소 RT_MAX_SKIP+1 step 에 한 번).
     # 물리 매 step 그리면 화면 속도(≈ 28 fps)에 묶여 시뮬 시간이 실시간의 0.46 배로 흘렀다(11-18 v6 실측). 앞서면 기다린다.
     realtime = not (args.headless or args.no_realtime)
     RT_MAX_SKIP = 3
-    rt = dict(base=None, skipped=0, renders=0)
+    rt = dict(base=None, n0=0, skipped=0, renders=0)
+    # 시간 배율 (sim 초 / 벽시계 초): 1 보다 작으면 벽시계로 한 step 에 1/(60·speed) s 를 쓴다 — 물리 step 자체는 그대로.
+    speed = float(np.clip(args.speed, min(I.REAL_TELEOP_SPEEDS), 1.0))
+    if speed != args.speed:
+        print(f'  --speed {args.speed:g} → {speed:g} ({min(I.REAL_TELEOP_SPEEDS):g} ~ 1 로 자름)', flush=True)
+    if not realtime and speed != 1.0:
+        print('  ⚠ --speed 는 GUI 실시간 맞추기에서만 먹는다 (--headless·--no-realtime 은 최대한 빨리 돈다)', flush=True)
+    elif speed != 1.0:
+        print(f'  ⏱ 시간 배율 {speed:g}× (sim / 벽시계, [ ] 키로 바꿈)', flush=True)
     while app.is_running():
         if not world.is_playing():
             app.update()
@@ -303,12 +556,42 @@ def run(args, app, report):
             if c == 'B':
                 set_pose(Q0)
                 tgt = valves.reset(Q0)
+                drive.reset()
+                if tracks is not None:
+                    tracks.set(np.zeros((2, 3)))
+                if free:                                # 리셋은 시작 위치로 — 밀림 기준점·카메라도 같이
+                    p0 = p_start.copy()
+                    if follow:
+                        follow.shift(p0 - cam_ref)
+                        cam_ref = p0.copy()
                 print('\n  ↺ 자세·차체 리셋', flush=True)
+            elif c == 'TAB':
+                if not can_drive:
+                    print('\n  이동 모드는 --stance ground · 흙 없음(--site none)에서만', flush=True)
+                else:
+                    driving = not driving
+                    # 모드를 바꿀 때 밸브의 지연·1 차 지연·스풀·앞섬을 비우고 지금 목표에서 멈춘다 — 안 비우면 이동 모드에서도
+                    # 팔이 남은 유량만큼 더 움직였다(검토 11-20: 버킷 5.5°·선회 10.5° 더). 누르고 있던 키는 놓을 때까지 무시
+                    # (W/S/A/D 는 두 모드에서 뜻이 다르다).
+                    tgt = valves.reset(tgt)
+                    latched = {k for k in SHARED_KEYS if keys.down(k, t)}
+                    print('\n  ⇄ ' + ('이동 모드: W/S 앞뒤 · A/D 선회 · SHIFT 빠르게 (팔 정지)' if driving
+                                      else '작업 모드: 팔 조작'), flush=True)
+            elif c in ('LEFT_BRACKET', 'RIGHT_BRACKET'):
+                speed = step_speed(speed, -1 if c == 'LEFT_BRACKET' else +1)
+                rt['base'] = None                       # 벽시계 기준을 지금 step 에서 다시 잡는다
+                print(f'\n  ⏱ 시간 배율 {speed:g}× (sim / 벽시계)'
+                      + ('' if realtime else ' — 실시간 맞추기가 꺼져 있어 안 먹는다'), flush=True)
             elif c == 'R' and soil is not None:
                 soil.reset()
                 inv0 = soil.invariant()
                 soil_scene.update(force=True)
                 print('\n  ↺ 흙 처음대로', flush=True)
+            elif c == 'T' and soil is not None and site.box is not None:   # 트럭 교대: 실린 흙을 싣고 가고 빈 적재함
+                v = site.box.swap()
+                print(f'\n  🚚 트럭 교대 — {v * 1e3:.1f} L 실어 보냄 (누적 {site.box.trucks} 대 · '
+                      f'{site.box.shipped_m3 * 1e3:.1f} L)' if v > 0 else '\n  덤프 상자가 비어 있다 — 트럭 교대 안 함',
+                      flush=True)
             elif c in MATERIAL_KEYS and soil is not None:
                 soil.set_params(SH.SoilParams.from_name(MATERIAL_KEYS[c]))
                 print(f'\n  흙 재료 → {MATERIAL_KO[soil.p.name]} (자립고 {soil.p.stand_height:.2f} m, 안식각 '
@@ -320,15 +603,38 @@ def run(args, app, report):
                     from omni.kit.viewport.utility import capture_viewport_to_file, get_active_viewport
                     capture_viewport_to_file(get_active_viewport(), str(path))
                     print(f'\n  📷 {path}', flush=True)
+                    if guide_r is not None:                 # 작업 모니터 그림도 같이
+                        mpath = path.with_name(path.stem + '_monitor.png')
+                        mpath.write_bytes(png_bytes(guide.sheet(guide.render(guide_r))))
+                        print(f'  📷 {mpath}', flush=True)
                 except Exception as exc:
                     print('\n  스크린샷 실패: ' + repr(exc), flush=True)
         q_now = np.asarray(robot.get_joint_positions()).ravel()[arm]
+        latched = {k for k in latched if keys.down(k, t)}
+
+        def held(k):
+            return keys.down(k, t) and k not in latched
         lever = np.zeros(4)
-        if not keys.down('SPACE', t):
-            lever = np.array([keys.down('Q', t) - keys.down('E', t), keys.down('W', t) - keys.down('S', t),
-                              keys.down('D', t) - keys.down('A', t),
-                              (keys.down('U', t) - keys.down('O', t)) if swing else 0], float)
+        fwd = turn = 0.
+        fast = False
+        if driving:                                     # 이동 모드: 팔은 그 자리 유지, 궤도만
+            fwd = float(held('W') - held('S'))
+            turn = float(held('A') - held('D'))
+            fast = keys.down('LEFT_SHIFT', t) or keys.down('RIGHT_SHIFT', t)
+        elif not keys.down('SPACE', t):
+            lever = np.array([held('Q') - held('E'), held('W') - held('S'), held('D') - held('A'),
+                              (held('U') - held('O')) if swing else 0], float)
         tgt = valves.step(lever, q_now, tau_soil if soil is not None else None)
+        anchor = False
+        if tracks is not None:                          # 키를 놓거나 모드를 바꿔도 램프로 선다
+            was_moving = drive.moving
+            drive.step(fwd, turn, fast, 1 / I.PHYSICS_HZ)
+            if drive.moving:
+                R_now = base_pose()[1]
+                tracks.set(drive.surface_velocities(R_now), R_now)
+            else:
+                tracks.set(np.zeros((2, 3)))
+            anchor = was_moving and not drive.moving    # 궤도가 선 그 step — 밀림 기준점을 여기서 다시 잡는다
         full[arm] = tgt
         robot.apply_action(Action(joint_positions=full.copy()))
         links = read_links()
@@ -346,24 +652,31 @@ def run(args, app, report):
             soil_hud['max_tau_frac'] = np.maximum(soil_hud['max_tau_frac'], np.abs(tau_soil) / tau_max)
         render = not args.headless
         if realtime:
+            dt_wall = 1 / (I.PHYSICS_HZ * speed)       # 물리 한 step 이 차지할 벽시계 시간
             now = time.perf_counter()
             if rt['base'] is None:
-                rt['base'] = now - step / I.PHYSICS_HZ
-            lag = (now - rt['base']) - (step + 1) / I.PHYSICS_HZ   # > 0 = 시뮬이 벽시계보다 늦다
+                rt['base'], rt['n0'] = now, step
+            lag = (now - rt['base']) - (step + 1 - rt['n0']) * dt_wall   # > 0 = 시뮬이 벽시계보다 늦다
             if lag < 0:
-                time.sleep(-lag)                       # 앞서면 기다린다 (실시간보다 빨라지지 않게)
-            render = lag < 1 / I.PHYSICS_HZ or rt['skipped'] >= RT_MAX_SKIP
+                time.sleep(-lag)                       # 앞서면 기다린다 (배율보다 빨라지지 않게)
+            render = lag < dt_wall or rt['skipped'] >= RT_MAX_SKIP
             if render and lag > 0.25:                   # 너무 뒤처지면(창 끌기 등) 따라잡지 않고 기준을 옮긴다
                 rt['base'] += lag
             rt['skipped'] = 0 if render else rt['skipped'] + 1
             rt['renders'] += render
         if render:                                      # 실린더 그림·흙 메시는 그리는 step 에만 (USD 쓰기 줄이기)
             cylinders.update(links)
+            if follow is not None and (driving or drive.moving):
+                pb_now = base_pose()[0]
+                follow.shift(pb_now - cam_ref)
+                cam_ref = pb_now
             if soil_scene is not None:
                 soil_scene.update()
                 load_vis.update(*links['bucket'], soil.load)
         world.step(render=render)
         step += 1
+        if anchor:
+            p0 = np.r_[base_pose()[0][:2], p0[2]]
         eff = np.abs(np.asarray(robot.get_measured_joint_efforts()).ravel()[arm])
         hud['max_effort_frac'] = np.maximum(hud['max_effort_frac'], eff / tau_max)
         if step % I.ACTION_REPEAT == 0:                 # 10 Hz 지표
@@ -371,11 +684,27 @@ def run(args, app, report):
             if free:
                 p, R = base_pose()
                 st = track_state(p, R, corners, 0.0, p0[2], I.REAL_TRACK_LIFT_EPS_M, I.REAL_TRACK_SHOE_WIDTH_M)
+                if drive.moving:                        # 주행 중엔 '밀림' 기준점을 차체와 같이 옮긴다 (선 뒤부터 다시 잰다)
+                    hud['max_travel_tilt_deg'] = max(hud['max_travel_tilt_deg'], st.tilt_deg)
+                    p0 = np.array([p[0], p[1], p0[2]])
                 slide = float(np.linalg.norm(p[:2] - p0[:2]))
                 hud['max_slide_m'] = max(hud['max_slide_m'], slide)
+                hud['travel_m'] = float(np.linalg.norm(p[:2] - p_start[:2]))
+                yaw_deg = float(np.degrees(np.arctan2(R[1, 0], R[0, 0])))
                 msg = lifts.update(st, t)
                 if msg:
                     print('\n  ' + msg, flush=True)
+            guide_r = guide.read(*base_pose(), links)    # 작업 모니터: 날끝 ↔ 목표면(없으면 흙)
+            save_monitor = bool(args.out) and step % int(2 * I.PHYSICS_HZ) == 0
+            draw = save_monitor or (monitor is not None and step % (2 * I.ACTION_REPEAT) == 0)   # 그림 5 Hz · 글 10 Hz
+            if monitor is not None or save_monitor:
+                imgs = guide.render(guide_r) if draw else None      # 그림 ≈ 10 ms (core numpy)
+                if monitor is not None:
+                    if not monitor.docked:
+                        monitor.dock()
+                    monitor.update(guide_r, imgs)
+                if save_monitor:
+                    (Path(args.out) / f'monitor_{t:06.1f}s.png').write_bytes(png_bytes(guide.sheet(imgs)))
             soil_txt, soil_rec = '', {}
             if soil is not None:
                 prog = site.progress()
@@ -383,26 +712,44 @@ def run(args, app, report):
                 soil_rec = dict(soil_depth_m=c.depth_m, soil_force_n=np.round(c.cut_force, 2).tolist(),
                                 soil_load_kg=soil.load_mass, soil_tau=np.round(tau_soil, 2).tolist(),
                                 soil_pushed_m3=soil.totals['pushed_m3'], soil_hmax_m=float(site.field.h.max()),
-                                **{k: v for k, v in prog.items() if k in ('mean_depth_m', 'done', 'pile_m3')})
+                                **{k: v for k, v in prog.items() if k in ('mean_depth_m', 'done', 'pile_m3', 'box_m3')})
                 soil_txt = (f"\n\n흙 {MATERIAL_KO[soil.p.name]}  안식각 {soil.p.repose_deg:.0f}° · 자립고 "
                             f"{soil.p.stand_height:.2f} m · L {soil.p.swell:.2f}\n"
                             f"절삭 깊이 {c.depth_m * 100:.1f} cm  저항 {np.linalg.norm(c.cut_force):.0f} N"
                             f" (최대 {soil_hud['max_force_n']:.0f})\n"
                             f"흙 토크/한계  {np.array2string(np.abs(tau_soil[:3]) / tau_max[:3], precision=2)}\n"
-                            f"버킷 {soil.load * 1e3:.2f} / {soil.b.capacity * 1e3:.2f} L  ({soil.load_mass:.2f} kg)\n"
+                            f"버킷 {soil.load * 1e3:.2f} L / 평적 {soil.b.capacity * 1e3:.2f} · 고봉 {soil.heaped_capacity * 1e3:.2f} L"
+                            f"  ({soil.load_mass:.2f} kg)\n"
                             f"깎음 {(soil.totals['cut_bank_m3'] + soil.totals['cut_loose_m3']) * 1e3:.1f} L · "
                             f"쏟음 {soil.totals['spilled_m3'] * 1e3:.1f} L · 밀림 {soil.totals['pushed_m3'] * 1e3:.1f} L\n"
                             + (f"터파기 평균 깊이 {prog['mean_depth_m'] * 100:.1f} / {site.target[2] * 100:.0f} cm  "
                                f"(최소 {prog['min_depth_m'] * 100:.1f}) · {prog['done'] * 100:.0f} %"
+                               + (f"\n목표보다 깊게 판 흙 {prog['overdig_target_m3'] * 1e3:.2f} L"
+                                  if prog['overdig_target_m3'] > 1e-6 else '')
                                if site.kind == 'trench' else
-                               f"더미 남은 부피 {prog['pile_m3'] * 1e3:.1f} / {prog['pile0_m3'] * 1e3:.1f} L"))
+                               f"더미 남은 부피 {prog['pile_m3'] * 1e3:.1f} / {prog['pile0_m3'] * 1e3:.1f} L")
+                            + (f"\n덤프 상자 {prog['box_m3'] * 1e3:.1f} / {prog['box_capacity_m3'] * 1e3:.1f} L"
+                               f" (넘침 {prog['box_overflow_m3'] * 1e3:.1f} L)\n보낸 트럭 {prog['trucks']} 대 · "
+                               f"{prog['shipped_m3'] * 1e3:.1f} L  (T = 트럭 교대)" if 'box_m3' in prog else ''))
             if args.out:
                 trace.append(dict(t=t, q=q_now.tolist(), tgt=tgt.tolist(), lever=lever.tolist(), u=valves.u.tolist(),
+                                  driving=driving, track_v=drive.v.tolist(),
+                                  **({} if not free else dict(base_xy=p[:2].tolist(), yaw_deg=yaw_deg)),
                                   effort_frac=(eff / tau_max).tolist(), **soil_rec,
+                                  guide_tip=np.round(guide_r.tip, 4).tolist(), guide_to_ref_m=guide_r.to_ref,
+                                  guide_state=guide_r.state(),
                                   **({} if st is None else dict(tilt_deg=st.tilt_deg, pitch_deg=st.pitch_deg,
                                                                 roll_deg=st.roll_deg, clearance_m=st.clearance_m.tolist(),
                                                                 slide_m=slide))))
             if panel:
+                drive_txt = ''
+                if tracks is not None:
+                    v_body, w_body = drive.body_twist()
+                    drive_txt = (f"\n\n{'▶ 이동 모드 (TAB = 작업)' if driving else '작업 모드 (TAB = 이동)'}\n"
+                                 f"궤도 좌/우 {drive.v[0] * 100:+.0f} / {drive.v[1] * 100:+.0f} cm/s  "
+                                 f"(명령 {v_body * 100:+.0f} cm/s · {np.degrees(w_body):+.0f}°/s)\n"
+                                 f"위치 ({p[0]:+.2f}, {p[1]:+.2f}) m · 하부 방향 {yaw_deg:+.0f}° · 시작점에서 "
+                                 f"{hud['travel_m']:.2f} m")
                 panel[0](f"관절 (deg)  {np.array2string(np.degrees(q_now[:3]), precision=1)}\n"
                          f"밸브 u  {np.array2string(valves.u, precision=2)}  (선회 {'사용' if swing else '잠금'})\n"
                          f"토크/한계  {np.array2string(eff / tau_max, precision=2)}\n"
@@ -410,15 +757,19 @@ def run(args, app, report):
                          + ('하부 고정' if st is None else
                             f"{st.summary()}\n{lifts.panel_line()}\n밀림 {slide * 100:.1f} cm "
                             f"(최대 {hud['max_slide_m'] * 100:.1f} cm)")
-                         + soil_txt + f"\n\nsim {t:.0f} s")
+                         + drive_txt + soil_txt + f"\n\nsim {t:.0f} s",
+                         title0 + (' — 이동 모드' if driving else '')
+                         + (f' — {speed:g}× 느리게' if realtime and speed < 1 else ''))
             if step % int(2 * I.PHYSICS_HZ) == 0:
                 print(f"  t={t:5.1f}s q {np.round(q_now, 2)}  토크/한계 {np.round(eff / tau_max, 2)}"
                       + ('' if st is None else f"  기울기 {st.tilt_deg:.1f}° 들림 {max(0., st.clearance_m.max()) * 1000:.1f} mm"
                                                f" 밀림 {slide * 1000:.1f} mm")
+                      + ('' if not drive.moving else f"  주행 xy ({p[0]:+.2f}, {p[1]:+.2f}) 방향 {yaw_deg:+.0f}°")
                       + ('' if soil is None else
                          f"  흙: 깊이 {soil.last.depth_m * 100:.1f} cm 저항 {np.linalg.norm(soil.last.cut_force):.0f} N"
                          f" 버킷 {soil.load * 1e3:.2f} L"
                          + (f" 터파기 {soil_rec['mean_depth_m'] * 100:.1f} cm ({soil_rec['done'] * 100:.0f} %)"
+                            + (f" 상자 {soil_rec['box_m3'] * 1e3:.1f} L" if 'box_m3' in soil_rec else '')
                             if site.kind == 'trench' else f" 더미 {soil_rec['pile_m3'] * 1e3:.1f} L")), flush=True)
         if args.max_s and t >= args.max_s and t >= keys.script_end:
             break
@@ -426,15 +777,20 @@ def run(args, app, report):
     if realtime:
         print(f'  실시간 비 {step / I.PHYSICS_HZ / max(wall, 1e-9):.2f} (sim/wall) · 화면 {rt["renders"] / max(wall, 1e-9):.0f} fps',
               flush=True)
-    report.update(realtime=realtime, render_fps=rt['renders'] / max(wall, 1e-9) if realtime else None)
+    report.update(realtime=realtime, render_fps=rt['renders'] / max(wall, 1e-9) if realtime else None,
+                  time_scale_final=speed if realtime else None)
     report.update(stance=args.stance, sim_s=step / I.PHYSICS_HZ, wall_s=wall, steps=step,
                   q_final=np.asarray(robot.get_joint_positions()).ravel()[arm].tolist(),
                   max_effort_frac=hud['max_effort_frac'].tolist(), max_slide_m=hud['max_slide_m'],
                   max_lift_m=lifts.max_lift_m, max_tilt_deg=lifts.max_tilt_deg, lift_events=lifts.events,
+                  travel_m=hud['travel_m'], travel_odometer_m=drive.odometer_m,
+                  max_travel_tilt_deg=hud['max_travel_tilt_deg'],
+                  **({} if not free else dict(base_final_xy=base_pose()[0][:2].tolist(),
+                                              base_final_yaw_deg=float(np.degrees(np.arctan2(*base_pose()[1][[1, 0], 0]))))),
                   finite=bool(np.isfinite(robot.get_joint_positions()).all()))
     if soil is not None:
         report.update(site=args.site, material=soil.p.name, soil_progress=site.progress(),
-                      soil_totals=dict(soil.totals), soil_load_m3=soil.load,
+                      soil_totals=dict(soil.totals), soil_load_m3=soil.load, soil_heaped_m3=soil.heaped_capacity,
                       soil_ledger_drift_m3=soil.invariant() - inv0,
                       soil_max_force_n=soil_hud['max_force_n'], soil_max_depth_m=soil_hud['max_depth_m'],
                       soil_max_load_kg=soil_hud['max_load_kg'], soil_max_tau_frac=soil_hud['max_tau_frac'].tolist())

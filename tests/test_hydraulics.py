@@ -56,7 +56,8 @@ def test_bucket_calibration_and_link_ratio():
 
 
 def test_bucket_linkage_matches_encoder_calibration():
-    """보기용 4 절 링크(REAL_BUCKET_LINKAGE, FIT)의 가이드 링크 각이 실측 엔코더 보정식과 맞는다 (영점만 다름, RMS < 1°)."""
+    """보기용 4 절 링크(REAL_BUCKET_LINKAGE, FIT)의 가이드 링크 각이 실측 엔코더 보정식과 맞는다 (부호·영점은 모름, RMS < 2°).
+    11-21 PC490 배치(H 핀을 등 쪽 3.3 cm 로)부터 1.53° — 예전 입 쪽 1.6 cm 는 0.53° 였지만 링크가 버킷 속을 지났다."""
     from excavator_core import real_design as RD
     c = H.BucketCalib()
     qs = np.linspace(c.q_lo, c.q_hi, 60)
@@ -66,8 +67,8 @@ def test_bucket_linkage_matches_encoder_calibration():
         g.append(np.arctan2(J[1] - S[1], J[0] - S[0]))
     g = np.degrees(np.unwrap(g))
     x = c.x_of_q(qs)
-    r = (g - x) - np.mean(g - x)
-    assert np.sqrt(np.mean(r ** 2)) < 1.0
+    rms = min(np.sqrt(np.mean(((s * g - x) - np.mean(s * g - x)) ** 2)) for s in (1.0, -1.0))
+    assert rms < 2.0
 
 
 def test_lever_to_u_uses_action_range():
@@ -76,12 +77,14 @@ def test_lever_to_u_uses_action_range():
     assert np.allclose(H.lever_to_u([0, 0, 0]), 0.0)
 
 
-def test_measured_valves_teleop_rates_and_swing_lock():
-    """키를 2 s 누르면 목표가 실측 속도로 움직인다 (팔이 목표를 그대로 따른다고 두고). 선회 키는 기본 잠금."""
+@pytest.mark.parametrize('swing', [None, False])
+def test_measured_valves_teleop_rates_and_swing_lock(swing):
+    """팔은 실측 속도로 움직이고 선회는 기본 허용, 명시적으로 끄면 잠긴다."""
     q0 = np.array([-0.75, 1.6, 0.9, 0.0])
     lo = np.array([I.REAL_JOINT_LIMITS[n][0] for n in I.JOINT_NAMES])
     hi = np.array([I.REAL_JOINT_LIMITS[n][1] for n in I.JOINT_NAMES])
-    v = H.MeasuredValves(q0, stall_torque=1e9, lo=lo, hi=hi, stiffness=I.REAL_DRIVE_STIFFNESS)
+    options = {} if swing is None else {'swing': swing}
+    v = H.MeasuredValves(q0, stall_torque=1e9, lo=lo, hi=hi, stiffness=I.REAL_DRIVE_STIFFNESS, **options)
     q = q0.copy()
     for _ in range(int(2 * I.PHYSICS_HZ)):
         q = v.step([1, 1, 0, 1], q)                     # 붐 내림 · 암 접기 · 선회 키 (붐 올림은 2 s 안에 한계에 닿는다)
@@ -90,11 +93,15 @@ def test_measured_valves_teleop_rates_and_swing_lock():
     moved = np.degrees(q - q0)
     assert moved[0] == pytest.approx(exp_boom * (2 - 0.040 - 0.023), rel=0.05)
     assert moved[1] == pytest.approx(exp_stick * (2 - 0.035 - 0.010), rel=0.05)
-    assert moved[2] == 0.0 and moved[3] == 0.0          # 버킷 안 누름 · 선회 잠금
+    assert moved[2] == 0.0                            # 버킷 안 누름
+    if swing is None:
+        assert moved[3] > 0.0                         # 기본 선회 허용
+    else:
+        assert moved[3] == 0.0                        # 명시적 선회 잠금
     assert np.all(np.abs(np.radians(moved[:2])) / 2 <= v.v_max[:2] + 1e-9)
 
 
 def test_measured_limits_and_velocity_constants():
     assert np.degrees(I.REAL_JOINT_LIMITS["bucket"]) == pytest.approx((-32.0, 119.0))
     assert [I.REAL_JOINT_MAX_VELOCITY[n] for n in ("boom", "stick", "bucket")] == [0.42, 0.49, 1.37]
-    assert not I.REAL_SWING_USED
+    assert I.REAL_SWING_USED

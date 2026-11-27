@@ -35,23 +35,6 @@ def _quat_z_to(u):
     return tuple(q / np.linalg.norm(q))
 
 
-def _length_range(n=600, seed=0):
-    """관절 범위에서 실린더별 (최소, 최대) 핀 거리 — core FK(urdf.link_pose)로 (관절 끝 자세도 넣는다)."""
-    from excavator_core import urdf as U
-    text = U.build_real_urdf()
-    lo = np.array([I.REAL_JOINT_LIMITS[k][0] for k in I.JOINT_NAMES[:3]])
-    hi = np.array([I.REAL_JOINT_LIMITS[k][1] for k in I.JOINT_NAMES[:3]])
-    corners = np.array(np.meshgrid(*zip(lo, hi), indexing="ij")).reshape(3, -1).T
-    qs = np.vstack([np.random.default_rng(seed).uniform(lo, hi, (n, 3)), corners])
-    qs = np.c_[qs, np.zeros(len(qs))]
-    L = []
-    for q in qs:
-        poses = {k: U.link_pose(text, q, k) for k in LINKS}
-        L.append([np.linalg.norm(b - a) for _, a, b, _, _ in RS.hyd_cylinder_segments(poses)])
-    L = np.array(L)
-    return L.min(0), L.max(0)
-
-
 def srgb_to_linear(c):
     """sRGB → 선형 (URDF importer 가 색을 이렇게 바꾼다: 0.9 → 0.787)."""
     c = np.asarray(c, float)
@@ -111,7 +94,8 @@ class HydCylinders:
     def __init__(self, stage, root="/World/RealMovingParts"):
         Cc = I.REAL_COLORS
         mats = {k: make_material(stage, f"{root}/Looks/{k}", Cc[k], *FINISH[k]) for k in ("paint", "rod", "charcoal")}
-        lmin, lmax = _length_range()
+        from excavator_core.real_design import cylinder_length_range
+        lmin, lmax = cylinder_length_range()
         self.barrel = 0.95 * lmin
         self.rod = lmax - 0.9 * self.barrel
         self.cyl = []
@@ -119,16 +103,17 @@ class HydCylinders:
             seg = lambda part, r, m: _Segment(stage, f"{root}/{name}_{part}", mats[m], r)
             self.cyl.append(dict(barrel=seg("barrel", rb, "paint"), rod=seg("rod", rr, "rod"),
                                  cap=seg("cap", rb * 1.05, "paint"), gland=seg("gland", rb * 1.12, "paint"),
-                                 seal=seg("seal", rr * 1.45, "charcoal"), eye=seg("rod_eye", rr * 1.6, "rod"), rb=rb))
+                                 seal=seg("seal", rr * 1.45, "charcoal"), eye=seg("rod_eye", rr * I.REAL_LINKAGE_VISUAL["rod_eye_k"], "rod"), rb=rb))
         self.sw = I.REAL_STICK_WIDTH_M / 2
-        self.guide = [_Segment(stage, f"{root}/guide_link_{k}", mats["paint"], bar=(0.006, 0.0025)) for k in range(2)]
-        self.hlink = [_Segment(stage, f"{root}/h_link_{k}", mats["paint"], bar=(0.007, 0.0030)) for k in range(2)]
+        LV = self.LV = I.REAL_LINKAGE_VISUAL                 # 치수는 core linkage_clearance 와 공용
+        self.guide = [_Segment(stage, f"{root}/guide_link_{k}", mats["paint"], bar=LV["guide_bar"]) for k in range(2)]
+        self.hlink = [_Segment(stage, f"{root}/h_link_{k}", mats["paint"], bar=LV["h_bar"]) for k in range(2)]
         # 눈 반경: 놓는 순서(+가이드 2 · +H 2 · −가이드 2 · −H 2)와 같게 (검토 2차: 뒤바뀌어 있었다)
         self.eyes = [_Segment(stage, f"{root}/link_eye_{k}", mats["paint"], r) for k, r in
-                     enumerate((0.0055, 0.0055, 0.0060, 0.0060, 0.0055, 0.0055, 0.0060, 0.0060))]
-        self.web = _Segment(stage, f"{root}/h_link_web", mats["paint"], bar=(0.006, 0.004))
-        self.gussets = [_Segment(stage, f"{root}/h_link_gusset_{k}", mats["paint"], bar=(0.004, 0.003)) for k in range(2)]
-        self.pinJ = _Segment(stage, f"{root}/link_pin", mats["rod"], 0.0040)
+                     enumerate([LV["guide_eye_r"]] * 2 + [LV["h_eye_r"]] * 2 + [LV["guide_eye_r"]] * 2 + [LV["h_eye_r"]] * 2)]
+        self.web = _Segment(stage, f"{root}/h_link_web", mats["paint"], bar=LV["web_bar"])
+        self.gussets = [_Segment(stage, f"{root}/h_link_gusset_{k}", mats["paint"], bar=LV["gusset_bar"]) for k in range(2)]
+        self.pinJ = _Segment(stage, f"{root}/link_pin", mats["rod"], LV["pin_r"])
         black = make_material(stage, f"{root}/Looks/hose", I.REAL_COLORS["black"], 0.7, 0.0)
         self.hoses = [[_Segment(stage, f"{root}/joint_hose_{h}_{k}", black, I.REAL_DESIGN["hose_r"]) for k in range(13)]
                       for h in range(2)]
@@ -149,7 +134,9 @@ class HydCylinders:
         ys = link_poses["stick"][0][:, 1]
         k = 0
         for i, sgn in enumerate((1.0, -1.0)):
-            for seg, p0, off, w in ((self.guide[i], S, self.sw + 0.004, 0.0025), (self.hlink[i], E, self.sw + 0.008, 0.003)):
+            LV = self.LV
+            for seg, p0, off, w in ((self.guide[i], S, self.sw + LV["guide_dy"], LV["guide_bar"][1]),
+                                    (self.hlink[i], E, self.sw + LV["h_dy"], LV["h_bar"][1])):
                 a, bb = p0 + ys * sgn * off, J + ys * sgn * off
                 d = bb - a
                 L = float(np.linalg.norm(d))
@@ -165,12 +152,14 @@ class HydCylinders:
         n_w = Rs @ np.array([-ul[2], 0.0, ul[0]])
         from excavator_core.real_design import H_WEB_T
         m = E + H_WEB_T * (J - E)
-        mw = m - 0.010 * n_w
-        self.web.place(mw - ys * 0.029, ys, 0.058, side=uu)
+        mw = m - self.LV["web_off"] * n_w
+        wh = self.LV["web_half"]
+        self.web.place(mw - ys * wh, ys, 2 * wh, side=uu)
         for k, sgn in enumerate((1.0, -1.0)):
-            p = m + ys * sgn * 0.029
-            self.gussets[k].place(p, -n_w, 0.010, side=ys)
-        self.pinJ.place(J - ys * (self.sw + 0.011), ys, 2 * (self.sw + 0.011))
+            p = m + ys * sgn * wh
+            self.gussets[k].place(p, -n_w, self.LV["web_off"], side=ys)
+        ph = self.sw + self.LV["pin_dy"]
+        self.pinJ.place(J - ys * ph, ys, 2 * ph)
         from excavator_core.real_design import joint_hoses   # 붐–암 관절 유연 호스 (두 링크 자세로 매 step)
         for segs, pts in zip(self.hoses, joint_hoses(link_poses)):
             for seg, a, b in zip(segs, pts[:-1], pts[1:]):

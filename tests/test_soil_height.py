@@ -59,8 +59,8 @@ def _reach(z, tol=0.01):
 def test_cut_site_pile_in_front_and_reachable():
     s = SH.make_site("cut")
     f, c = s.field, I.REAL_CUT_SITE
-    assert s.rigid_floor_z == 0.0 and (f.floor == 0).all()
-    assert f.h.max() == pytest.approx(c["height"])
+    assert s.rigid_floor_z == -I.REAL_SITE_GROUND["depth"]           # 땅은 터파기와 같다 (아래 test_sites_dig_...)
+    assert f.h.max() == pytest.approx(c["height"], abs=f.res * np.tan(np.radians(c["slope_deg"])))   # 원뿔 꼭짓점은 칸 사이
     assert np.degrees(np.arctan(f.max_slope())) <= c["slope_deg"] + 0.5     # 모든 프리셋 안식각보다 완만 → 처음부터 안정
     assert c["slope_deg"] < min(m["repose_deg"] for m in I.REAL_SOIL_MATERIALS.values())
     X, Y = f.centers()
@@ -68,10 +68,35 @@ def test_cut_site_pile_in_front_and_reachable():
     assert f.h[np.abs(Y) < 0.05][X[np.abs(Y) < 0.05] > c["toe_x"] + 0.02].min() >= 0.0
     x_crest = c["toe_x"] + c["height"] / np.tan(np.radians(c["slope_deg"]))
     assert _reach(c["height"])[1] > x_crest + 0.05                    # 마루를 넘어 위까지 깎을 수 있다
-    assert c["toe_x"] > RS_TRACK_FRONT + 0.1
+    assert c["toe_x"] > RS_TRACK_FRONT + 0.04                         # 궤도 앞끝과 안 붙는다
+    k = f.h > 0.005                                                    # 작은 원뿔 (11-23): 팔 방향 앞, 날끝 범위 안
+    assert X[k].max() < 0.8 and np.abs(Y[k]).max() < 0.25
+    assert _reach(0.0)[1] > X[k].max()                                 # 먼 발치까지 원지반 높이에서 닿는다
 
 
 RS_TRACK_FRONT = I.REAL_TRACK_CENTER_X_M + I.REAL_TRACK_LENGTH_M / 2
+
+
+@pytest.mark.parametrize("kind", ["cut", "trench"])
+def test_sites_dig_soil_all_around_the_machine(kind):
+    """11-25 사용자 "목표 말고는 딱딱해 안 파진다 — 굴착기 중심 1.8 × 1.8 m 는 흙처럼": 두 작업장 모두 굴착기 밑 pad·
+    덤프 상자 밑만 단단하고, 선회축 둘레 ±0.9 m 는 원지반 아래 depth 까지 흙. 날끝 도달 원 전체가 높이맵 안."""
+    s = SH.make_site(kind)
+    f, g = s.field, I.REAL_SITE_GROUND
+    assert s.rigid_floor_z == -g["depth"] and s.pad is not None
+    X, Y = f.centers()
+    (xa, xb), (ya, yb) = (f.x0, f.x0 + f.shape[0] * f.res), (f.y0, f.y0 + f.shape[1] * f.res)
+    assert xa <= -0.9 + 1e-9 and xb >= 0.9 and ya <= -0.9 + 1e-9 and yb >= 0.9 - 1e-9
+    on_pad = (X >= g["pad_x"][0]) & (X < g["pad_x"][1]) & (np.abs(Y) < g["pad_half_width"])
+    hard = on_pad | s.blocked
+    assert (f.floor[hard] == 0).all() and (f.floor[~hard] == -g["depth"]).all()
+    assert (~hard)[(np.abs(X) < 0.9) & (np.abs(Y) < 0.9)].mean() > 0.9   # 1.8 × 1.8 m 의 9 할 넘게 흙
+    lo, hi = _reach(0.0)
+    assert hi < min(-xa, xb, -ya, yb)                                 # 어느 선회각이든 날끝 도달 원이 높이맵 안
+    # 오프라인 텔레옵: 목표 밖(오른쪽 40°)·뒤(180°)에서도 버킷이 찬다
+    for cab in (np.radians(-40.0), np.pi):
+        _, soil, _ = _drive(kind, "S:1.5,Q:1.6,W:3.5,D:1.5", cab=cab)
+        assert soil.totals["taken_m3"] == pytest.approx(soil.heaped_capacity, rel=1e-6)   # 고봉까지
 
 
 def test_trench_site_depth_pad_and_target_reachable():
@@ -80,7 +105,8 @@ def test_trench_site_depth_pad_and_target_reachable():
     assert s.rigid_floor_z == -c["depth"] and (f.h == 0).all()
     X, Y = f.centers()
     on_pad = (X >= c["pad_x"][0]) & (X < c["pad_x"][1]) & (np.abs(Y) < c["pad_half_width"])
-    assert (f.floor[on_pad] == 0).all() and (f.floor[~on_pad] == -c["depth"]).all()
+    boxed = s.blocked                                                 # 덤프 상자 자리도 못 판다
+    assert (f.floor[on_pad | boxed] == 0).all() and (f.floor[~(on_pad | boxed)] == -c["depth"]).all()
     # 궤도는 pad 안에 선다
     half_track_y = I.REAL_TRACK_GAUGE_M / 2 + I.REAL_TRACK_SHOE_WIDTH_M / 2
     assert c["pad_half_width"] > half_track_y and c["pad_x"][1] > RS_TRACK_FRONT
@@ -89,7 +115,13 @@ def test_trench_site_depth_pad_and_target_reachable():
     assert c["target_x"][0] > c["pad_x"][1]
     assert 2 * c["target_half_width"] > I.REAL_BUCKET_WIDTH_M
     p = s.progress()
-    assert p["done"] == 0 and p["target_m3"] == pytest.approx(0.37 * 0.16 * 0.2, rel=0.03)
+    assert s.target[2] == c["target_depth"] < c["depth"]                 # 목표(12 cm)보다 더 팔 수 있다(바닥 20 cm)
+    assert p["done"] == 0 and p["target_m3"] == pytest.approx(0.37 * 0.16 * c["target_depth"], rel=0.03)
+    m = s._mask(*s.target[:2])
+    f.h[m] = -c["depth"]                                              # 바닥까지 다 팠다 → 목표 100 % + 과굴착
+    p = s.progress()
+    assert p["done"] == pytest.approx(1.0)
+    assert p["overdig_target_m3"] == pytest.approx(p["target_m3"] * (c["depth"] / c["target_depth"] - 1))
 
 
 # ── 안식각 · 자립고 ─────────────────────────────────────────────────
@@ -170,9 +202,9 @@ def test_joint_torques_are_virtual_work():
     assert tau_down[0] > 0                                           # 아래로 누르면 붐 내림(+) 쪽
 
 
-def _drive(site_kind, script, mat="default"):
+def _drive(site_kind, script, mat="default", cab=0.0):
     """오프라인 텔레옵: 키 → 실측 유압 밸브 목표 = 관절 (물리 없음) → 흙. 흙 토크는 밸브(압력-유량)로 되돌린다."""
-    Q0 = np.array([-0.75, 1.6, 0.9, 0.0])
+    Q0 = np.array([-0.75, 1.6, 0.9, cab])
     tau_max = np.array([I.REAL_JOINT_MAX_TORQUE[n] for n in I.JOINT_NAMES])
     lo = np.array([I.REAL_JOINT_LIMITS[n][0] for n in I.JOINT_NAMES])
     hi = np.array([I.REAL_JOINT_LIMITS[n][1] for n in I.JOINT_NAMES])
@@ -212,7 +244,7 @@ TRENCH_CYCLE = "S:1.5,Q:1.6,W:3.5,D:1.5,E:2.5,S:3,A:2.5"
 def test_offline_dig_cycle_fills_dumps_and_keeps_ledger():
     site, soil, log = _drive("trench", TRENCH_CYCLE)
     t = soil.totals
-    assert t["taken_m3"] == pytest.approx(soil.b.capacity, rel=1e-6)   # 가득 담았다
+    assert t["taken_m3"] == pytest.approx(soil.heaped_capacity, rel=1e-6)   # 고봉까지 가득 담았다
     assert soil.load == pytest.approx(0.0, abs=1e-9)                   # 다 쏟았다
     assert t["spilled_m3"] == pytest.approx(t["taken_m3"], rel=1e-6)
     assert abs(soil.invariant() - SH.make_site("trench").field.volume()) < 1e-9
@@ -356,9 +388,10 @@ def test_heap_flows_as_soon_as_bucket_leaves():
     f = site.field
     hold = (np.eye(3), np.array([0.25, 0.0, 0.025]), np.zeros(3))    # 버킷 x 0.233~0.415, 아랫면 지면 위 1 mm
     soil.step(*hold, DT)
-    f.h[102:110, 80:100] += 0.12                                      # 버킷 바로 앞(x 0.42~0.50) 흐트러진 둔덕
-    f.loose[102:110, 80:100] += 0.12
-    f.mark_dirty(95, 120, 75, 105)
+    i0, j0 = (int(round((0.42 - f.x0) / f.res)), int(round((-0.10 - f.y0) / f.res)))
+    f.h[i0:i0 + 8, j0:j0 + 20] += 0.12                                # 버킷 바로 앞(x 0.42~0.50, y ±0.10) 흐트러진 둔덕
+    f.loose[i0:i0 + 8, j0:j0 + 20] += 0.12
+    f.mark_dirty(i0 - 7, i0 + 18, j0 - 5, j0 + 25)
     for _ in range(800):
         soil.step(*hold, DT)
         soil.relax()
@@ -373,3 +406,202 @@ def test_heap_flows_as_soon_as_bucket_leaves():
         soil.relax()
     assert f.volume() == pytest.approx(v0, abs=1e-12)
     assert np.degrees(np.arctan(f.max_slope())) <= DRY.repose_deg + 1.0
+
+
+# ── 덤프 상자 (터파기, 11-21) ─────────────────────────────────────────
+Q_DUMP = np.array([-1.044, 0.916, -0.182, np.radians(45.0)])          # 붐 올림 · 버킷 폄 · 왼쪽 45° → 입술이 상자 가운데 위
+Q_DUMP_NEAR = np.array([-1.183, 2.442, -0.055, np.radians(45.0)])     # 암 접음 → 뒷문(굴착기) 쪽 끝 위
+Q_DUMP_FAR = np.array([-0.504, 0.608, -0.202, np.radians(45.0)])      # 암 폄 → 앞 벽(먼) 쪽 끝 위
+
+
+def test_dump_box_holds_the_trench_and_sits_45_deg_left():
+    s = SH.make_site("trench")
+    b, c = s.box, I.REAL_TRENCH_SITE
+    (xa, xb), (ya, yb), depth = s.target
+    bank = (xb - xa) * (yb - ya) * depth
+    swell_max = max(SH.SoilParams.from_name(n).swell for n in I.REAL_SOIL_MATERIALS)
+    assert b.capacity >= bank * swell_max                             # 가장 부푼 흙으로도 목표 부피가 다 들어간다
+    assert b.capacity == pytest.approx(0.44 * 0.20 * 0.11)
+    ang = np.degrees(np.arctan2(b.center[1], b.center[0]) - np.arctan2((ya + yb) / 2, (xa + xb) / 2))
+    assert ang == pytest.approx(45.0, abs=1.0)                        # 터파기 방향에서 왼쪽으로 45°
+    dims = np.array([b.x[1] - b.x[0], b.y[1] - b.y[0], b.rim_z - b.floor_z])
+    assert dims[0] / dims[1] == pytest.approx(2.2) and 0.4 < dims[2] / dims[1] < 0.7   # 적재함 비율 (길쭉·낮다)
+    # 긴 변(앞 = 높은 벽 쪽)이 선회 반경 방향 — 선회해 쏟는 팔 방향과 일직선 (11-23), 뒷문이 굴착기 쪽
+    assert b.axis @ (b.center / np.linalg.norm(b.center)) == pytest.approx(1.0)
+    assert np.linalg.norm(b.to_world(b.x[1], 0.0)) > np.linalg.norm(b.to_world(b.x[0], 0.0))
+    blocked = s.blocked
+    X, Y = s.field.centers()
+    assert blocked.sum() * s.field.cell_area == pytest.approx(0.46 * 0.22, rel=0.03)   # 칸 중심이 테두리 안인 칸
+    assert not (blocked & s._mask((xa, xb), (ya, yb))).any()
+    (pa, pb), (qa, qb) = s.pad
+    assert not (blocked & (X >= pa) & (X < pb) & (Y >= qa) & (Y < qb)).any()
+    C = b.outer_corners()
+    half_track_y = I.REAL_TRACK_GAUGE_M / 2 + I.REAL_TRACK_SHOE_WIDTH_M / 2
+    assert C[:, 1].min() > half_track_y                                # 궤도 옆 밖
+    tail = float(-I.REAL_UPPER_PROFILE[:, 0].min())                   # 상부 꼬리 반경 — 선회해도 안 닿는다
+    assert np.hypot(*C.T).min() > np.hypot(tail, I.REAL_UPPER_HALF_WIDTH_M) + 0.08
+    R, p = _bucket_pose(Q_DUMP)                                       # 관절 한계 안에서 상자 가운데 위에 쏟을 수 있다
+    lip = SH._to_world(R, p, SH.BucketGeom.real().lip)
+    drop = lip[np.argmin(lip[:, 2])]
+    assert b.contains(*drop[:2]) and np.hypot(*(drop[:2] - b.center)) < 0.02
+    assert SH._to_world(R, p, SH.bucket_polygon())[:, 2].min() > b.rim("front") + 0.05
+    L = I.REAL_JOINT_LIMITS
+    assert all(L[n][0] <= v <= L[n][1] for n, v in zip(("boom", "stick", "bucket"), Q_DUMP[:3]))
+    for q, u_want in ((Q_DUMP_NEAR, b.x[0] + 0.04), (Q_DUMP_FAR, b.x[1] - 0.04)):   # 같은 선회각에서 붐·암만 바꿔
+        assert all(L[n][0] <= v <= L[n][1] for n, v in zip(("boom", "stick", "bucket"), q[:3]))   # 뒷문 쪽·앞 벽 쪽 끝까지
+        R, p = _bucket_pose(q)
+        lip = SH._to_world(R, p, SH.BucketGeom.real().lip)
+        u, v = b.to_local(*lip[np.argmin(lip[:, 2])][:2])
+        assert abs(u - u_want) < 0.03 and abs(v) < 0.01
+        assert SH._to_world(R, p, SH.bucket_polygon())[:, 2].min() > b.rim("front") + 0.02
+
+
+def _bucket_pose(q):
+    from excavator_core.guidance import link_frames
+    return link_frames(q)["bucket"]
+
+
+def test_dump_into_box_keeps_ledger():
+    s = SH.make_site("trench")
+    soil = SH.BucketSoil(s, DEFAULT)
+    soil.load = soil.b.capacity                                       # 가득 찬 버킷
+    v0 = soil.invariant()
+    R, p = _bucket_pose(Q_DUMP)
+    for _ in range(300):
+        soil.step(R, p, np.zeros(3), DT)
+        soil.relax()
+    assert soil.load == pytest.approx(0.0, abs=1e-12)                 # 다 쏟았다 …
+    assert s.box.volume() == pytest.approx(soil.b.capacity)           # … 전부 상자 안에
+    assert soil.totals["boxed_m3"] == pytest.approx(soil.b.capacity)
+    assert (s.field.h == 0).all()                                     # 바깥 흙은 그대로
+    assert soil.invariant() == pytest.approx(v0, abs=1e-12)
+    assert s.progress()["box_m3"] == pytest.approx(soil.b.capacity)
+    soil.reset()                                                      # R = 흙 처음대로 (상자도 빈다)
+    assert s.box.volume() == 0 and soil.invariant() == pytest.approx(0.0, abs=1e-12)
+
+
+def test_dump_box_overflows_over_the_wall_and_blocks_outside_soil():
+    s = SH.make_site("trench")
+    soil = SH.BucketSoil(s, DRY)
+    b, f = s.box, s.field
+    v0 = soil.invariant()
+    blocked = s.blocked
+    X, Y = f.centers()
+    near = ~blocked & (b.outer_distance(X, Y) < 0.06)
+    put = 0.0
+    while put < 1.6 * b.capacity:                                    # 상자 용량의 1.6 배를 가운데에 쏟는다
+        put += b.deposit(*b.center, 2e-4)
+        soil.relax()
+    for _ in range(3000):
+        soil.relax()
+    for side, sl in (("back", (0, slice(None))), ("front", (-1, slice(None))),
+                     ("right", (slice(None), 0)), ("left", (slice(None), -1))):
+        assert (b.field.h[sl] <= b.rim(side) + 1e-9).all()             # 벽에 붙은 흙은 벽 위끝까지
+    assert b.field.h.max() > b.rim_z + 0.03                          # 가운데는 수북이 (고봉)
+    assert b.volume() > b.capacity
+    assert b.overflow_m3 > 0.1 * b.capacity                           # 넘친 흙은 …
+    assert f.volume() == pytest.approx(b.overflow_m3)                 # … 벽 바깥 흙으로 (부피 그대로)
+    assert f.h[near].max() > 0.01 and (f.h[blocked] == 0).all()       # 상자 자리(바닥·벽 밑)엔 안 들어간다
+    assert soil.invariant() == pytest.approx(v0 + put, abs=1e-9)     # 1 µL (완화 수천 번의 부동소수 누적)
+
+
+def test_cut_site_has_the_same_dump_box_and_truck_swap():
+    s = SH.make_site("cut")
+    b, f, c = s.box, s.field, I.REAL_CUT_SITE
+    t = SH.make_site("trench").box
+    assert (b.x, b.y, b.capacity, b.rim_z, b.yaw) == (t.x, t.y, t.capacity, t.rim_z, t.yaw)   # 터파기와 같은 상자·자리·
+    assert np.allclose(b.origin, t.origin)                             # 방향 (왼쪽 45°, 긴 변 반경 방향)
+    ang = np.degrees(np.arctan2(b.center[1], b.center[0]))           # 더미는 팔 방향(방위 0°, y = 0 대칭) 앞
+    assert ang == pytest.approx(45.0, abs=1.0)
+    assert (f.h[s.blocked] == 0).all()                                 # 상자 자리엔 더미가 없다
+    assert np.degrees(np.arctan(f.max_slope())) <= c["slope_deg"] + 0.5   # 상자 둘레도 같은 경사 — 처음부터 안정
+    p0 = s.progress()
+    assert p0["box_m3"] == 0 and p0["trucks"] == 0
+    # 10 스쿱 이내 (11-23): 가장 많이 부푸는 흙도 버킷 70 %(≈ 1 L, GUI 평균 1.23 L)로 10 번, 상자 하나에 다 들어간다
+    soil = SH.BucketSoil(s, DEFAULT)
+    loose = p0["pile0_m3"] * max(SH.SoilParams.from_name(n).swell for n in I.REAL_SOIL_MATERIALS)
+    assert loose < 10 * 0.7 * soil.b.capacity and loose < b.capacity
+    # 트럭 교대: 비우고 대수·부피를 센다, 장부에 보낸 흙이 남는다
+    soil.load = soil.b.capacity
+    v0 = soil.invariant()
+    R, p = _bucket_pose(Q_DUMP)
+    for _ in range(300):
+        soil.step(R, p, np.zeros(3), DT)
+        soil.relax()
+    assert b.volume() == pytest.approx(soil.b.capacity)
+    assert b.swap() == pytest.approx(soil.b.capacity) and b.volume() == 0
+    assert b.swap() == 0.0                                            # 빈 상자는 안 센다
+    assert (b.trucks, b.shipped_m3) == (1, pytest.approx(soil.b.capacity))
+    assert soil.invariant() == pytest.approx(v0, abs=1e-12)
+    assert s.progress()["shipped_m3"] == pytest.approx(soil.b.capacity)
+    soil.reset()
+    assert b.trucks == 0 and b.shipped_m3 == 0.0
+
+
+# ── 고봉·흘림 (11-25 사용자 "실제로는 흙이 버킷 위로도 쌓이고, 옮기다 떨어뜨리기도 한다") ──────
+def _mouth_up(tilt_deg=0.0):
+    """입 법선이 world 위(+z)를 보는 버킷 링크 회전 (+ 팔 평면 안에서 tilt_deg 만큼 더 기울임)."""
+    nx, nz = SH.BucketGeom.real().mouth_normal
+    beta = np.arctan2(-nx, nz) + np.radians(tilt_deg)
+    c, s = np.cos(beta), np.sin(beta)
+    return np.array([[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]])
+
+
+def test_heaped_capacity_like_iso_rating():
+    b = SH.BucketGeom.real()
+    a, w = b.mouth_len, b.inner_width
+    iso = w * w * (3 * a - w) / 12                                    # ISO 7451 · SAE J296 산적: 입 위 1:1 모임지붕
+    for name, m in I.REAL_SOIL_MATERIALS.items():
+        soil = SH.BucketSoil(SH.make_site("trench"), SH.SoilParams.from_name(name))
+        assert soil.heap_capacity == pytest.approx(np.tan(np.radians(m["repose_deg"])) * iso)
+        assert 1.1 < soil.heaped_capacity / b.capacity < 1.25          # 산적 / 평적 ≈ 1.2 (보통 굴착기 버킷)
+    moist = SH.BucketSoil(SH.make_site("trench"), SH.SoilParams.from_name("moist"))
+    assert moist.heap_capacity == pytest.approx(iso)                  # 안식각 45° = 1:1
+
+
+def test_heap_slides_off_when_mouth_tilts():
+    """멈춘 버킷: 입이 위를 보면 고봉까지 붙들고, 팔 평면 안에서 θ 기울면 고봉이 1 − sin²θ / sin²φ 만 남는다
+    (평적 몫은 그대로), θ ≥ φ 면 평적만 — 흘린 흙은 높이맵으로(장부 보존)."""
+    phi = DEFAULT.repose_deg
+    for tilt, keep in ((0.0, 1.0), (phi / 2, 1 - np.sin(np.radians(phi / 2)) ** 2 / np.sin(np.radians(phi)) ** 2),
+                       (phi + 5.0, 0.0)):
+        soil = SH.BucketSoil(SH.make_site("trench"), DEFAULT)
+        soil.load = soil.heaped_capacity
+        v0 = soil.invariant()
+        R, p = _mouth_up(tilt), np.array([0.5, 0.0, 0.25])
+        for _ in range(120):
+            soil.step(R, p, np.zeros(3), DT)
+            soil.relax()
+        assert soil.load == pytest.approx(soil.b.capacity + keep * soil.heap_capacity, rel=1e-6, abs=1e-9)
+        assert soil.invariant() == pytest.approx(v0, abs=1e-12)
+
+
+def test_heap_falls_off_when_bucket_accelerates():
+    """입이 위를 보는 버킷을 수평으로 a = g tan φ 로 가속 → 겉보기 중력이 φ 기울어 고봉이 다 흘러내린다(평적은 남는다).
+    떨어지는 곳 = 입의 겉보기 아래쪽 = 가속 반대쪽(뒤처지는 쪽) 가장자리."""
+    soil = SH.BucketSoil(SH.make_site("trench"), DEFAULT)
+    soil.load = soil.heaped_capacity
+    v0 = soil.invariant()
+    R, a = _mouth_up(), SH.G * np.tan(np.radians(DEFAULT.repose_deg)) * 1.05
+    p0 = np.array([0.45, 0.0, 0.25])
+    for k in range(40):                                               # 0.67 s, +y 로 가속 (선회 시작처럼 옆으로)
+        t = k * DT
+        soil.step(R, p0 + np.array([0.0, 0.5 * a * t * t, 0.0]), np.zeros(3), DT)
+    assert np.linalg.norm(soil.acc) == pytest.approx(a, rel=0.05)
+    assert soil.load == pytest.approx(soil.b.capacity, rel=1e-6)
+    assert soil.invariant() == pytest.approx(v0, abs=1e-12)
+    # 떨어지는 쪽: 같은 겉보기 가속도에서 한 step 쏟은 흙의 무게중심이 버킷 입 가운데보다 −y (뒤처지는 쪽)
+    soil = SH.BucketSoil(SH.make_site("trench"), DEFAULT)
+    soil.load = soil.heaped_capacity
+    soil.acc[:] = (0.0, a, 0.0)
+    f = soil.f
+    h0 = f.h.copy()
+    p = np.array([0.45, 0.0, 0.25])
+    res = SH.SoilContact(np.zeros(3), p, np.zeros(3), p)
+    soil._spill(R, p, DT, res, carved=False)
+    assert res.spilled_m3 > 0
+    X, Y = f.centers()
+    dh = f.h - h0
+    mouth_c = SH._to_world(R, p, soil.b.lip).mean(0)
+    assert (dh * Y).sum() / dh.sum() < mouth_c[1] - soil.b.inner_width / 4
+    assert abs((dh * X).sum() / dh.sum() - mouth_c[0]) < 0.02

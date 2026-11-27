@@ -17,8 +17,9 @@ The brick, soil (MPM), LiDAR and Isaac Lab scenes still run on the earlier **ful
 
 | Capability | What you get | Entry point |
 |---|---|---|
-| **Real scaled machine (default)** | Tracks standing on the ground (lift/tilt/slide reported), self-collision stops, PC490LC-11 look and real-time pacing. Valve response follows the **hydraulic model measured on the Jetson** (`excavator_core/hydraulics.py`): delay, first-order lag, deadzone, per-direction gain, the bucket's encoder-space link ratio, and boom+stick flow sharing. Swing is locked as on the real machine. The bucket limits (−32…119°) and joint speed limits are measured. Boom/stick limits and torques are still estimates from the old sim. | `sim_isaac/teleop_real.py` |
-| **Earthwork sites on simple soil (real machine)** | `--site cut`: the machine stands on soil with a 20 cm pile in front to cut. `--site trench`: flat ground you can dig down to 20 cm, target outlined. The soil is a 1 cm height map drawn as a mesh, not particles: the bucket carves it and carries up to ≈ 1.5 L, cutting resistance follows the McKyes wedge equation (equals Rankine passive pressure for a smooth vertical wall), loose soil slumps to its angle of repose, undisturbed walls stand below the cohesive stand-up height, and cut soil bulks by the swell factor. The soil torque slows the hydraulic valves, so deep cuts stall. | `sim_isaac/teleop_real.py --site`, `excavator_core/soil_height.py` |
+| **Real scaled machine (default)** | Tracks standing on the ground (lift/tilt/slide reported), self-collision stops, PC490LC-11 look and real-time pacing. Valve response follows the **hydraulic model measured on the Jetson** (`excavator_core/hydraulics.py`): delay, first-order lag, deadzone, per-direction gain, the bucket's encoder-space link ratio, and boom+stick flow sharing. Swing is enabled by default (U/O); use `--no-swing` to lock it. The bucket limits (−32…119°) and joint speed limits are measured. Boom/stick limits and torques are still estimates from the old sim. | `sim_isaac/teleop_real.py` |
+| **Earthwork sites on simple soil (real machine)** | `--site cut`: the machine stands on soil with a 14 cm, 7.4 L cone-shaped pile in front to cut (8.8 L once loosened: about 6 full buckets, fits in one dump box). On both sites all ground within about 1 m of the machine is soil you can dig down to 20 cm (only the pad under the machine and the dump box spot are hard). `--site trench`: flat ground; the target is the yellow outline, 12 cm deep. A dump-truck-style box (open rectangular bed, 44 × 20 × 11 cm = 9.7 L, enough for all the loosened target soil) stands 45° to the left: raise the boom over its wall and open the bucket to dump; soil heaps up inside and spills over a full wall. The cut site has the same box at the same place; `T` swaps the truck (empties the box and counts trucks and shipped volume), for repeated runs or a larger pile. The soil is a 1 cm height map drawn as a mesh, not particles: the bucket carves it and carries ≈ 1.5 L struck plus a heap above the mouth at the angle of repose (≈ 1.7 L heaped); the heap slides off when the mouth tilts or the bucket accelerates (swing start/stop), so soil can be dropped on the way, cutting resistance follows the McKyes wedge equation (equals Rankine passive pressure for a smooth vertical wall), loose soil slumps to its angle of repose, undisturbed walls stand below the cohesive stand-up height, and cut soil bulks by the swell factor. The soil torque slows the hydraulic valves, so deep cuts stall. | `sim_isaac/teleop_real.py --site`, `excavator_core/soil_height.py` |
+| **Machine guidance monitor (real machine)** | A side window left of the viewport, like the grade monitor next to a real operator's seat: target surface vs current soil and bucket tip. A big readout (tip above / on / below the target, in cm), a light bar, a section through the arm plane (soil, target line, soil still to cut in red, overdig in blue, the machine), a plan view coloured by soil − target, plus left/right blade-edge heights, reach, bucket angle and swing. Target: trench = −12 cm inside the yellow outline (digging on to the −20 cm floor shows as overdig), cut = original ground z 0; heightmap / no soil fall back to the current ground. `--no-monitor` turns it off; `P` also saves the monitor image. | `teleop_real.py`, `excavator_core/guidance.py` |
 | **Brick (boulder) interaction** | Keyboard teleop: scoop from a brick pile → swing → dump into a fenced drop zone. Episodes are saved as demonstrations. Brick size/mass/friction distributions are configurable. | `sim_isaac/collect_boulder_demo.py` |
 | **3D LiDAR pile detection** | Simulated Ouster OS1 128-channel RTX LiDAR on a fixed tripod facing the machine (or cab-mounted). Self-filtering of the machine, an accumulated height map, and pile detection compared against ground truth. | `collect_boulder_demo.py --lidar` |
 | **Joint-angle sensing** | Joint angles read from the simulator into a hardware-style sensor contract (`JointState`). Kept at an *emulation* level on purpose — model your own encoder on top. | `excavator_core/sensors.py`, `sim_isaac/sim_sensors.py` |
@@ -60,8 +61,8 @@ python tools\analyze_demo.py              # expect: FK residual mean 2.71e-06 m
 $env:PYTHONIOENCODING = "utf-8"           # avoid garbled Korean console output
 <ISAAC>\python.bat sim_isaac\teleop_real.py
 <ISAAC>\python.bat sim_isaac\teleop_real.py --stance pinned --view side   # base pinned, side camera
-<ISAAC>\python.bat sim_isaac\teleop_real.py --site cut       # cut: soil pile (20 cm) in front of the machine
-<ISAAC>\python.bat sim_isaac\teleop_real.py --site trench    # trench: dig flat ground down to 20 cm (yellow outline)
+<ISAAC>\python.bat sim_isaac\teleop_real.py --site cut       # cut: soil cone (14 cm, 7.4 L) in front of the machine
+<ISAAC>\python.bat sim_isaac\teleop_real.py --site trench    # trench: dig the yellow outline 12 cm deep, dump into the box 45° left
 <ISAAC>\python.bat sim_isaac\teleop_real.py --heightmap assets\terrain\soilbox_20261120.npz --material default  # calibrated soilbox terrain
 
 # 3b. Full-scale sim checks
@@ -86,8 +87,11 @@ Expected values for each step are listed in `SETUP.md` (Steps 5–7-L, default m
 Click the viewport once so the Isaac window has keyboard focus. Both scripts share the arm keys. In
 `teleop_real.py`, `B` resets the pose and base and `P` saves a screenshot to `runs/teleop_real/`. `R` / `X` / `L` and
 the brick-pile reset below apply only to `collect_boulder_demo.py`. With `--site cut|trench` (earthwork sites on simple
-height-map soil), `R` resets the soil and `1` / `2` / `3` switch the soil to dry / default / moist. `teleop_real.py` keeps sim time equal to
+height-map soil), `R` resets the soil, `T` swaps the dump truck (empties the dump box) and `1` / `2` / `3` switch the soil to dry / default / moist. `teleop_real.py` keeps sim time equal to
 wall time by default. It skips rendering frames when the GPU cannot keep up; `--no-realtime` turns this off.
+To slow time down for hand-driven demonstrations, start with `--speed 0.5` (sim seconds per wall second) or press
+`[` / `]` while running to step through 0.1 · 0.25 · 0.5 · 0.75 · 1×. Physics still steps in sim time, so the motion and
+recorded data are unchanged; only the wall-clock pace changes.
 
 | Key | Action |
 |---|---|
@@ -96,6 +100,7 @@ wall time by default. It skips rendering frames when the GPU cannot keep up; `--
 | `D` / `A` | bucket curl / open |
 | `U` / `O` | cab swing left / right |
 | `SPACE` | hold to freeze the arm |
+| `TAB` | (`teleop_real.py`, flat ground) switch between work mode and **drive mode**. In drive mode `W`/`S` drive forward/back, `A`/`D` turn left/right, hold `SHIFT` for high speed. The arm holds its pose and the camera follows the machine |
 | `R` | press **once** to start recording, once again to stop and save (`demos/boulder_<time>.npz`) |
 | `B` | reset the brick pile (new episode; ignored while recording) |
 | `X` | delete the last saved file |

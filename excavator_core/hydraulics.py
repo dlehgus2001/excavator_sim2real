@@ -11,7 +11,7 @@ Jetson 시스템 식별(2026-11-19, 공중 동작, interface.REAL_HYD) 그대로
 - 붐과 암을 같이 움직이면 암 × 0.82 · 붐 × 0.98 (유량 분배).
 
 `RealValveModel` = 명령 u → 관절 속도. `MeasuredValves` = 텔레옵용: 키(레버 −1/0/+1) → u(행동 범위 끝) → 위 모델 →
-soil_mpm.TeleopValves 의 목표 적분·windup·한계 쿠션·릴리프. 선회는 실기에서 안 쓰므로 기본 잠금.
+soil_mpm.TeleopValves 의 목표 적분·windup·한계 쿠션·릴리프. 선회 기본값은 interface.REAL_SWING_USED, swing=False 로 잠금.
 """
 from __future__ import annotations
 

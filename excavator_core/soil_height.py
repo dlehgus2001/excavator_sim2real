@@ -275,47 +275,270 @@ class Site:
     rigid_floor_z: float                        # PhysX 바닥 상자 윗면 (파낼 수 없는 층)
     pad: tuple | None = None                    # ((x0, x1), (y0, y1)) 굴착기 밑 단단한 바닥 (윗면 z = 0)
     target: tuple | None = None                 # ((x0, x1), (y0, y1), depth) 터파기 목표
+    box: "DumpBox | None" = None                # 흙을 쏟는 덤프 상자 (터파기)
     h0: np.ndarray = field(default=None, repr=False)
 
     def __post_init__(self):
         if self.h0 is None:
             self.h0 = self.field.h.copy()
 
+    @property
+    def blocked(self) -> np.ndarray:
+        """높이맵에서 흙이 들어갈 수 없는 칸 (덤프 상자 바닥·벽 자리) [nx, ny] bool."""
+        if self.box is None:
+            return np.zeros(self.field.shape, bool)
+        return self.box.footprint_mask(self.field)
+
     def reset(self):
         self.field.h[:] = self.h0
         self.field.loose[:] = 0.0
         self.field.dirty = None
         self.field.version += 1
+        if self.box is not None:
+            self.box.reset()
 
     def _mask(self, xr, yr):
         X, Y = self.field.centers()
         return (X >= xr[0]) & (X < xr[1]) & (Y >= yr[0]) & (Y < yr[1])
 
     def progress(self) -> dict:
-        """판정 지표. 터파기: 목표 안 평균 깊이·파낸 부피 비율·바닥 고르기(표준편차). 절토: 지반(z = 0) 위 남은 더미 부피."""
+        """판정 지표. 터파기: 목표 안 평균 깊이·목표 깊이까지 파낸 부피 비율(done ≤ 1)·바닥 고르기(표준편차)·목표보다
+        깊게 판 부피(overdig_target_m3)·범위 밖을 판 부피. 절토: 지반(z = 0) 위 남은 더미 부피·지반 아래로 판 부피
+        (below_grade_m3, 목표면 z 0 보다 깊게 = 과굴착)."""
         f = self.field
         if self.kind == "trench":
             (xr, yr, depth) = self.target
             m = self._mask(xr, yr)
             dig = np.clip(-f.h[m], 0.0, None)
-            vol = float(dig.sum() * f.cell_area)
+            vol = float(np.minimum(dig, depth).sum() * f.cell_area)
             target_vol = float(m.sum() * f.cell_area * depth)
             outside = (~m) & (f.floor < -1e-9)
             return dict(mean_depth_m=float(dig.mean()), min_depth_m=float(dig.min()), max_depth_m=float(dig.max()),
                         floor_std_m=float(dig.std()), dug_m3=vol, target_m3=target_vol, done=vol / target_vol,
-                        overdig_outside_m3=float(np.clip(-f.h[outside], 0, None).sum() * f.cell_area))
+                        overdig_target_m3=float(np.clip(dig - depth, 0.0, None).sum() * f.cell_area),
+                        overdig_outside_m3=float(np.clip(-f.h[outside], 0, None).sum() * f.cell_area),
+                        **self._box_progress())
         above = np.clip(f.h - 0.0, 0.0, None)
         v0 = float(np.clip(self.h0, 0.0, None).sum() * f.cell_area)
         return dict(pile_m3=float(above.sum() * f.cell_area), pile0_m3=v0,
-                    pile_max_h_m=float(f.h.max()))
+                    pile_max_h_m=float(f.h.max()),
+                    below_grade_m3=float(np.clip(-f.h, 0.0, None).sum() * f.cell_area), **self._box_progress())
+
+    def _box_progress(self) -> dict:
+        b = self.box
+        if b is None:
+            return {}
+        return dict(box_m3=b.volume(), box_capacity_m3=b.capacity, box_overflow_m3=b.overflow_m3,
+                    trucks=b.trucks, shipped_m3=b.shipped_m3)
+
+
+class DumpBox:
+    """흙을 쏟는 덤프 상자 — 덤프트럭 적재함 모양의 위가 열린 직사각형 상자(트럭은 없다), 지면 위 고정.
+
+    **상자 좌표**(u = 긴 변, v = 폭, 원점 = 상자 가운데): world 에서 yaw 만큼 돈다. 11-21 부터 긴 변이 선회축에서 뻗는
+    반경 방향(방위 = yaw) — 선회해 쏟는 팔 방향과 일직선(트럭이 굴착기 쪽으로 후진해 선 자세: 뒷문 = 굴착기 쪽 −u, 높은 앞 벽·
+    차양 = 먼 쪽 +u). self.x · self.y · outer 는 **상자 좌표** 범위, world 점은 to_local / to_world 로 바꾼다.
+
+    상자 안 흙은 자기 높이맵(상자 좌표 안치수, 1 cm 칸 — 벽 = 칸 경계라 돌아가 있어도 정확히 막힌다)에 쌓인다: 버킷이 상자
+    안쪽 위에서 쏟으면 여기로(_deposit 과 같은 원·한 step 상한), 안식각 완화는 상자 칸 안에서만(벽 = 창 경계). 벽에 붙은 칸이
+    그 벽 위끝보다 높아지면 넘친 만큼 벽 너머 바깥 흙(본 높이맵)으로 떨어진다(overflow) — 가운데는 벽보다 높게 수북이 쌓일 수
+    있다(적재함의 고봉). 본 높이맵에서 칸 중심이 상자 바깥 테두리 안인 칸은 막는다(Site.blocked: 단단한 바닥 + 안식각 완화·
+    밀린 흙·쏟은 흙이 못 들어간다 — 돌아간 상자면 계단 모양이지만 상자 안 흙과는 따로라 새지 않는다).
+    버킷은 상자 안 흙을 깎지 못한다(쏟기 전용) — 상자 벽·바닥은 PhysX 콜라이더라 부딪힌다."""
+
+    SIDES = ("back", "front", "right", "left")      # −u(뒷문), +u(앞 = 높은 벽), −v, +v
+
+    def __init__(self, x, y, floor_z: float, rim_z: float, wall: float, front_extra_h: float = 0.0,
+                 canopy: float = 0.0, res: float = I.REAL_SOIL_RES_M, origin=(0.0, 0.0), yaw: float = 0.0):
+        self.x, self.y = (float(x[0]), float(x[1])), (float(y[0]), float(y[1]))
+        self.origin = np.array([float(origin[0]), float(origin[1])])
+        self.yaw = float(yaw)
+        self._c, self._s = float(np.cos(self.yaw)), float(np.sin(self.yaw))
+        self.floor_z, self.rim_z, self.wall = float(floor_z), float(rim_z), float(wall)
+        self.front_extra_h, self.canopy = float(front_extra_h), float(canopy)
+        nx = int(round((self.x[1] - self.x[0]) / res))
+        ny = int(round((self.y[1] - self.y[0]) / res))
+        self.field = HeightField(self.x[0], self.y[0], res, np.full((nx, ny), self.floor_z),
+                                 np.full((nx, ny), self.floor_z))
+        self.overflow_m3 = 0.0
+        self.trucks = 0                                   # 실어 보낸 트럭 수 (swap)
+        self.shipped_m3 = 0.0                             # 실어 보낸 흙 (흐트러진 부피)
+
+    @staticmethod
+    def real(c: dict = I.REAL_DUMP_BOX, res: float = I.REAL_SOIL_RES_M) -> "DumpBox":
+        """I.REAL_DUMP_BOX: 방위·반경의 점이 가운데, 긴 변(u)은 그 방위(반경 방향, 앞 = 바깥), 안치수 길이 × 폭, 바닥판 위 높이."""
+        a = np.radians(c["azimuth_deg"])
+        hl, hw = c["inner_len"] / 2, c["inner_w"] / 2
+        return DumpBox((-hl, hl), (-hw, hw), floor_z=c["floor_t"], rim_z=c["floor_t"] + c["inner_h"],
+                       wall=c["wall"], front_extra_h=c["front_extra_h"], canopy=c["canopy"], res=res,
+                       origin=(c["radius"] * np.cos(a), c["radius"] * np.sin(a)),
+                       yaw=np.radians(c["azimuth_deg"] + c["yaw_offset_deg"]))
+
+    # ── 좌표 ──
+    def to_local(self, x, y):
+        """world (x, y) → 상자 (u, v)."""
+        dx, dy = np.asarray(x, float) - self.origin[0], np.asarray(y, float) - self.origin[1]
+        return self._c * dx + self._s * dy, -self._s * dx + self._c * dy
+
+    def to_world(self, u, v):
+        """상자 (u, v) → world (x, y)."""
+        u, v = np.asarray(u, float), np.asarray(v, float)
+        return self.origin[0] + self._c * u - self._s * v, self.origin[1] + self._s * u + self._c * v
+
+    @property
+    def axis(self) -> np.ndarray:
+        """긴 변(+u = 앞) world 방향."""
+        return np.array([self._c, self._s])
+
+    def reset(self):
+        f = self.field
+        f.h[:] = self.floor_z
+        f.loose[:] = 0.0
+        f.dirty = None
+        f.version += 1
+        self.overflow_m3 = 0.0
+        self.trucks = 0
+        self.shipped_m3 = 0.0
+
+    def swap(self) -> float:
+        """트럭 교대: 실린 흙을 싣고 떠나고 빈 적재함이 같은 자리에 선다. 반환: 실어 보낸 부피 m³ (비었으면 0, 안 센다)."""
+        v = self.volume()
+        if v <= 1e-9:
+            return 0.0
+        f = self.field
+        f.h[:] = self.floor_z
+        f.loose[:] = 0.0
+        f.dirty = None
+        f.version += 1
+        self.trucks += 1
+        self.shipped_m3 += v
+        return v
+
+    @property
+    def center(self) -> np.ndarray:
+        """안쪽 가운데 world (x, y)."""
+        return np.array(self.to_world(sum(self.x) / 2, sum(self.y) / 2), float)
+
+    @property
+    def outer(self):
+        """바깥 테두리 ((u0, u1), (v0, v1)) 상자 좌표 — 벽 포함."""
+        w = self.wall
+        return (self.x[0] - w, self.x[1] + w), (self.y[0] - w, self.y[1] + w)
+
+    def outer_corners(self) -> np.ndarray:
+        """바깥 테두리 네 모서리 world [4, 2] (반시계)."""
+        (ua, ub), (va, vb) = self.outer
+        u, v = np.array([ua, ub, ub, ua]), np.array([va, va, vb, vb])
+        return np.stack(self.to_world(u, v), 1)
+
+    @property
+    def capacity(self) -> float:
+        """벽 위끝(옆·뒤 벽)까지 평평하게 채운 부피 m³."""
+        return (self.x[1] - self.x[0]) * (self.y[1] - self.y[0]) * (self.rim_z - self.floor_z)
+
+    def rim(self, side: str) -> float:
+        return self.rim_z + (self.front_extra_h if side == "front" else 0.0)
+
+    def volume(self) -> float:
+        """상자 안 흙 (흐트러진 부피 m³)."""
+        return self.field.volume(ref=self.floor_z)
+
+    def contains(self, x, y) -> bool:
+        """world (x, y) 가 안치수 안."""
+        u, v = self.to_local(x, y)
+        return bool(self.x[0] <= u < self.x[1] and self.y[0] <= v < self.y[1])
+
+    def outer_distance(self, x, y, margin: float = 0.0) -> np.ndarray:
+        """world 점에서 바깥 테두리(+ margin)까지 수평 거리 (안이면 0)."""
+        u, v = self.to_local(x, y)
+        (ua, ub), (va, vb) = self.outer
+        du = np.maximum(np.maximum(ua - margin - u, u - ub - margin), 0.0)
+        dv = np.maximum(np.maximum(va - margin - v, v - vb - margin), 0.0)
+        return np.hypot(du, dv)
+
+    def footprint_mask(self, f: HeightField) -> np.ndarray:
+        """본 높이맵 f 에서 상자(바닥·벽)가 덮는 칸 — 칸 중심이 바깥 테두리 안."""
+        U, V = self.to_local(*f.centers())
+        (ua, ub), (va, vb) = self.outer
+        return (U > ua) & (U < ub) & (V > va) & (V < vb)
+
+    def disk_max(self, x, y, r) -> float:
+        f = self.field
+        u, v = self.to_local(x, y)
+        U, V = f.centers()
+        m = np.hypot(U - u, V - v) <= r
+        return float(f.h[m].max()) if m.any() else -np.inf
+
+    def deposit(self, x, y, vol) -> float:
+        """world (x, y) 둘레 원(REAL_SOIL_SPILL_R_M, 상자 칸 안만)에 흐트러진 흙을 쌓는다 — BucketSoil._deposit 과 같은 규칙
+        (한 step 한 칸 REAL_SOIL_SPILL_MAX_RISE_M 상한). 쌓은 부피를 돌려준다."""
+        f = self.field
+        r = I.REAL_SOIL_SPILL_R_M
+        u, v = self.to_local(x, y)
+        U, V = f.centers()
+        w = np.clip(1.0 - np.hypot(U - u, V - v) / r, 0.0, None)
+        if w.sum() <= 0:                                  # 원이 칸 중심을 하나도 못 덮으면 가장 가까운 칸
+            i, j = np.unravel_index(np.argmin(np.hypot(U - u, V - v)), U.shape)
+            w[i, j] = 1.0
+        vol = min(vol, I.REAL_SOIL_SPILL_MAX_RISE_M * f.cell_area * w.sum() / w.max())
+        dh = vol / f.cell_area * w / w.sum()
+        f.h += dh
+        f.loose += dh
+        f.mark_dirty(0, f.shape[0], 0, f.shape[1])
+        return vol
+
+    def relax(self, tan_repose: float, iters: int = I.REAL_SOIL_RELAX_ITERS) -> list:
+        """상자 안 안식각 완화(창 = 상자 칸, 벽 밖으로는 안 흐른다) 뒤 벽 위끝을 넘은 가장자리 칸의 흙을 벽 너머로.
+        반환: [(x, y, 부피), ...] world — 벽 바깥 면에서 한 칸 떨어진 점(본 높이맵이 받는다; 돌아간 상자의 계단 모양 막힌
+        칸도 칸 중심이 테두리에서 res/√2 안이라 한 칸 떨어지면 늘 막히지 않은 칸)."""
+        f = self.field
+        relax(f, tan_repose, iters, stand_height=0.0)
+        out = []
+        res = f.res
+        xs, ys = f.xs(), f.ys()
+        off = self.wall + res
+        for side, sl, pts in (
+                ("back", (0, slice(None)), lambda: np.c_[np.full(len(ys), self.x[0] - off), ys]),
+                ("front", (-1, slice(None)), lambda: np.c_[np.full(len(ys), self.x[1] + off), ys]),
+                ("right", (slice(None), 0), lambda: np.c_[xs, np.full(len(xs), self.y[0] - off)]),
+                ("left", (slice(None), -1), lambda: np.c_[xs, np.full(len(xs), self.y[1] + off)])):
+            h = f.h[sl]
+            ex = np.maximum(h - self.rim(side), 0.0)
+            if ex.max(initial=0.0) <= 1e-9:
+                continue
+            h -= ex                                       # 넘친 흙은 흐트러진 흙
+            lo = f.loose[sl]
+            lo -= np.minimum(ex, lo)
+            P = pts()
+            Wx, Wy = self.to_world(P[:, 0], P[:, 1])
+            for k in np.flatnonzero(ex > 1e-9):
+                out.append((float(Wx[k]), float(Wy[k]), float(ex[k] * f.cell_area)))
+            f.version += 1
+            f.mark_dirty(0, f.shape[0], 0, f.shape[1], bump=False)
+        self.overflow_m3 += sum(v for _, _, v in out)
+        return out
+
+
+def _dig_ground(extent, res):
+    """작업장 공통 땅(REAL_SITE_GROUND): 평지 z = 0, depth 까지 흙(그 아래 단단), 굴착기 밑 pad·덤프 상자 밑은 단단."""
+    g = I.REAL_SITE_GROUND
+    f = HeightField.flat(extent, res, 0.0, -g["depth"])
+    X, Y = f.centers()
+    pad = (tuple(g["pad_x"]), (-g["pad_half_width"], g["pad_half_width"]))
+    on_pad = (X >= pad[0][0]) & (X < pad[0][1]) & (Y >= pad[1][0]) & (Y < pad[1][1])
+    f.floor[on_pad] = 0.0
+    box = DumpBox.real(res=res)
+    f.floor[box.footprint_mask(f)] = 0.0                        # 상자 밑은 못 판다 (상자가 지면 위에 놓여 있다)
+    return f, pad, box
 
 
 def make_site(kind: str, extent=I.REAL_SOIL_EXTENT_M, res: float = I.REAL_SOIL_RES_M) -> Site:
-    """절토(cut): 원지반 z = 0(단단) 위, 굴착기 앞에 흙 더미(REAL_CUT_SITE).
-    터파기(trench): 평지 z = 0, depth 까지 흙(그 아래 단단), 굴착기 밑 pad 는 단단(REAL_TRENCH_SITE)."""
+    """두 작업장 모두 땅 = REAL_SITE_GROUND(z 0 아래 depth 까지 흙, 굴착기 밑 pad·상자 밑 단단, 11-25).
+    절토(cut): 그 위 굴착기 앞에 흙 더미(REAL_CUT_SITE), 목표면 = 원지반 z 0.
+    터파기(trench): 평지, 목표 범위(REAL_TRENCH_SITE)를 target_depth 까지."""
     if kind == "cut":
         c = I.REAL_CUT_SITE
-        f = HeightField.flat(extent, res, 0.0, 0.0)
+        f, pad, box = _dig_ground(extent, res)
         X, Y = f.centers()
         run = c["height"] / np.tan(np.radians(c["slope_deg"]))
         x_crest = c["toe_x"] + run
@@ -325,17 +548,16 @@ def make_site(kind: str, extent=I.REAL_SOIL_EXTENT_M, res: float = I.REAL_SOIL_R
         cx1 = max(cx0, cx1)
         dx = np.clip(X, cx0, cx1)
         dist = np.hypot(X - dx, Y) - hw                         # 위 가장자리에서 밖으로 잰 거리 (안은 음수)
-        f.h[:] = np.clip(c["height"] - np.tan(np.radians(c["slope_deg"])) * np.maximum(dist, 0.0), 0.0, c["height"])
-        return Site("cut", f, rigid_floor_z=0.0)
+        pile = np.clip(c["height"] - np.tan(np.radians(c["slope_deg"])) * np.maximum(dist, 0.0), 0.0, c["height"])
+        # 덤프 상자(왼쪽 45°, 긴 변 반경 방향): 더미 발치 가장자리가 상자 자리에 걸치면 상자 테두리에서 같은 경사로 걷어낸다
+        #   (더미가 상자를 둘러싸 서지 않게 — 상자 둘레도 32° 라 처음부터 안정)
+        f.h[:] = np.minimum(pile, np.tan(np.radians(c["slope_deg"])) * box.outer_distance(X, Y))
+        return Site("cut", f, rigid_floor_z=-I.REAL_SITE_GROUND["depth"], pad=pad, box=box)
     if kind == "trench":
         c = I.REAL_TRENCH_SITE
-        f = HeightField.flat(extent, res, 0.0, -c["depth"])
-        X, Y = f.centers()
-        pad = (tuple(c["pad_x"]), (-c["pad_half_width"], c["pad_half_width"]))
-        on_pad = (X >= pad[0][0]) & (X < pad[0][1]) & (Y >= pad[1][0]) & (Y < pad[1][1])
-        f.floor[on_pad] = 0.0
-        target = (tuple(c["target_x"]), (-c["target_half_width"], c["target_half_width"]), c["depth"])
-        return Site("trench", f, rigid_floor_z=-c["depth"], pad=pad, target=target)
+        f, pad, box = _dig_ground(extent, res)
+        target = (tuple(c["target_x"]), (-c["target_half_width"], c["target_half_width"]), c["target_depth"])
+        return Site("trench", f, rigid_floor_z=-I.REAL_SITE_GROUND["depth"], pad=pad, target=target, box=box)
     raise ValueError(f"unknown site {kind!r}; choose 'cut' or 'trench'")
 
 
@@ -381,11 +603,25 @@ def _polygon_area_centroid(P):
 class BucketGeom:
     poly: np.ndarray            # (n, 2) 링크 좌표 (x, z)
     width: float                # 깎는 폭
-    capacity: float             # 담는 부피 m³ (흐트러진 흙)
+    capacity: float             # 평적 용량 m³ (흐트러진 흙, 입 = 두 입 가장자리를 잇는 면까지)
     load_center: np.ndarray     # (x, z) 담긴 흙 무게중심
     blade_dir: np.ndarray       # (x, z) 날끝에서 버킷 안쪽 바닥판을 따라가는 방향 (날 면)
     mouth_normal: np.ndarray    # (x, z) 입이 열린 쪽 (바깥) 법선
     lip: np.ndarray             # (2, 2) 입 가장자리 두 점 (날 밑, 윗날)
+    inner_width: float = 0.0    # 안쪽 폭 (입 직사각형의 짧은 변)
+
+    @property
+    def mouth_len(self) -> float:
+        """입 직사각형의 긴 변 = 두 입 가장자리 사이 (옆모습)."""
+        return float(np.linalg.norm(self.lip[1] - self.lip[0]))
+
+    def heap_volume(self, tan_repose: float) -> float:
+        """고봉(산적) 더미 부피: 입 직사각형(mouth_len × inner_width) 위에 경사 tan_repose 로 쌓은 모임지붕
+        V = tan · b²(3a − b)/12 (a ≥ b). ISO 7451 · SAE J296 산적 용량은 경사 1:1(= tan 1) 로 정한다 — 여기선 흙의
+        안식각을 쓴다(건조 33° 는 덜, 축축 45° 는 1:1 과 같다)."""
+        a, w = self.mouth_len, self.inner_width
+        a, w = max(a, w), min(a, w)
+        return float(tan_repose * w * w * (3 * a - w) / 12)
 
     @staticmethod
     def real() -> "BucketGeom":
@@ -401,7 +637,7 @@ class BucketGeom:
         if np.dot(n, cen - upper) > 0:                  # 바깥(무게중심 반대)으로
             n = -n
         return BucketGeom(poly, I.REAL_BUCKET_WIDTH_M, area * inner_w, cen, blade / np.linalg.norm(blade), n,
-                          np.array([e_base, upper]))
+                          np.array([e_base, upper]), inner_w)
 
 
 def _to_world(R, p, xz):
@@ -441,23 +677,58 @@ class BucketSoil:
         self.b = BucketGeom.real() if bucket is None else bucket
         self.load = 0.0                                  # 담긴 흙 (흐트러진 부피 m³)
         self.force = np.zeros(3)                         # 저역통과한 절삭 저항
-        self.cap = np.full(self.f.shape, np.inf)         # 버킷이 차지한 칸의 아랫면 (안식각 완화가 못 넘는다)
+        self.blocked = site.blocked                      # 덤프 상자 자리 — 흙이 못 들어간다
+        self.cap0 = np.where(self.blocked, self.f.h, np.inf)   # 늘 있는 상한 (상자 자리 = 지금 높이 → 받을 자리 0)
+        self.cap = self.cap0.copy()                      # + 버킷이 차지한 칸의 아랫면 (안식각 완화가 못 넘는다)
         self._cap_box = None
         self.totals = dict(cut_bank_m3=0.0, cut_loose_m3=0.0, swell_m3=0.0, taken_m3=0.0, pushed_m3=0.0,
-                           spilled_m3=0.0)
+                           spilled_m3=0.0, boxed_m3=0.0, box_overflow_m3=0.0)
         self.last = None
         self._prev_pose = None                           # 지난 step 버킷 자세 (실측 버킷 점 속도 → 소산 조건)
         self.v_point = np.zeros(3)
+        self.acc = np.zeros(3)                           # 담긴 흙 무게중심의 가속도 (저역통과, world) — 겉보기 중력
+        self._lc_prev = None                             # (지난 위치, 지난 속도)
+
+    @property
+    def heap_capacity(self) -> float:
+        """고봉 부분 최대 부피 (입 위, 지금 흙의 안식각)."""
+        return self.b.heap_volume(float(np.tan(np.radians(self.p.repose_deg))))
+
+    @property
+    def heaped_capacity(self) -> float:
+        """산적 용량 = 평적 + 고봉 (11-25 사용자 "실제로는 흙이 버킷 위로도 쌓인다")."""
+        return self.b.capacity + self.heap_capacity
+
+    def _track_acc(self, lc, dt):
+        """담긴 흙 무게중심 위치를 두 번 차분 → 1 차 저역통과(REAL_SOIL_ACC_TAU_S), 크기 상한 REAL_SOIL_ACC_MAX_G × g."""
+        if self._lc_prev is None:
+            self._lc_prev = (lc.copy(), None)
+            return
+        p0, v0 = self._lc_prev
+        v = (lc - p0) / dt
+        if v0 is not None:
+            a = (v - v0) / dt
+            n = float(np.linalg.norm(a))
+            amax = I.REAL_SOIL_ACC_MAX_G * G
+            if n > amax:
+                a *= amax / n
+            self.acc += (a - self.acc) * (dt / (I.REAL_SOIL_ACC_TAU_S + dt))
+        self._lc_prev = (lc.copy(), v)
 
     def set_params(self, params: SoilParams):
         self.p = params
         self.f.dirty = [0, self.f.shape[0], 0, self.f.shape[1]]     # 안식각·자립고가 바뀌면 늘 전체를 다시 본다
+        if self.site.box is not None:
+            bf = self.site.box.field
+            bf.dirty = [0, bf.shape[0], 0, bf.shape[1]]
 
     def reset(self):
         self.site.reset()
         self.load, self.force[:] = 0.0, 0.0
         self._prev_pose = None
-        self.cap[:] = np.inf
+        self.acc[:] = 0.0
+        self._lc_prev = None
+        self.cap[:] = self.cap0
         for k in self.totals:
             self.totals[k] = 0.0
 
@@ -466,8 +737,10 @@ class BucketSoil:
         return self.load * self.p.loose_density
 
     def invariant(self) -> float:
-        """부피 장부: 높이맵 + 버킷 − 부푼 양(Σ (L − 1) × 깎은 원지반) = 처음 높이맵 (부동소수 오차만큼만 달라야 한다)."""
-        return self.f.volume() + self.load - self.totals["swell_m3"]
+        """부피 장부: 높이맵 + 버킷 + 덤프 상자(+ 실어 보낸 흙) − 부푼 양(Σ (L − 1) × 깎은 원지반) = 처음 높이맵 (부동소수 오차만큼만)."""
+        b = self.site.box
+        box = 0.0 if b is None else b.volume() + b.shipped_m3      # 실어 보낸 흙도 장부에 (트럭 교대)
+        return self.f.volume() + self.load + box - self.totals["swell_m3"]
 
     # ── 기하: 버킷 옆모습을 팔 평면 (s, z) 로 ──
     def _section(self, R, p):
@@ -513,10 +786,11 @@ class BucketSoil:
         # 지난 step 의 버킷 자리 해제 — 막혀 있던 흙이 바로 흐르게 그 자리를 완화 대상으로 (Astra 검토 5)
         if self._cap_box is not None:
             a0, a1, c0, c1 = self._cap_box
-            self.cap[a0:a1, c0:c1] = np.inf
+            self.cap[a0:a1, c0:c1] = self.cap0[a0:a1, c0:c1]
             f.mark_dirty(a0, a1, c0, c1, bump=False)
             self._cap_box = None
         load_center = _to_world(R, p, b.load_center)[0]
+        self._track_acc(load_center, dt)
         load_force = np.array([0.0, 0.0, -self.load_mass * G])
         res = SoilContact(np.zeros(3), Pw[np.argmin(z_poly)].copy(), load_force, load_center)
         if i1 <= i0 or j1 <= j0:                         # 높이맵 밖 — 흙이 없으니 저항도 없다
@@ -667,13 +941,14 @@ class BucketSoil:
                 vol = v_loose + v_bank * self.p.swell
                 mouth_n = b.mouth_normal[0] * R[:, 0] + b.mouth_normal[1] * R[:, 2]
                 into = speed > 1e-4 and float(np.dot(mouth_n, u)) > I.REAL_SOIL_MOUTH_IN_COS
-                take = min(vol, max(0.0, b.capacity - self.load)) if into else 0.0
+                take = min(vol, max(0.0, self.heaped_capacity - self.load)) if into else 0.0   # 고봉까지 (넘친 건 _spill)
                 self.load += take
                 push = vol - take
                 res.taken_m3, res.pushed_m3 = take, push
                 self.totals["taken_m3"] += take
                 self.totals["pushed_m3"] += push
-                if push > 0 and not self._push(push, s_c, y_c, smin, smax, u, ah, ay, occ_now, i0, j0):
+                if push > 0 and not self._push(push, s_c, y_c, smin, smax, u, ah, ay,
+                                               occ_now | self.blocked[i0:i1, j0:j1], i0, j0):
                     # 받을 칸이 없으면(작은·가장자리 격자) 못 민 만큼 방금 깎은 칸에 흐트러진 흙으로 되돌린다 — 장부 보존,
                     # 버킷 용량 그대로 (버킷에 얹으면 용량을 넘겨 담았다, Astra 재검토 2)
                     back_dh = push / f.cell_area * dh / dh.sum()
@@ -722,30 +997,61 @@ class BucketSoil:
         f.loose[i0:i0 + w.shape[0], j0:j0 + w.shape[1]] += dh
         return True
 
+    def hold_volume(self, R) -> tuple[float, float, np.ndarray]:
+        """지금 자세·가속도에서 버킷이 붙들 수 있는 부피 (평적 몫, 고봉 몫)와 겉보기 '위' 방향.
+        겉보기 중력 = g − a (a = 담긴 흙 가속도, 선회 시작·멈춤·급한 붐 조작), θ = 입 법선과 겉보기 위 사이 각.
+        평적 몫: θ ≤ 50° 가득 · 140° 에서 0 (REAL_SOIL_HOLD_DEG, 11-20 그대로). 고봉 몫(11-25): 입 위 더미가 θ 만큼 기울면
+        아래쪽 면이 φ − θ, 위쪽 면이 φ + θ 로 서야 하는데 안식각 φ 를 넘는 쪽이 흘러내린다 — 옆모습 삼각형 넓이 비
+        sin(φ − θ) sin(φ + θ) / sin²φ = 1 − sin²θ / sin²φ (θ ≥ φ 면 0)."""
+        b = self.b
+        mouth_n = b.mouth_normal[0] * R[:, 0] + b.mouth_normal[1] * R[:, 2]
+        up = self.acc + np.array([0.0, 0.0, G])
+        up = up / max(float(np.linalg.norm(up)), 1e-9)
+        theta = float(np.arccos(np.clip(np.dot(mouth_n, up), -1, 1)))
+        full, empty = I.REAL_SOIL_HOLD_DEG
+        struck = b.capacity * float(np.clip((empty - np.degrees(theta)) / (empty - full), 0.0, 1.0))
+        phi = np.radians(self.p.repose_deg)
+        heap = self.heap_capacity * float(np.clip(1.0 - np.sin(min(theta, phi)) ** 2 / np.sin(phi) ** 2, 0.0, 1.0))
+        return struck, heap, up
+
     def _spill(self, R, p, dt, res, carved):
-        """입이 기울면 담을 수 있는 양이 줄어 넘친 만큼 입술 아래로 쏟는다(깎는 중엔 안 쏟는다)."""
+        """붙들 수 있는 양(hold_volume)을 넘친 만큼 입의 겉보기 아래쪽 가장자리로 쏟는다(깎는 중엔 안 쏟는다).
+        입 직사각형(긴 변 = 두 입 가장자리, 짧은 변 = 안쪽 폭)에서 겉보기 중력을 입 면에 투영한 쪽 끝 — 가속도가 없고
+        팔 평면 안에서 기울면 낮은 입 가장자리(11-20 규칙과 같다), 선회 가속이면 버킷 옆으로 떨어진다."""
         if self.load <= 0 or carved:
             return
         b = self.b
-        mouth_n = b.mouth_normal[0] * R[:, 0] + b.mouth_normal[1] * R[:, 2]
-        theta = np.degrees(np.arccos(np.clip(mouth_n[2], -1, 1)))
-        full, empty = I.REAL_SOIL_HOLD_DEG
-        hold = b.capacity * float(np.clip((empty - theta) / (empty - full), 0.0, 1.0))
-        excess = self.load - hold
+        struck, heap, up = self.hold_volume(R)
+        excess = self.load - (struck + heap)
         if excess <= 0:
             return
         out = min(excess, b.capacity * I.REAL_SOIL_SPILL_RATE * dt)   # (_deposit 이 한 step 쌓임 상한으로 더 줄일 수 있다)
         lip = _to_world(R, p, b.lip)
-        drop = lip[np.argmin(lip[:, 2])]
-        if self._disk_max(drop[0], drop[1], I.REAL_SOIL_SPILL_R_M) > drop[2] - 0.005:
+        mouth_n = b.mouth_normal[0] * R[:, 0] + b.mouth_normal[1] * R[:, 2]
+        e1 = (lip[1] - lip[0]) / max(b.mouth_len, 1e-9)
+        e2 = R[:, 1]
+        d = -up - np.dot(-up, mouth_n) * mouth_n                   # 겉보기 중력의 입 면 성분 (아래쪽)
+        dn = float(np.linalg.norm(d))
+        if dn < 1e-6:                                               # 입이 겉보기 위를 똑바로 본다 → 가운데
+            drop = lip.mean(0)
+        else:
+            d /= dn
+            drop = lip.mean(0) + (b.mouth_len / 2) * float(np.dot(d, e1)) * e1 \
+                + (b.inner_width / 2) * float(np.dot(d, e2)) * e2
+        box = self.site.box
+        into_box = box is not None and box.contains(drop[0], drop[1])     # 상자 안쪽 위에서 쏟으면 상자로
+        ground = (box.disk_max if into_box else self._disk_max)(drop[0], drop[1], I.REAL_SOIL_SPILL_R_M)
+        if ground > drop[2] - 0.005:
             return                                        # 입이 흙에 묻혀 있으면(입술 둘레 흙이 입술보다 높으면) 못 쏟는다
                                                           # (입술 바로 밑 한 칸은 이미 깎여 있어 그것만 보면 묻힌 버킷이 쏟았다)
-        out = self._deposit(drop[0], drop[1], out)
+        out = (box.deposit if into_box else self._deposit)(drop[0], drop[1], out)
         if out <= 0:
             return
         self.load -= out
         res.spilled_m3 = out
         self.totals["spilled_m3"] += out
+        if into_box:
+            self.totals["boxed_m3"] += out
 
     def _disk_max(self, x, y, r) -> float:
         """(x, y) 둘레 반경 r 안 흙 높이 최대 (높이맵 밖이면 −inf)."""
@@ -786,8 +1092,28 @@ class BucketSoil:
         return vol
 
     def relax(self, iters: int = I.REAL_SOIL_RELAX_ITERS) -> float:
-        return relax(self.f, float(np.tan(np.radians(self.p.repose_deg))), iters, cap=self.cap,
-                     stand_height=self.p.stand_height)
+        tan = float(np.tan(np.radians(self.p.repose_deg)))
+        moved = relax(self.f, tan, iters, cap=self.cap, stand_height=self.p.stand_height)
+        box = self.site.box
+        if box is not None and box.field.dirty is not None:
+            for x, y, vol in box.relax(tan, iters):      # 벽 위끝을 넘은 흙 → 벽 바로 바깥 칸 (흐트러진 흙)
+                self._drop_cell(x, y, vol)
+                self.totals["box_overflow_m3"] += vol
+        return moved
+
+    def _drop_cell(self, x, y, vol):
+        """(x, y) 칸 하나에 흐트러진 흙 vol 을 얹는다 (높이맵 밖이면 가장자리 칸, 막힌 칸이면 가장 가까운 안 막힌 칸)."""
+        f = self.f
+        i, j = f.index(x, y)
+        i, j = int(np.clip(i, 0, f.shape[0] - 1)), int(np.clip(j, 0, f.shape[1] - 1))
+        if self.blocked[i, j]:
+            X, Y = f.centers()
+            d = np.where(self.blocked, np.inf, np.hypot(X - x, Y - y))
+            i, j = np.unravel_index(int(np.argmin(d)), d.shape)
+        dh = vol / f.cell_area
+        f.h[i, j] += dh
+        f.loose[i, j] += dh
+        f.mark_dirty(i, i + 1, j, j + 1)
 
 
 # ─────────────────────────────────────────────────────────────────────

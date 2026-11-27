@@ -122,7 +122,7 @@ def test_visual_parts_and_hyd_cylinders():
     names = {p[0] for v in parts.values() for p in v}
     assert {"shoes_l", "grousers_l", "chain_l", "sprocket_l", "final_drive_l", "rollers_l", "slew_outer", "counterweight",
             "engine_body", "engine_cowl", "tank_rear", "tank_front", "handrail", "cab_wall_l_front", "seat_back", "glass_front", "glass_l_0",
-            "wiper", "mirror", "fork_left", "arm_cyl_ear_0", "hardline_0", "side_l", "wrap", "teeth", "ear_0",
+            "wiper", "mirror", "fork_left", "arm_cyl_ear_0", "hardline_0", "side_l", "wrap", "teeth", "bracket_0",
             "h_pin"} <= names
     for link, ps in parts.items():
         for nm, kind, payload, *_ in ps:
@@ -177,6 +177,49 @@ def test_joint_hoses_stay_outboard():
             assert np.allclose(pts[-1], e)
             length = np.linalg.norm(np.diff(pts, axis=0), axis=1).sum()
             assert abs(length - RD.HOSE_LEN) < 1e-4, (np.degrees(qs), length)     # 길이 일정 (검토 4차)
+
+
+def test_bucket_linkage_stays_outside_visual_bucket():
+    """사용자 11-21 '버킷을 움직이면 관절이 버킷 안으로 들어간다': 버킷 관절 범위 전체에서 만나는 핀·가이드·H 판·웹·로드가
+    보이는 버킷 몸통(속 포함)·브래킷·암 몸통에서 1.5 mm 이상 떨어진다. 예전(등 외곽이 힌지 핀을 감쌈)엔 −32 ~ −20° 에서
+    만나는 핀이 버킷 속 1.3 cm 에 있었고 H 링크는 모든 각에서 등판을 지났다."""
+    from excavator_core import real_design as RD
+    qs = np.linspace(*I.REAL_JOINT_LIMITS["bucket"], 151)
+    lmin, lmax = RD.cylinder_length_range()                                   # 로드 전체 길이 (real_visuals 와 같은 규칙)
+    clr = RD.linkage_clearance(qs, rod_len=lmax[3] - 0.9 * 0.95 * lmin[3])
+    assert "E_stick" in clr and "rod_stick" in clr                          # H 핀 축이 암 가운데 띠를 지난다 (Astra 검토 11-21)
+    for name, v in clr.items():
+        assert v.min() > 0.0015, (name, v.min(), np.degrees(qs[np.argmin(v)]))
+
+
+def test_bucket_top_plate_and_brackets_like_pc490():
+    """보이는 버킷: 두 핀이 윗판 위 브래킷에 (PC490 처럼 H 링크 핀은 암–버킷 핀의 등 쪽, 핀 간격 533 mm ÷ 14.5 ≈ 3.7 cm),
+    암은 버킷 범위 전체에서 윗판에 안 닿는다."""
+    from excavator_core import real_design as RD
+    _, _, E_b, _, _, _ = RD._linkage_consts()
+    assert 0.032 <= np.linalg.norm(E_b) <= 0.041 and E_b[1] > 0.015          # 등 쪽 (z+)
+    body, bracket = RD.bucket_visual_side(), RD.bucket_bracket()
+    for c, r in ((np.zeros(2), 0.0095), (E_b, 0.0070)):                       # 두 보스가 버킷 몸통 밖 · 브래킷 안
+        ring = c + r * np.c_[np.cos(np.linspace(0, 2 * np.pi, 24)), np.sin(np.linspace(0, 2 * np.pi, 24))]
+        assert (RD._sdist(ring, body) > 0.005).all() and (RD._sdist(ring, bracket) < 0).all()
+    assert RS._pip(bracket, body).any()                                     # 브래킷 발은 윗판에 묻혀 붙어 있다
+    stick = RS._densify(RD.fillet(np.asarray(I.REAL_STICK_PROFILE, float), I.REAL_DESIGN["fillet"] * 0.8), 0.001)
+    pin = np.array([I.REAL_STICK_LEN_M, 0.0])
+    for q in np.linspace(*I.REAL_JOINT_LIMITS["bucket"], 121):
+        sb = (RD._rot2(q) @ (stick - pin).T).T                                # 버킷 좌표의 암 옆모습
+        assert RD._sdist(sb, body).min() > 0.0015, np.degrees(q)
+
+
+def test_bucket_load_heap_stays_inside_visual_bucket():
+    """담긴 흙 그림(sim BucketLoadVisual = 보이는 옆모습을 bucket_heap_center 로 0.9 √채움 배 줄인 것)이 채움 5~100 % 에서
+    옆모습 밖(입·윗판 너머)으로 0.5 mm 넘게 안 나온다. 흙 무게중심으로 줄이면 ¼ 채움에 20 mm 나왔다(Astra 검토 11-21)."""
+    from excavator_core import real_design as RD
+    side = RD.bucket_visual_side()
+    c = np.asarray(I.REAL_DESIGN_GEOM["bucket_heap_center"], float)
+    P = RS._densify(side, 0.002)
+    for fill in np.linspace(0.05, 1.0, 20):
+        s = 0.9 * np.sqrt(fill)
+        assert RD._sdist(c + s * (P - c), side).max() < 0.0005, fill
 
 
 def test_bucket_linkage_closes_over_range():
