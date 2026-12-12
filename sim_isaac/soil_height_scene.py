@@ -1,18 +1,18 @@
 """
-soil_height_scene.py — core `soil_height` 높이맵 흙을 Isaac Sim 씬에 놓는다 (실기 모형 절토·터파기, 11-20).
+soil_height_scene.py — PC490 절토·터파기의 soil_grid와 실측 지형을 렌더링하고 PhysX에 연결한다.
 
-  - **흙 메시**: 높이맵 셀 중심을 꼭짓점으로 한 사각형 메시(/World/Soil/Surface). 흙이 바뀐 step 에만 점·법선·색을 다시
-    쓴다. 흐트러진 흙(깎았다 쌓인 흙)은 조금 밝게. 높이맵 밖은 같은 색 평지 테두리(/World/Soil/Outer).
-  - **단단한 바닥**(PhysX, 보이지 않음): 파낼 수 없는 층 = 큰 상자 윗면 site.rigid_floor_z, 절토·터파기는 굴착기 밑 pad 상자
-    (윗면 z = 0)를 더한다(11-25 부터 절토도 z 0 아래 0.20 m 까지 흙). 궤도가 여기에 서고 버킷이 여기에 막힌다. 마찰은 set_ground_friction 과 같은 방식(결합 max).
-  - **버킷에 힘**: core 가 낸 힘들(절삭 저항 + 담긴 흙 무게)을 버킷 링크 원점에 대한 힘 + 토크 하나로 묶어 PhysX 텐서
+  - 지형이 바뀐 프레임에만 표면 메시의 꼭짓점, 법선, 색을 갱신한다. GUI에서는 버킷 안의 흙, 낙하하는 흙과
+    궤도 자국을 현재 흙의 상태에 맞춰 표시한다.
+  - 작업장 전체에 단단한 하한면을 두고 절토와 터파기에서는 격자 바깥에도 단단한 지면을 둔다.
+    차체 아래는 궤도와 양방향으로 반응하는 흙이다. 실측 지형은 기존 고정 지지면을 쓴다.
+  - **버킷에 힘**: 흙 모델에서 계산한 힘들(절삭 저항 + 담긴 흙 무게)을 버킷 링크 원점에 대한 힘 + 토크 하나로 묶어 PhysX 텐서
     API 로 건다(world 좌표, 다음 물리 step 한 번에만 작용 → 매 step 다시 건다).
   - 터파기 목표 = 노란 사각형 선(지면 위 4 mm).
-  - **덤프 상자**(터파기, core soil_height.DumpBox): 덤프트럭 적재함 모양 상자 = 보이는 PhysX 정적 콜라이더(바닥판·벽 넷·
+  - **덤프 상자**(절토·터파기, core soil_height.DumpBox): 덤프트럭 적재함 모양 상자 = 보이는 PhysX 정적 콜라이더(바닥판·벽 넷·
     앞 벽 차양·윗테두리) + 보기용 바깥 갈빗대. 상자 안 흙은 따로 된 메시(/World/Soil/BoxSoil, 칸 중심 + 안쪽 벽 면 테두리 점).
     둘 다 **상자 좌표**(u 긴 변 · v 폭)로 만들고 prim 변환(이동 + z 회전 yaw)으로 놓는다 — 긴 변이 선회 반경 방향(11-23).
     빈 칸은 바닥판 속으로 내려 숨긴다. 본 흙 메시의 상자 자리 칸도 바닥판 밑으로 내린다(보이지 않게).
-흙 자체는 PhysX 가 모른다 — 붐·암·차체는 흙 메시를 지나간다(충돌은 단단한 바닥과 덤프 상자만).
+절토·터파기에서는 soil_grid가 지면 반력과 버킷 반력을 함께 계산한다. 메시 자체에는 중복 충돌을 만들지 않는다.
 """
 from __future__ import annotations
 
@@ -59,17 +59,48 @@ def _box(stage, path, lo, hi):
     return cube
 
 
+def add_apron(stage, path, site, extent):
+    """Firm perimeter for the tool beyond the finite soil patch.
+
+    Contact under the tracks continues to sample level ground outside. Keep
+    the collision top just below the track settlement to avoid double support.
+    """
+    field = site.field
+    x0, y0 = field.x0, field.y0
+    x1 = x0 + field.shape[0] * field.res
+    y1 = y0 + field.shape[1] * field.res
+    d, z = extent, site.rigid_floor_z
+    for name, x, y, u, v in (("West", -d, -d, x0, d), ("East", x1, -d, d, d),
+                              ("South", x0, -d, x1, y0), ("North", x0, y1, x1, d)):
+        _box(stage, path + "/" + name, (x, y, z), (u, v, -.005))
+
+
+def _surface_normals(h, res):
+    """Unit normals in mesh order. Avoid stacking and normalising a full XYZ temporary."""
+    gx, gy = np.gradient(h, res)
+    inv = 1. / np.sqrt(1. + gx * gx + gy * gy)
+    n = np.empty((*h.shape, 3), dtype=np.float32)
+    n[..., 0], n[..., 1], n[..., 2] = -gx * inv, -gy * inv, inv
+    return n.reshape(-1, 3)
+
+
 class HeightSoilScene:
     """site(core soil_height.Site) 하나를 USD 에 놓는다. **world.reset() 전에** 만든다(콜라이더·마찰)."""
 
-    def __init__(self, stage, site, friction: float = I.BASE_PAD_FRICTION):
+    def __init__(self, stage, site, friction: float = I.BASE_PAD_FRICTION, detail=False):
         from pxr import Gf, Sdf, UsdGeom, UsdShade, Vt
         self.stage, self.site, self.f = stage, site, site.field
+        self.detail = self.boundary = None
+        if detail:
+            from soil_render import EarthSurface
+            self.detail = EarthSurface(site)
         UsdGeom.Xform.Define(stage, ROOT)
         # ── 단단한 바닥 (충돌만) ──
         UsdGeom.Xform.Define(stage, ROOT + "/Rigid")
         z0 = site.rigid_floor_z
         _box(stage, ROOT + "/Rigid/Floor", (-10, -10, z0 - 1.0), (10, 10, z0))
+        if site.kind in ("cut", "trench") and site.pad is None:
+            add_apron(stage, ROOT + "/Rigid", site, 10.)
         if site.pad is not None and z0 < 0:
             (xa, xb), (ya, yb) = site.pad
             _box(stage, ROOT + "/Rigid/Pad", (xa, ya, z0), (xb, yb, 0.0))
@@ -106,9 +137,16 @@ class HeightSoilScene:
         UsdShade.MaterialBindingAPI.Apply(self.mesh.GetPrim()).Bind(mat)
         X, Y = self.f.centers()
         self._xy = np.stack([X.ravel(), Y.ravel()], 1).astype(np.float32)
+        if self.detail:
+            from soil_render import soil_normal, soil_uv
+            soil_normal(stage, mat)
+            soil_uv(self.mesh, self._xy)
         (xa, xb), (ya, yb) = (float(X.min()), float(X.max())), (float(Y.min()), float(Y.max()))
         self.mesh.CreateExtentAttr([Gf.Vec3f(xa, ya, -1.0), Gf.Vec3f(xb, yb, 1.0)])
         self._version = None
+        self._points = np.empty((len(self._xy), 3), np.float32)
+        self._points[:, :2] = self._xy
+        self._blocked_ids = np.flatnonzero(site.blocked)
         self.update(force=True)
         # ── 높이맵 밖 평지 (같은 흙 색, 테두리 네 장) ──
         R = 8.0
@@ -120,7 +158,13 @@ class HeightSoilScene:
         outer.CreateNormalsAttr([Gf.Vec3f(0, 0, 1)] * 8)
         outer.SetNormalsInterpolation(UsdGeom.Tokens.vertex)
         outer.CreateSubdivisionSchemeAttr(UsdGeom.Tokens.none)
-        outer.CreateDisplayColorAttr([Gf.Vec3f(*map(float, self._lin[0]))])
+        if self.detail:
+            from soil_render import SiteBoundary, worksite_horizon
+            worksite_horizon(stage, mat)
+            soil_uv(outer, np.array(P)[:, :2])
+            self.boundary = SiteBoundary(stage, outer, self.detail, self._xy)
+        else:
+            outer.CreateDisplayColorAttr([Gf.Vec3f(*map(float, self._lin[0]))])
         UsdShade.MaterialBindingAPI.Apply(outer.GetPrim()).Bind(mat)
         # ── 터파기 목표 선 ──
         if site.target is not None:
@@ -137,7 +181,6 @@ class HeightSoilScene:
         # ── 덤프 상자 ──
         self.box = site.box
         self._box_version = None
-        self._blocked = site.blocked.ravel()
         if self.box is not None:
             self._build_box(stage, mat)
             self.update(force=True)
@@ -189,7 +232,12 @@ class HeightSoilScene:
         mesh.CreateSubdivisionSchemeAttr(UsdGeom.Tokens.none)
         mesh.CreateDoubleSidedAttr(True)
         mesh.CreateExtentAttr([Gf.Vec3f(float(ia), float(ja), -0.1), Gf.Vec3f(float(ib), float(jb), 1.0)])
-        mesh.CreateDisplayColorAttr([Gf.Vec3f(*map(float, self._lin[1]))])
+        if self.detail:
+            from soil_render import soil_uv
+            soil_uv(mesh, self._box_xy)
+            mesh.CreateDisplayColorAttr([Gf.Vec3f(.154, .089, .052)])
+        else:
+            mesh.CreateDisplayColorAttr([Gf.Vec3f(*map(float, self._lin[1]))])
         from pxr import UsdShade
         UsdShade.MaterialBindingAPI.Apply(mesh.GetPrim()).Bind(soil_mat)
         self._box_pts = mesh.CreatePointsAttr()
@@ -208,11 +256,9 @@ class HeightSoilScene:
         pts = np.empty((z.size, 3), np.float32)
         pts[:, :2] = self._box_xy
         pts[:, 2] = z.ravel()
-        gx, gy = np.gradient(z, bf.res)
-        n = np.stack([-gx, -gy, np.ones_like(z)], -1).reshape(-1, 3)
-        n /= np.linalg.norm(n, axis=1, keepdims=True)
+        n = _surface_normals(z, bf.res)
         self._box_pts.Set(Vt.Vec3fArray.FromNumpy(pts))
-        self._box_nrm.Set(Vt.Vec3fArray.FromNumpy(n.astype(np.float32)))
+        self._box_nrm.Set(Vt.Vec3fArray.FromNumpy(n))
         self._box_version = bf.version
         return True
 
@@ -223,21 +269,20 @@ class HeightSoilScene:
             return wrote_box
         from pxr import Vt
         f = self.f
-        h = f.h
-        pts = np.empty((h.size, 3), np.float32)
-        pts[:, :2] = self._xy
-        pts[:, 2] = h.ravel()
-        blocked = getattr(self, "_blocked", None)
-        if blocked is not None and blocked.any():
-            pts[blocked, 2] -= 0.004                     # 덤프 상자 자리: 바닥판 밑으로 (본 흙 메시가 상자 바닥을 덮지 않게)
-        gx, gy = np.gradient(h, f.res)
-        n = np.stack([-gx, -gy, np.ones_like(h)], -1).reshape(-1, 3)
-        n /= np.linalg.norm(n, axis=1, keepdims=True)
-        w = np.clip(f.loose / 0.01, 0.0, 1.0).ravel()[:, None]
-        col = (1 - w) * self._lin[0] + w * self._lin[1]
-        self._pts.Set(Vt.Vec3fArray.FromNumpy(pts))
-        self._nrm.Set(Vt.Vec3fArray.FromNumpy(n.astype(np.float32)))
-        self._col.Set(Vt.Vec3fArray.FromNumpy(col.astype(np.float32)))
+        if self.detail:
+            h, col = self.detail.sample()
+            if self.boundary is not None:
+                self.boundary.update(h)
+        else:
+            h = f.h
+            w = np.clip(f.loose / 0.01, 0.0, 1.0).ravel()[:, None]
+            col = (1 - w) * self._lin[0] + w * self._lin[1]
+        self._points[:, 2] = h.ravel()
+        # Keep the soil surface under the truck hidden below its steel floor.
+        self._points[self._blocked_ids, 2] -= .004
+        self._pts.Set(Vt.Vec3fArray.FromNumpy(self._points))
+        self._nrm.Set(Vt.Vec3fArray.FromNumpy(_surface_normals(h, f.res)))
+        self._col.Set(Vt.Vec3fArray.FromNumpy(np.asarray(col, np.float32)))
         self._version = f.version
         return True
 
@@ -338,9 +383,11 @@ class BucketWrench:
         view = robot._articulation_view
         self.pv = view._physics_view
         self.idx = view.get_body_index(link)
+        self.base = view.get_body_index("base_link")
+        self.cab = view.get_body_index("cab")
         self.error = None
 
-    def apply(self, origin, wrenches):
+    def apply(self, origin, wrenches, base_contact=None):
         o = np.asarray(origin, float)
         F = np.zeros((1, self.pv.max_links, 3), np.float32)
         T, P = np.zeros_like(F), np.zeros_like(F)
@@ -349,6 +396,12 @@ class BucketWrench:
             f_tot += fv
             t_tot += np.cross(np.asarray(pt, float) - o, fv)
         F[0, self.idx], T[0, self.idx], P[0, self.idx] = f_tot, t_tot, o
+        if base_contact is not None:
+            # Submit all external reactions in the same physics step.
+            # Moments are about their link origins in world axes.
+            P[0, self.base], F[0, self.base], T[0, self.base] = base_contact[:3]
+            if len(base_contact) == 6:
+                P[0, self.cab], F[0, self.cab], T[0, self.cab] = base_contact[3:]
         ok = self.pv.apply_forces_and_torques_at_position(F, T, P, np.array([0], np.uint32), True)
         if ok is False:
             self.error = "apply_forces_and_torques_at_position returned False"

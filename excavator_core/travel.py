@@ -1,11 +1,12 @@
 """
 travel.py — 무한궤도 주행 명령 (순수 파이썬 + numpy). 실기 모형 텔레옵 이동 모드(Tab)용.
 
-키(앞뒤 fwd, 좌우 turn ∈ [−1, 1]) → 좌우 궤도 목표 속도 → 가속 한계(램프). sim 은 좌우 궤도 접지판(track_pads, 하부에
-고정된 링크, 궤도 아래 절반 옆모습)마다 그 궤도 속도를 PhysX 표면 속도(PhysxSurfaceVelocityAPI, 컨베이어 벨트와 같은
-방식)로 건다 — 접촉이 '궤도가 지면을 미끄럼 없이 굴러가는' 속도를 목표로 삼고 힘은 마찰(μ·N)까지만 난다. 그래서 들린
-궤도는 못 밀고, 제자리 선회는 궤도가 옆으로 끌리는 마찰을 이겨야 돌고, 버킷이 땅을 누르고 있으면 끌리거나 선다.
-표면 속도는 world 수평(궤도 앞 방향의 수평 성분)으로 준다 — 로컬 x 로 주면 차체가 숙을 때 법선 성분이 생겨 접촉을
+절토·터파기는 step_tracks(left, right, …)로, 평지는 step(fwd, turn, …)으로
+같은 속도·가속 한계를 적용한다. 실제 지면 반력은 sim 쪽에서 계산한다.
+  - 흙 위에서는 soil_grid.tracks가 좌우 궤도의 접지부와 둥근 끝에서 높이와 경사를 읽는다.
+  - 평지에서는 track_pads(하부에 고정된 접지판 링크)에 PhysX 표면 속도(PhysxSurfaceVelocityAPI)를 건다.
+두 경우 모두 접지 하중에 따라 구동력이 제한되어 들린 궤도는 밀 수 없다.
+평지용 표면 속도는 world 수평(궤도 앞 방향의 수평 성분)으로 준다 — 로컬 x 로 주면 차체가 숙을 때 법선 성분이 생겨 접촉을
 밀어내거나 누르는 목표가 된다(검토 11-20). 그래서 지금은 평평한 지면 전용.
 
 좌표: base_link (x 앞, y 왼쪽, z 위). 왼쪽 궤도 = +y.
@@ -137,6 +138,14 @@ class TrackDrive:
 
     def step(self, fwd: float, turn: float, fast: bool, dt: float) -> np.ndarray:
         tgt = track_targets(fwd, turn, self.speeds[1 if fast else 0], self.turn_fraction)
+        return self._advance(tgt, dt)
+
+    def step_tracks(self, left: float, right: float, fast: bool, dt: float) -> np.ndarray:
+        """독립 주행 레버 두 개. 기존 속도·가속 한계와 좌우 부호를 그대로 쓴다."""
+        command = np.clip(np.array([left, right], float), -1.0, 1.0)
+        return self._advance(command * self.speeds[1 if fast else 0], dt)
+
+    def _advance(self, tgt, dt):
         self.v += np.clip(tgt - self.v, -self.accel * dt, self.accel * dt)
         self.odometer_m += abs(self.body_twist()[0]) * float(dt)
         return self.v.copy()

@@ -2,36 +2,33 @@
 teleop_real.py — **실기 모형(Fumotec PC-490 1:14.5)을 키보드로 조종** (Isaac Sim GUI). 기본은 흙 없음,
 `--site cut|trench` 면 높이맵 흙(절토·터파기 작업장, 아래).
 
-실기 URDF(`assets/urdf_real`)를 Isaac URDF importer 로 가져와, 예전 시뮬 굴착기처럼:
-  - **궤도로 지면에 선다** (`--stance ground`, 기본): 하부를 고정하지 않는다. 궤도 바닥이 지면에 닿고 지면 마찰
-    μ = I.BASE_PAD_FRICTION(예전 free base 와 같은 값), 반발 0. 궤도는 하부에 붙어 있다(브레이크 잠근 바퀴와 같다).
-    버킷으로 땅을 누르거나 팔을 뻗어 흔들면 차체가 들리고·기울고·밀린다 — 패널·콘솔에 들림(궤도 모서리 간격)·기울기·밀림.
-    `--stance pinned` = 하부 고정.
+실기 URDF(`assets/urdf_real`)의 관절 위치, 구동 설정, 링크 질량과 관성은 공통이다.
+  - **지면 접촉** (`--stance ground`, 기본). 절토·터파기는 지금 흙의 높이와 경사에서 양쪽 궤도 반력을
+    계산한다. 나머지 씬은 PhysX 접지면을 쓴다. 버킷으로 땅을 누르면 차체가 기울고 들릴 수 있다.
+    `--stance pinned`로 하부를 고정하면 주행할 수 없다.
   - **유압 밸브 = Jetson 실측 모델** (excavator_core.hydraulics.MeasuredValves, 11-19): 키 → 송신기 스틱 끝까지 민 명령 u
     (붐 −0.60 ~ +0.55 · 암·버킷 ±0.60) → 지연(붐 40 · 암 35 ms) · 1 차 지연 · 데드존 · 방향별 이득 · 붐+암 동시 조작 시 암
     × 0.82, 버킷은 엔코더(링크) 공간에서 보정식으로 관절 속도. 그 뒤는 예전 TeleopValves 그대로 — 목표 앞섬 제한 · 실린더
     끝 쿠션 · 릴리프(드라이브가 한계에 닿으면 목표가 물러남) · 키를 놓으면 그 자리 유지. 정지 토크 = 실기 토크 한계 ×
-    TELEOP_STALL_FRACTION. 흙이 없어 '흙 반력으로 느려지기'는 일어나지 않는다(땅을 누르면 릴리프가 받는다).
+    TELEOP_STALL_FRACTION. 흙과의 접촉은 버킷에 외력을 주고 밸브의 부하 입력으로 전달된다.
   - **선회 기본 허용**. U/O 로 예전 스풀 선회, `--no-swing` 이면 선회 잠금.
   - 버킷 한계 −32 ~ 119° · 관절 속도 한계 = 실측. 붐·암 한계와 토크·드라이브는 예전 시뮬 기반(보정 전).
-  - **이동 모드(Tab, 11-20)**: 궤도 주행. W/S 앞/뒤 · A/D 왼쪽/오른쪽 선회(제자리 또는 W/S 와 같이 누르면 완만하게) ·
-    SHIFT 누르는 동안 빠르게. 팔은 그 자세를 유지한다(팔·선회 키는 안 먹는다). 앞뒤는 하부(궤도) 방향 — 상부를 돌려
-    두었으면 운전실이 보는 쪽과 다르다. 궤도 속도 = 사양 Lo 3.0 · Hi 5.5 km/h 의 Froude 축척(0.22 · 0.40 m/s, 가속 0.4 s,
-    excavator_core.travel). 좌우 궤도마다 접지판 링크(보이지 않음, 하부에 고정 관절: 바닥판 3 mm 아래 + 앞뒤 둥근 끝 조각)를
-    두고 궤도마다 PhysX 표면 속도(컨베이어 벨트 방식, world 수평)를 건다 — 힘은 지면 마찰까지라 들린 궤도는 못 밀고,
-    제자리 선회는 옆 끌림 마찰 때문에 미끄럼 없는 값(66 °/s)보다 느리다(Lo 21 °/s). 버킷으로 땅을 눌러 앞이 들려 있으면 뒤
-    궤도 끝으로 밀고 가며 버킷을 끈다. 모드를 바꾸면 밸브의 남은 유량을 비워 팔·선회가 그 자리에 서고, 누르고 있던 키는
-    놓을 때까지 무시한다. 카메라는 차체를 따라간다. `--stance ground`·흙 없음에서만(흙 작업장은 궤도가 높이맵 흙을 못
-    느낀다).
+  - **이동 모드(Tab)**. 앞뒤는 하부(궤도) 기준이다. 모드를 바꾸면 밸브 유량을 비우고 팔·선회를 정지한다.
+    누르고 있던 작업·주행 키는 놓은 뒤 다시 눌러야 한다. 카메라는 차체를 따라간다.
+    절토·터파기에서 W/S = 왼쪽 궤도 전진/후진, I/K = 오른쪽 궤도 전진/후진.
+    W+I 직진, S+K 후진, 한쪽만 누르면 회전, W+K 오른쪽 제자리 선회, S+I 왼쪽 제자리 선회.
+    SHIFT 빠르게, SPACE 감속 정지. 접지 하중과 전단력에 따라 미끄러질 수 있다.
+    흙 없는 평지(`--site none`)에서는 PhysX 접지판과 기존 W/S 앞뒤, A/D 좌우 선회를 사용한다.
+    복원 지형(`--heightmap`)은 고정 작업점에서 굴착만 지원한다.
 
-흙 작업장 `--site` (core excavator_core.soil_height, 씬 sim_isaac/soil_height_scene.py, 11-20):
-  흙 = 1 cm 높이맵을 메시로 덮은 것 + 경험식(McKyes 쐐기식 절삭 저항 · 안식각 · 원지반 자립고 · 토량환산계수 L).
-  굴착기는 흙(단단한 바닥 상자, 보이지 않음) 위에 선다. 절삭 저항 + 담긴 흙 무게를 버킷 링크에 걸고, 그 관절 토크를
+흙 작업장 --site cut|trench (soil_grid, 씬 sim_isaac/soil_height_scene.py):
+  원지반·흐트러진 흙·궤도 자국을 구분하는 격자와 쏟아지는 흙의 비행을 함께 계산한다.
+  절삭 저항과 담긴 흙 무게를 버킷 링크에 걸고, 그 관절 토크를
   유압 밸브의 압력-유량 특성(tau_soil)에 넣는다 — 깊게 파면 느려지고 정지 토크를 넘으면 멈춘다.
     cut     절토: 원지반 z = 0(목표면, 그 아래 0.20 m 까지 흙 — 터파기와 같은 땅) 위, 굴착기 앞 0.28 m 부터 높이 0.14 m 원뿔 흙 더미 7.4 L(I.REAL_CUT_SITE —
             버킷 10 번 안에 다 뜬다). 터파기와 같은 덤프 상자가 왼쪽 45°(긴 변 반경 방향)에 있다. 부푼 더미(8.8 L)가
             상자(9.7 L) 하나에 들어간다. T = 트럭 교대(비우고 대수·부피를 센다).
-    trench  터파기: 평지를 0.20 m 까지 팔 수 있다(그 아래·굴착기 밑 pad 는 단단). 노란 선 = 목표(폭 16 × 길이 37 cm × 깊이 12 cm,
+    trench  터파기: 평지를 0.20 m 까지 팔 수 있다(그 아래는 단단). 노란 선 = 목표(폭 16 × 길이 37 cm × 깊이 12 cm,
             I.REAL_TRENCH_SITE). **덤프 상자**(덤프트럭 적재함 모양, 안치수 44 × 20 × 11 cm = 9.7 L — 목표 흙이 다
             들어간다)가 터파기 방향에서 왼쪽 45°(U 로 선회)에 있다: 붐을 올려 벽 위로 가져가 버킷을 펴면(A) 상자에 쌓이고,
             가장자리가 벽보다 높아지면 벽 너머로 넘친다. 버킷은 상자 벽에 부딪힌다. `--no-swing` 이면 팔 평면 위에 쏟는다.
@@ -47,7 +44,7 @@ teleop_real.py — **실기 모형(Fumotec PC-490 1:14.5)을 키보드로 조종
   Q / E   boom 내림 / 올림           W / S   stick 접기 / 펴기
   D / A   bucket 말기 / 펴기          U / O   cab 좌 / 우 선회 (기본 허용)
   SPACE   누르는 동안 팔 정지         B   자세·차체 리셋     P   화면 캡처 → runs/teleop_real/
-  TAB     작업 ↔ 이동 모드            (이동 모드) W/S 앞/뒤 · A/D 좌/우 선회 · SHIFT 빠르게 (팔 키는 안 먹음)
+  TAB     작업 ↔ 이동 모드            (절토·터파기) W/S 왼쪽 · I/K 오른쪽 · SHIFT 빠르게
   R       흙 처음대로 (--site)       1 / 2 / 3   흙 재료 건조 / 중간 / 축축 (--site)
   T       트럭 교대 (--site cut|trench: 덤프 상자를 비우고 실어 보낸 트럭 수·부피를 센다)
   [ / ]   시간 느리게 / 빠르게 (0.1 · 0.25 · 0.5 · 0.75 · 1 배, 시작 값 --speed)
@@ -85,7 +82,7 @@ MATERIAL_KEYS = {'KEY_1': 'dry', 'KEY_2': 'default', 'KEY_3': 'moist'}   # --sit
 MATERIAL_KO = {'dry': '건조 모래', 'default': '중간(약간 축축)', 'moist': '축축한 모래'}
 SITE_KO = {'cut': '절토', 'trench': '터파기', 'heightmap': '실측 지형'}
 CMD = ('B', 'P', 'R', 'T', 'TAB', 'LEFT_BRACKET', 'RIGHT_BRACKET') + tuple(MATERIAL_KEYS)
-SHARED_KEYS = ('W', 'S', 'A', 'D', 'Q', 'E', 'U', 'O')   # 작업·이동 모드 키 (TAB 때 누르고 있으면 놓을 때까지 무시)
+SHARED_KEYS = ('W', 'S', 'A', 'D', 'Q', 'E', 'U', 'O', 'I', 'K')   # 작업·이동 모드 키 (TAB 때 누르고 있으면 놓을 때까지 무시)
 VIEWS = {                                          # 카메라 (eye, target) world m — 실기 크기
     'iso': ((0.55, -1.25, 0.6), (0.25, 0.0, 0.18)),    # 오른쪽 앞 위
     'side': ((0.30, -1.30, 0.22), (0.30, 0.0, 0.20)),  # 오른쪽 옆 (팔 평면을 정면으로)
@@ -93,7 +90,7 @@ VIEWS = {                                          # 카메라 (eye, target) wor
     'rear': ((-0.9, -0.6, 0.6), (0.1, 0.0, 0.15)),     # 뒤 (카운터웨이트)
     'front': ((1.25, -0.45, 0.45), (0.15, 0.0, 0.18)), # 앞 (운전실 앞유리·붐 발)
     'bucket': ((0.85, -0.55, 0.45), (0.55, 0.0, 0.25)),  # 버킷·링크 장치 가까이
-    'work': ((0.85, -1.30, 0.62), (0.40, 0.0, 0.14)),  # 작업장 (--site 기본): 굴착기와 앞 흙을 오른쪽 옆 위에서
+    'work': ((1.05, -1.70, 0.79), (0.42, 0.0, 0.33)),  # 작업장 (--site 기본): 굴착기와 앞 흙을 오른쪽 옆 위에서
 }
 
 
@@ -135,26 +132,49 @@ def step_speed(cur, d):
     return higher[0] if higher else steps[-1]
 
 
-def make_panel(pending, site='none'):
+def track_keys(held):
+    """Two independent levers. Opposed keys on the same belt cancel."""
+    return float(held('W') - held('S')), float(held('I') - held('K'))
+
+
+def shoe_support(guide, p, R, corners):
+    """Effective ground at the four shoe centres for the clearance display."""
+    half = .5 * I.REAL_TRACK_SHOE_WIDTH_M
+    side = np.linspace(-half, half, 5)
+    # Project all probes into the same height datum as the centre of each
+    # shoe. The outer edge can be supported while the centre spans a cut.
+    xyz = (p + corners @ R.T)[:, None, :] + side[None, :, None] * R[:, 1]
+    x, y = xyz[..., 0], xyz[..., 1]
+    f = guide.f
+    h = guide.surface_z(x, y)
+    valid = ((x >= f.x0) & (x < f.x0 + f.shape[0] * f.res)
+             & (y >= f.y0) & (y < f.y0 + f.shape[1] * f.res))
+    return np.max(np.where(valid, h, 0.) - side * R[2, 1], axis=1)
+
+
+def make_panel(pending, site='none', can_drive=True):
     try:
         import omni.ui as ui
     except Exception as exc:
         print('  조작 패널 생성 실패(무시): ' + repr(exc))
         return None
-    win = ui.Window('Real Excavator Teleop', width=360, height=760 if site != 'none' else 680)
+    win = ui.Window('Real Excavator Teleop', width=395, height=850 if site != 'none' else 680)
     try:
         win.deferred_dock_in('Property', ui.DockPolicy.CURRENT_WINDOW_IS_ACTIVE)
     except Exception:
         pass
     labels = {}
-    with win.frame:
-        with ui.VStack(spacing=6):
+    with win.frame, ui.ScrollingFrame(horizontal_scrollbar_policy=ui.ScrollBarPolicy.SCROLLBAR_ALWAYS_OFF):
+        with ui.VStack(spacing=5, height=0):
             title = '실기 모형 (1:14.5) 수동 조종' + (f' — {SITE_KO[site]}' if site != 'none' else '')
             labels['mode'] = ui.Label(title, height=26, style={'font_size': 18})
-            labels['stats'] = ui.Label('', height=400 if site != 'none' else 220, word_wrap=True)
+            if can_drive:
+                ui.Button('TAB  작업 ↔ 이동 모드', height=30, clicked_fn=lambda: pending.append('TAB'))
+                ui.Label('W / S   왼쪽 궤도 전진 / 후진     I / K   오른쪽 궤도 전진 / 후진\n'
+                         'SHIFT   고속      SPACE   정지' if site in ('cut', 'trench') else
+                         'W / S   앞 / 뒤     A / D   선회     SHIFT   고속', height=38, word_wrap=True)
+            labels['stats'] = ui.Label('', height=0, word_wrap=True)
             ui.Button('B  자세·차체 리셋', height=32, clicked_fn=lambda: pending.append('B'))
-            if site == 'none':
-                ui.Button('TAB  작업 ↔ 이동 모드', height=32, clicked_fn=lambda: pending.append('TAB'))
             if site != 'none':
                 ui.Button('R  흙 처음대로', height=28, clicked_fn=lambda: pending.append('R'))
                 if site in ('cut', 'trench'):
@@ -168,9 +188,7 @@ def make_panel(pending, site='none'):
                 ui.Button(']  시간 빠르게', clicked_fn=lambda: pending.append('RIGHT_BRACKET'))
             ui.Label('키를 누르고 있는 동안 관절이 움직인다\n(키가 안 먹으면 뷰포트를 한 번 클릭)\n\n'
                      'Q / E   boom 내림 / 올림\nW / S   stick 접기 / 펴기\nD / A   bucket 말기 / 펴기\n'
-                     'U / O   cab 좌 / 우 선회\nSPACE   누르는 동안 팔 정지'
-                     + ('\n\n이동 모드 (TAB)\nW / S   앞 / 뒤 (하부 방향)\nA / D   왼쪽 / 오른쪽 선회\n'
-                        'SHIFT   누르는 동안 빠르게' if site == 'none' else ''), word_wrap=True)
+                     'U / O   cab 좌 / 우 선회\nSPACE   누르는 동안 팔 정지', height=0, word_wrap=True)
 
     def update(stats, mode=None):
         labels['stats'].text = stats
@@ -196,7 +214,7 @@ class MonitorWindow:
         from excavator_core.guidance import image_sizes
         self.ui, self.guide, self.docked = ui, guide, False
         self.sizes = image_sizes()
-        (tw, th), (qw, qh) = self.sizes['top'], self.sizes['plan']
+        (tw, th), (_, qh) = self.sizes['top'], self.sizes['plan']
         self.win = ui.Window('Machine Guidance', width=tw + 30, height=th + qh + 300)
         self.prov = {k: ui.ByteImageProvider() for k in self.sizes}
         fit = ui.IwpFillPolicy.IWP_PRESERVE_ASPECT_FIT         # 창이 좁으면 비율 그대로 줄인다
@@ -339,9 +357,10 @@ class CameraFollow:
             return
         try:
             dv = self.Gf.Vec3d(*map(float, d))
-            eye, target = self.state.position_world, self.state.target_world
-            self.state.set_position_world(eye + dv, True)
-            self.state.set_target_world(target + dv, True)
+            # With rotate=False the local centre of interest stays fixed.
+            # One translation preserves the user's view and moves both
+            # eye and target without two temporary reorientations.
+            self.state.set_position_world(self.state.position_world + dv, False)
         except Exception as exc:
             print('  카메라 따라가기 끔: ' + repr(exc))
             self.state = None
@@ -386,13 +405,14 @@ class Keys:
 
     def poll_commands(self, t):
         for i, (k, a, _) in enumerate(self.script):
-            if k in CMD and t >= a and i not in self._fired:
+            if t >= a and i not in self._fired:
                 self._fired.add(i)
-                self.pending.append(k)
+                self.pending.extend(key for key in k.split('+') if key in CMD)
 
 
 def run(args, app, report):
-    from pxr import Gf, Usd, UsdGeom, UsdPhysics
+    from contextlib import nullcontext
+    from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics
     from _bootstrap import (_try, add_dome_light, import_urdf_stage, load_api, set_arm_drive_gains,
                             set_arm_joint_limits, set_ground_friction)
     from excavator_core import real_shape as RS
@@ -402,13 +422,17 @@ def run(args, app, report):
                                    fix_base=not free, self_collision=True)
     print(f'  가져온 USD: {usd}  (stance {args.stance})')
     root = stage.GetDefaultPrim()
-    can_drive = free and args.site == 'none'           # 흙 작업장: 궤도가 높이맵 흙을 못 느끼고 단단한 바닥 상자 끝에서 떨어진다
-    pad_drop = I.REAL_TRACK_PAD_DROP_M if can_drive else 0.
+    earthwork = args.site in ('cut', 'trench')
+    can_drive = free and (earthwork or args.site == 'none')
+    flat_drive = free and args.site == 'none'
+    detailed = earthwork and not args.headless
+    visual_changes = Sdf.ChangeBlock if detailed else nullcontext
+    pad_drop = I.REAL_TRACK_PAD_DROP_M if flat_drive else 0.
     if free:                                            # 궤도 바닥(접지판)이 지면에 막 닿게 (겹치면 튀어 오른다)
         UsdGeom.XformCommonAPI(root).SetTranslate(Gf.Vec3d(0, 0, 0.002 + pad_drop))
     art = next(p for p in Usd.PrimRange.Stage(stage, Usd.TraverseInstanceProxies())
                if p.HasAPI(UsdPhysics.ArticulationRootAPI))
-    tracks = TrackPads(stage) if can_drive else None   # 궤도 접지판 + 표면 속도 (이동 모드)
+    tracks = TrackPads(stage) if flat_drive else None   # 궤도 접지판 + 표면 속도 (이동 모드)
     tau_max = np.array([I.REAL_JOINT_MAX_TORQUE[n] for n in I.JOINT_NAMES])
     vel_max = np.array([I.REAL_JOINT_MAX_VELOCITY[n] for n in I.JOINT_NAMES])
     set_arm_drive_gains(stage, I.REAL_DRIVE_STIFFNESS, I.REAL_DRIVE_DAMPING, tau_max, vel_max, joint_limits=False)
@@ -424,8 +448,12 @@ def run(args, app, report):
     else:                                               # 흙 작업장: 단단한 바닥 상자(보이지 않음) + 높이맵 흙 메시
         from excavator_core import soil_height as SH
         from soil_height_scene import HeightSoilScene
-        site = SH.load_heightmap_site(args.heightmap) if args.site == 'heightmap' else SH.make_site(args.site)
-        soil_scene = HeightSoilScene(stage, site, friction=I.BASE_PAD_FRICTION)
+        if earthwork:
+            from soil_grid.solver import WorksiteSoil, make_site
+            site = make_site(args.site)
+        else:
+            site = SH.load_heightmap_site(args.heightmap)
+        soil_scene = HeightSoilScene(stage, site, friction=I.BASE_PAD_FRICTION, detail=detailed)
         print(f'  흙 작업장 {args.site}: 높이맵 {site.field.shape} × {site.field.res * 100:.0f} cm, 단단한 바닥 z '
               f'{site.rigid_floor_z:+.2f} m (pad {site.pad}), 마찰 μ {I.BASE_PAD_FRICTION} — 콜라이더 {soil_scene.n_colliders} 개')
     add_dome_light(stage, intensity=2000.0, verbose=False)
@@ -444,10 +472,19 @@ def run(args, app, report):
               flush=True)
     if free:
         pose0 = robot.get_world_pose()
-    from real_visuals import HydCylinders, link_poses_from_view, polish_materials
+    from real_visuals import HydCylinders, apply_pc490_appearance, link_poses_from_view, polish_materials
     read_links = link_poses_from_view(robot)
-    cylinders = HydCylinders(stage)                     # 유압 실린더 · 버킷 링크 장치 그림 (보기용)
-    print(f'  재질 손질: {polish_materials(stage)} 개 (거칠기·금속감)')
+    jacket = crawler = None
+    if detailed:
+        bodies = [find_link_prim(stage, link) for link in RS.LINKS]
+        jacket = apply_pc490_appearance(stage, Path(usd).parent, bodies)
+        if can_drive:
+            from crawler_visuals import CrawlerVisuals
+            crawler = CrawlerVisuals(find_link_prim(stage, "base_link"))
+    elif not earthwork:
+        print(f'  재질 손질: {polish_materials(stage)} 개 (거칠기·금속감)')
+    # The scripted soil run needs the original link transforms only.
+    cylinders = HydCylinders(stage, jacket=jacket) if detailed or not args.headless else None
     if not args.headless:
         sc, _ = _try([('isaacsim.core.utils.viewports', 'set_camera_view')])
         eye, target = VIEWS[args.view or ('iso' if args.site == 'none' else 'work')]
@@ -471,22 +508,70 @@ def run(args, app, report):
         tf = np.asarray(pv.get_link_transforms()).reshape(-1, pv.max_links, 7)[0]
         return tf[ib, :3].astype(float), S.quat_xyzw_to_matrix(tf[ib, 3:])
 
+    soil = terrain_tracks = soil_detail = prints = None
+    if site is not None:
+        from excavator_core import kinematics as K
+        from soil_height_scene import BucketLoadVisual, BucketWrench
+        params = SH.SoilParams.from_name(args.material)
+        soil = WorksiteSoil(site, params) if earthwork else SH.BucketSoil(site, params)
+        wrench = BucketWrench(robot)
+        load_vis = None
+        if detailed:
+            from soil_render import BucketFill, ShoePrints, SoilDetail
+            load_vis = BucketFill(stage, soil.b)
+            soil_detail = SoilDetail(stage, site, soil.packets)
+            if crawler is not None:
+                prints = ShoePrints(stage, site.field, crawler)
+            soil_scene.detail.material = soil.p.name
+            soil_scene.update(force=True)
+            soil_detail.update()
+        elif not args.headless:
+            load_vis = BucketLoadVisual(stage, soil.b)
+        if earthwork and free:
+            from soil_grid.tracks import TrackContact, YAW_BLEND
+            terrain_tracks = TrackContact(soil.batch)
+
+    previous_base = None
+
+    def terrain_input(poses, belts):
+        nonlocal previous_base
+        # Tensor link velocities can include the articulation solver's bias
+        # even at rest. Differentiate the measured COM and attitude instead.
+        base = base_pose()
+        p, R = base
+        com = p + R @ terrain_tracks.tr.com.numpy()[0]
+        vel = np.zeros(6)
+        prior = vel
+        if previous_base is not None:
+            old_com, old_R, prior = previous_base
+            vel[:3] = (com - old_com) * I.PHYSICS_HZ
+            D = R @ old_R.T
+            vel[3:] = (D[[2, 0, 1], [1, 2, 0]] - D[[1, 2, 0], [2, 0, 1]]) * (.5 * I.PHYSICS_HZ)
+        measured = 0.5 * (vel + prior)
+        previous_base = (com, R, vel)
+        # The yaw drive has a high-frequency compliant mode. Use the
+        # low-frequency yaw rate for soil shear, not motor oscillations.
+        measured[5] = YAW_BLEND * measured[5] + (1. - YAW_BLEND) * terrain_tracks.host[3][2]
+        terrain_tracks.update(base, poses, measured, belts)
+        return base[0], *terrain_tracks.host[5:7], poses['cab'][1], *terrain_tracks.host[8:10]
+
     set_pose(Q0)
     for _ in range(int(I.PHYSICS_HZ)):                  # 1 s 가라앉히기
+        if terrain_tracks is not None:
+            poses = read_links()
+            support = terrain_input(poses, np.zeros(2))
+            rb, pb = poses['bucket']
+            load = soil.step(rb, pb, np.zeros(3), 1 / I.PHYSICS_HZ)
+            wrench.apply(pb, load.wrenches(), support)
         world.step(render=not args.headless)
-        cylinders.update(read_links())
+        if not args.headless:
+            cylinders.update(read_links())
     p0 = base_pose()[0] if free else None
     from excavator_core.hydraulics import MeasuredValves
     swing = args.swing
     valves = MeasuredValves(Q0, swing=swing, stall_torque=I.TELEOP_STALL_FRACTION * tau_max, lo=lo, hi=hi,
                             stiffness=I.REAL_DRIVE_STIFFNESS)       # 실측 유압 모델 (지연·1차 지연·데드존·방향별 이득)
-    soil = None
-    if site is not None:                                # 버킷–흙: core 가 깎고·힘을 내고, 여기서 버킷 링크에 건다
-        from excavator_core import kinematics as K
-        from soil_height_scene import BucketLoadVisual, BucketWrench
-        soil = SH.BucketSoil(site, SH.SoilParams.from_name(args.material))
-        wrench = BucketWrench(robot)
-        load_vis = BucketLoadVisual(stage, soil.b)
+    if soil is not None:
         geom0 = K.geom_real()
         soil_hud = dict(max_force_n=0., max_depth_m=0., max_load_kg=0., max_tau_frac=np.zeros(4), dumped_m3=0.)
         tau_soil = np.zeros(4)
@@ -514,7 +599,7 @@ def run(args, app, report):
     latched = set()                                     # 모드를 바꿀 때 누르고 있던 키 (놓을 때까지 무시)
     pending = []
     keys = Keys(args.keys, pending, args.headless)
-    panel = None if args.headless else make_panel(pending, args.site)
+    panel = None if args.headless else make_panel(pending, args.site, can_drive)
     from excavator_core.guidance import GuidanceMonitor, png_bytes
     guide, monitor, guide_r = GuidanceMonitor(site), None, None     # 작업 모니터 (목표면 vs 지금 흙·날끝)
     if args.monitor and not args.headless:
@@ -557,6 +642,16 @@ def run(args, app, report):
                 set_pose(Q0)
                 tgt = valves.reset(Q0)
                 drive.reset()
+                if crawler is not None:
+                    crawler.distance[:] = 0.
+                driving = False
+                latched = {k for k in SHARED_KEYS if keys.down(k, t)}
+                if earthwork:
+                    soil.teleport()
+                    previous_base = None
+                    if terrain_tracks is not None:
+                        terrain_tracks.tr.omega.zero_()
+                    tau_soil[:] = 0.
                 if tracks is not None:
                     tracks.set(np.zeros((2, 3)))
                 if free:                                # 리셋은 시작 위치로 — 밀림 기준점·카메라도 같이
@@ -567,7 +662,7 @@ def run(args, app, report):
                 print('\n  ↺ 자세·차체 리셋', flush=True)
             elif c == 'TAB':
                 if not can_drive:
-                    print('\n  이동 모드는 --stance ground · 흙 없음(--site none)에서만', flush=True)
+                    print('\n  이동 모드는 --stance ground 및 --site cut, trench, none에서 사용합니다.', flush=True)
                 else:
                     driving = not driving
                     # 모드를 바꿀 때 밸브의 지연·1 차 지연·스풀·앞섬을 비우고 지금 목표에서 멈춘다 — 안 비우면 이동 모드에서도
@@ -575,8 +670,9 @@ def run(args, app, report):
                     # (W/S/A/D 는 두 모드에서 뜻이 다르다).
                     tgt = valves.reset(tgt)
                     latched = {k for k in SHARED_KEYS if keys.down(k, t)}
-                    print('\n  ⇄ ' + ('이동 모드: W/S 앞뒤 · A/D 선회 · SHIFT 빠르게 (팔 정지)' if driving
-                                      else '작업 모드: 팔 조작'), flush=True)
+                    tip = 'W/S 왼쪽 궤도 · I/K 오른쪽 궤도' if earthwork else 'W/S 앞뒤 · A/D 선회'
+                    print('\n  ⇄ ' + (f'이동 모드  {tip} · SHIFT 빠르게 (팔 정지)' if driving
+                                      else '작업 모드  팔 조작'), flush=True)
             elif c in ('LEFT_BRACKET', 'RIGHT_BRACKET'):
                 speed = step_speed(speed, -1 if c == 'LEFT_BRACKET' else +1)
                 rt['base'] = None                       # 벽시계 기준을 지금 step 에서 다시 잡는다
@@ -584,16 +680,22 @@ def run(args, app, report):
                       + ('' if realtime else ' — 실시간 맞추기가 꺼져 있어 안 먹는다'), flush=True)
             elif c == 'R' and soil is not None:
                 soil.reset()
+                if prints is not None:
+                    prints.clear()
+                tau_soil[:] = 0.
                 inv0 = soil.invariant()
                 soil_scene.update(force=True)
                 print('\n  ↺ 흙 처음대로', flush=True)
             elif c == 'T' and soil is not None and site.box is not None:   # 트럭 교대: 실린 흙을 싣고 가고 빈 적재함
-                v = site.box.swap()
+                v = soil.swap_truck() if earthwork else site.box.swap()
                 print(f'\n  🚚 트럭 교대 — {v * 1e3:.1f} L 실어 보냄 (누적 {site.box.trucks} 대 · '
                       f'{site.box.shipped_m3 * 1e3:.1f} L)' if v > 0 else '\n  덤프 상자가 비어 있다 — 트럭 교대 안 함',
                       flush=True)
             elif c in MATERIAL_KEYS and soil is not None:
                 soil.set_params(SH.SoilParams.from_name(MATERIAL_KEYS[c]))
+                if detailed:
+                    soil_scene.detail.material = soil.p.name
+                    soil_scene.update(force=True)
                 print(f'\n  흙 재료 → {MATERIAL_KO[soil.p.name]} (자립고 {soil.p.stand_height:.2f} m, 안식각 '
                       f'{soil.p.repose_deg:.0f}°)', flush=True)
             elif c == 'P':
@@ -615,18 +717,27 @@ def run(args, app, report):
         def held(k):
             return keys.down(k, t) and k not in latched
         lever = np.zeros(4)
-        fwd = turn = 0.
+        fwd = turn = left = right = 0.
         fast = False
-        if driving:                                     # 이동 모드: 팔은 그 자리 유지, 궤도만
-            fwd = float(held('W') - held('S'))
-            turn = float(held('A') - held('D'))
+        if driving and not keys.down('SPACE', t):
+            if earthwork:
+                left, right = track_keys(held)
+            else:
+                fwd = float(held('W') - held('S'))
+                turn = float(held('A') - held('D'))
             fast = keys.down('LEFT_SHIFT', t) or keys.down('RIGHT_SHIFT', t)
-        elif not keys.down('SPACE', t):
+        elif not driving and not keys.down('SPACE', t):
             lever = np.array([held('Q') - held('E'), held('W') - held('S'), held('D') - held('A'),
                               (held('U') - held('O')) if swing else 0], float)
         tgt = valves.step(lever, q_now, tau_soil if soil is not None else None)
         anchor = False
-        if tracks is not None:                          # 키를 놓거나 모드를 바꿔도 램프로 선다
+        if terrain_tracks is not None:
+            was_moving = drive.moving
+            drive.step_tracks(left, right, fast, 1 / I.PHYSICS_HZ)
+            if crawler is not None:
+                crawler.advance(drive.v, 1 / I.PHYSICS_HZ)
+            anchor = was_moving and not drive.moving
+        elif tracks is not None:                         # 키를 놓거나 모드를 바꿔도 램프로 선다
             was_moving = drive.moving
             drive.step(fwd, turn, fast, 1 / I.PHYSICS_HZ)
             if drive.moving:
@@ -642,10 +753,24 @@ def run(args, app, report):
             g = soil_geom()
             v_cmd = cmd_tip_velocity(q_now, g)
             Rb, pb = links['bucket']
+            support = None
+            if terrain_tracks is not None:
+                support = terrain_input(links, drive.v)
             contact = soil.step(Rb, pb, v_cmd, 1 / I.PHYSICS_HZ)
-            soil.relax()
-            f_tot, _ = wrench.apply(pb, contact.wrenches())
-            tau_soil = SH.joint_torques(q_now, g, contact.wrenches())
+            if prints is not None and drive.moving:
+                pos, rot = terrain_tracks.host[:2]
+                prints.stamp(pos[0], rot[0], drive.v, crawler.distance, terrain_tracks.host[7], 1 / I.PHYSICS_HZ)
+            if not earthwork:
+                soil.relax()
+            # No lever-arm products for zero loads while running empty.
+            loads = [(point, force) for point, force in contact.wrenches() if np.any(force)]
+            wrench.apply(pb, loads, support)
+            if loads:
+                tau_soil = SH.joint_torques(q_now, g, loads)
+            else:
+                tau_soil.fill(0.)
+            if support is not None:
+                tau_soil[3] += np.dot(terrain_tracks.host[1][0, :, 2], support[5])
             soil_hud['max_force_n'] = max(soil_hud['max_force_n'], float(np.linalg.norm(contact.cut_force)))
             soil_hud['max_depth_m'] = max(soil_hud['max_depth_m'], contact.depth_m)
             soil_hud['max_load_kg'] = max(soil_hud['max_load_kg'], soil.load_mass)
@@ -665,14 +790,23 @@ def run(args, app, report):
             rt['skipped'] = 0 if render else rt['skipped'] + 1
             rt['renders'] += render
         if render:                                      # 실린더 그림·흙 메시는 그리는 step 에만 (USD 쓰기 줄이기)
-            cylinders.update(links)
+            # Publish one change set per frame. Keep camera queries outside
+            # the block so they see a fully updated USD stage.
+            with visual_changes():
+                cylinders.update(links)
+                if crawler is not None:
+                    crawler.update()
+                if soil_scene is not None:
+                    soil_scene.update()
+                    load_vis.update(*links['bucket'], soil.load)
+                    if soil_detail is not None:
+                        soil_detail.update()
+                    if prints is not None:
+                        prints.draw()
             if follow is not None and (driving or drive.moving):
                 pb_now = base_pose()[0]
                 follow.shift(pb_now - cam_ref)
                 cam_ref = pb_now
-            if soil_scene is not None:
-                soil_scene.update()
-                load_vis.update(*links['bucket'], soil.load)
         world.step(render=render)
         step += 1
         if anchor:
@@ -681,9 +815,12 @@ def run(args, app, report):
         hud['max_effort_frac'] = np.maximum(hud['max_effort_frac'], eff / tau_max)
         if step % I.ACTION_REPEAT == 0:                 # 10 Hz 지표
             st, slide = None, 0.
+            p, R = base_pose()
             if free:
-                p, R = base_pose()
-                st = track_state(p, R, corners, 0.0, p0[2], I.REAL_TRACK_LIFT_EPS_M, I.REAL_TRACK_SHOE_WIDTH_M)
+                surface, width = 0., I.REAL_TRACK_SHOE_WIDTH_M
+                if terrain_tracks is not None:
+                    surface, width = shoe_support(guide, p, R, corners), 0.
+                st = track_state(p, R, corners, surface, p0[2], I.REAL_TRACK_LIFT_EPS_M, width)
                 if drive.moving:                        # 주행 중엔 '밀림' 기준점을 차체와 같이 옮긴다 (선 뒤부터 다시 잰다)
                     hud['max_travel_tilt_deg'] = max(hud['max_travel_tilt_deg'], st.tilt_deg)
                     p0 = np.array([p[0], p[1], p0[2]])
@@ -694,7 +831,8 @@ def run(args, app, report):
                 msg = lifts.update(st, t)
                 if msg:
                     print('\n  ' + msg, flush=True)
-            guide_r = guide.read(*base_pose(), links)    # 작업 모니터: 날끝 ↔ 목표면(없으면 흙)
+            # Read the tip and the moving base at the same physics time.
+            guide_r = guide.read(p, R, read_links())
             save_monitor = bool(args.out) and step % int(2 * I.PHYSICS_HZ) == 0
             draw = save_monitor or (monitor is not None and step % (2 * I.ACTION_REPEAT) == 0)   # 그림 5 Hz · 글 10 Hz
             if monitor is not None or save_monitor:
@@ -734,7 +872,9 @@ def run(args, app, report):
             if args.out:
                 trace.append(dict(t=t, q=q_now.tolist(), tgt=tgt.tolist(), lever=lever.tolist(), u=valves.u.tolist(),
                                   driving=driving, track_v=drive.v.tolist(),
-                                  **({} if not free else dict(base_xy=p[:2].tolist(), yaw_deg=yaw_deg)),
+                                  **({} if not free else dict(base_xy=p[:2].tolist(), base_z=float(p[2]), yaw_deg=yaw_deg)),
+                                  **({} if terrain_tracks is None else dict(track_normal_n=terrain_tracks.host[7].tolist())),
+                                  **({} if not earthwork else dict(airborne_m3=soil.airborne)),
                                   effort_frac=(eff / tau_max).tolist(), **soil_rec,
                                   guide_tip=np.round(guide_r.tip, 4).tolist(), guide_to_ref_m=guide_r.to_ref,
                                   guide_state=guide_r.state(),
@@ -743,13 +883,18 @@ def run(args, app, report):
                                                                 slide_m=slide))))
             if panel:
                 drive_txt = ''
-                if tracks is not None:
+                if can_drive:
                     v_body, w_body = drive.body_twist()
                     drive_txt = (f"\n\n{'▶ 이동 모드 (TAB = 작업)' if driving else '작업 모드 (TAB = 이동)'}\n"
                                  f"궤도 좌/우 {drive.v[0] * 100:+.0f} / {drive.v[1] * 100:+.0f} cm/s  "
                                  f"(명령 {v_body * 100:+.0f} cm/s · {np.degrees(w_body):+.0f}°/s)\n"
                                  f"위치 ({p[0]:+.2f}, {p[1]:+.2f}) m · 하부 방향 {yaw_deg:+.0f}° · 시작점에서 "
                                  f"{hud['travel_m']:.2f} m")
+                    if terrain_tracks is not None:
+                        nl, nr = terrain_tracks.host[7]
+                        drive_txt += f"\n궤도 접지 하중  왼쪽 {nl:.0f} N · 오른쪽 {nr:.0f} N"
+                        if R[2, 2] < 0.:
+                            drive_txt += "\n차체 전도 · B로 복귀"
                 panel[0](f"관절 (deg)  {np.array2string(np.degrees(q_now[:3]), precision=1)}\n"
                          f"밸브 u  {np.array2string(valves.u, precision=2)}  (선회 {'사용' if swing else '잠금'})\n"
                          f"토크/한계  {np.array2string(eff / tau_max, precision=2)}\n"
@@ -794,6 +939,9 @@ def run(args, app, report):
                       soil_ledger_drift_m3=soil.invariant() - inv0,
                       soil_max_force_n=soil_hud['max_force_n'], soil_max_depth_m=soil_hud['max_depth_m'],
                       soil_max_load_kg=soil_hud['max_load_kg'], soil_max_tau_frac=soil_hud['max_tau_frac'].tolist())
+        if earthwork:
+            report.update(soil_model="soil_grid", soil_airborne_m3=soil.airborne, soil_settling_m3=soil.settling,
+                          max_imprint=float(site.field.imprint.max()))
         if args.heightmap:
             report['heightmap'] = str(args.heightmap.resolve())
     if args.out:

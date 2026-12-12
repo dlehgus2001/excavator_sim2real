@@ -151,7 +151,7 @@ def base_state(base_xyz, R, wheel_centers, support_z: float, ref_z: float | None
 TRACK_CORNERS = ("앞왼", "앞오", "뒤왼", "뒤오")
 
 
-def track_state(base_xyz, R, corners_local, support_z: float = 0.0, ref_z: float | None = None,
+def track_state(base_xyz, R, corners_local, support_z: float | np.ndarray = 0.0, ref_z: float | None = None,
                 eps: float = 0.003, shoe_width: float = 0.0) -> BaseState:
     """궤도로 선 차체(실기 모형): 궤도 바닥 네 모서리(base 좌표 [4,3], 앞왼·앞오·뒤왼·뒤오) → BaseState.
     간격 = 모서리의 world 높이 − 지지면 (슈 폭만큼 옆으로 기울면 낮은 쪽 가장자리)."""
@@ -159,7 +159,7 @@ def track_state(base_xyz, R, corners_local, support_z: float = 0.0, ref_z: float
     R = np.asarray(R, float).reshape(3, 3)
     c = np.asarray(corners_local, float).reshape(4, 3)
     z = p[2] + c @ R[2, :] - 0.5 * shoe_width * abs(R[2, 1])
-    clr = z - float(support_z)
+    clr = z - np.broadcast_to(np.asarray(support_z, float), (4,))  # 평지 또는 모서리마다 다른 지형 높이
     roll, pitch, tilt = roll_pitch_deg(R)
     up = clr > eps
     lifted = tuple(n for n, u in zip(TRACK_CORNERS, up) if u)
