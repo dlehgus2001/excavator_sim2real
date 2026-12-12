@@ -1088,7 +1088,9 @@ REAL_SOIL_CONTACT_TOL_M: float = 0.005              # [SIM] 버킷 아랫면 −
 REAL_SOIL_CONTACT_BAND_M: float = 0.010             # [SIM] 틈이 tol 에서 tol + 이 값까지 늘면 저항이 0 으로 준다 (켜고 끄기 대신)
 REAL_SOIL_LATERAL_MIN: float = 0.2                  # [SIM] 옆판 저항은 날끝 명령 속도의 옆 성분이 이 비율 넘을 때만 (선회 명령)
 REAL_SOIL_PASSIVE_V_M_S: float = 0.02               # [SIM] 레버가 안 미는데 접촉한 버킷이 이 속도 넘게 내려가면 실측 속도로 받친다
-REAL_SOIL_MOUTH_IN_COS: float = 0.1                 # [SIM] 입 방향 · 움직임 방향 > 이 값이면 깎인 흙이 버킷에 든다, 아니면 앞으로 밀린다
+# 담기(12-10, 사용자 "버킷을 고체로 — 윗부분(입)으로만 흙이 들어오게"): 버킷 = 입만 열린 고체. 깎인 흙 중 입 넓이 × 잠긴
+# 입 비율 × 입 법선 방향 실측 속도 × dt 만 담고 나머지는 밀린다 (soil_height._mouth_intake). 예전 REAL_SOIL_MOUTH_IN_COS 0.1
+# (입 방향 · 움직임 > 0.1 이면 옆모습 전체가 깎은 흙을 다 담음)은 묻힌 버킷을 거의 옆으로 쓸어도 가득 채워 지웠다.
 REAL_SOIL_HOLD_DEG = (50.0, 140.0)                  # [SIM] 입 법선이 위에서 이 각 이하면 가득 담고, 이 각에서 다 쏟는다(사이는 직선)
 REAL_SOIL_SPILL_RATE: float = 3.0                   # [SIM] 담을 수 있는 양을 넘으면 초당 버킷 용량 × 이 비율로 쏟는다
 # 고봉·흘림(11-25 사용자 "실제로는 흙이 버킷 위로도 쌓이고, 옮기다 떨어뜨리기도 한다"): 버킷은 평적 용량(옆모습 × 안쪽 폭)

@@ -777,6 +777,39 @@ class BucketSoil:
         zlo[none], zhi[none] = np.nan, np.nan
         return zlo, zhi
 
+    def _mouth_intake(self, R, p, dt: float, h_ref: float) -> float:
+        """이번 step 입으로 들 수 있는 흙 부피 (m³). 입(두 입 가장자리 lip 사이 직사각형)을 입 선 위 5 점(각 1/5 길이)으로 나눠
+        점마다 [잠겼나 × 날끝이 앞서는 비율 × 입 법선 방향 속도⁺] × 조각 넓이 × dt 를 더한다 (12-10 — 입 가운데 한 점 속도로
+        재면 버킷 말기에서 날끝 쪽(빠른 쪽)이 담는 몫을 30 % 남짓 덜 셌다).
+          잠김 = 점이 둘레 흙 높이 h_ref(절삭 깊이 기준면 — 버킷 앞·뒤 고리, 깎이지 않은 흙) 아래. 버킷 발자국 안은 이미
+                 아랫면까지 깎여 있어 그 자리 높이론 못 잰다.
+          속도 = 지난 step 과 이번 자세의 같은 버킷 점 차분 (레버 의도가 아니라 실제로 움직인 만큼). 단 **핀(버킷 링크 원점)이
+                 아래로 가는 몫은 뺀다** — 붐·암으로 찍어 누르기로는 안 담긴다 (12-10 사용자 선택 B "꾹 누르면 흙이 들어온다":
+                 날끝을 40° 숙여 누르는 관입으로 학습 정책이 흙의 45 % 를 담았다). 버킷 말기(핀 둘레 회전)는 그대로 — 말기
+                 처음에 날끝이 아래·안쪽으로 깎아 드는 것은 담긴다.
+          날끝 앞섬 = 그 점 속도 중 날끝 방향(−blade_dir) 성분 비율 — 흙은 날이 바닥판 방향으로 나아가며 깎은 조각이 바닥판을
+                 타고 든다."""
+        b = self.b
+        if self._prev_pose is None or dt <= 0 or not np.isfinite(h_ref):
+            return 0.0
+        lip = np.asarray(b.lip, float)
+        ts = np.linspace(0.0, 1.0, 5)[:, None]
+        xz = (1 - ts) * lip[0] + ts * lip[1]
+        loc = np.stack([xz[:, 0], np.zeros(len(xz)), xz[:, 1]], 1)
+        pts = loc @ R.T + p
+        imm = pts[:, 2] < h_ref
+        if not imm.any():
+            return 0.0
+        Rp, pp = self._prev_pose
+        v_pin = (p - pp) / dt
+        v = (pts - (loc @ Rp.T + pp)) / dt - v_pin + np.array([v_pin[0], v_pin[1], max(float(v_pin[2]), 0.0)])
+        n = b.mouth_normal[0] * R[:, 0] + b.mouth_normal[1] * R[:, 2]
+        edge = -(b.blade_dir[0] * R[:, 0] + b.blade_dir[1] * R[:, 2])
+        sp = np.linalg.norm(v, axis=1)
+        lead = np.where(sp > 1e-9, np.maximum(v @ edge, 0.0) / np.maximum(sp, 1e-9), 0.0)
+        flux = np.maximum(v @ n, 0.0) * lead * imm
+        return float(b.mouth_len / len(loc) * b.inner_width * flux.sum() * dt)
+
     def step(self, R, p, v_cmd, dt: float) -> SoilContact:
         R, p, v = np.asarray(R, float), np.asarray(p, float), np.asarray(v_cmd, float)
         f, b = self.f, self.b
@@ -842,6 +875,7 @@ class BucketSoil:
             Rp, pp = self._prev_pose
             v_pt = ((R @ loc + p) - (Rp @ loc + pp)) / dt
         self.v_point = v_pt
+        intake = self._mouth_intake(R, p, dt, h_ref)       # 이번 step 입으로 들 수 있는 부피
         # ── 접촉: 버킷 아랫면과 그 밑 흙(깎기 전)의 틈. 틈이 있으면 주변 흙이 깊어도 힘이 없다 (Astra 검토 2: 빈 구덩이
         #    위 3 cm 에서 위로 72 N 이 걸렸다) ──
         clearance = float(np.min(zlo[inside] - h[inside])) if inside.any() else np.inf
@@ -939,9 +973,10 @@ class BucketSoil:
                 self.totals["cut_bank_m3"] += v_bank
                 self.totals["swell_m3"] += v_bank * (self.p.swell - 1.0)
                 vol = v_loose + v_bank * self.p.swell
-                mouth_n = b.mouth_normal[0] * R[:, 0] + b.mouth_normal[1] * R[:, 2]
-                into = speed > 1e-4 and float(np.dot(mouth_n, u)) > I.REAL_SOIL_MOUTH_IN_COS
-                take = min(vol, max(0.0, self.heaped_capacity - self.load)) if into else 0.0   # 고봉까지 (넘친 건 _spill)
+                # 버킷 = 입만 열린 고체 (사용자 12-10): 깎인 흙 중 입을 지나 들어온 몫만 담고(_mouth_intake), 몸체(바닥·등·옆판)가
+                # 지나간 흙은 밀린다. 예전엔 입이 움직임 쪽을 조금만 봐도(cos > 0.1) 옆모습 전체가 깎은 흙을 다 담아, 묻힌 버킷을
+                # 옆으로 쓸면 순식간에 가득 찼다 — 학습 정책이 이 허점을 썼다.
+                take = min(vol, intake, max(0.0, self.heaped_capacity - self.load))   # 고봉까지 (넘친 건 _spill)
                 self.load += take
                 push = vol - take
                 res.taken_m3, res.pushed_m3 = take, push

@@ -1,0 +1,772 @@
+"""
+task.py — 1차 연구 MDP (명세서 2~4 장): 상·하위 관측, 공통 보상, 종료, 1 사이클(하위 굴착 → 규칙/IK 배토) 상태 기계.
+
+`Phase1Env` 하나가 두 가지로 돈다:
+  mode "low"  (Step 1·3 하위 학습) — 모든 env 가 하위 굴착만. 1 스쿱이 끝나면(정상 이탈·타임아웃·전복) 바로 새 지형으로 리셋.
+  mode "hrl"  (Step 2·3 상위 학습, 평가) — 사이클 = [상위 θ_goal 1 회] → 하위 20 Hz → 정상 이탈/타임아웃 → 배토(규칙) →
+              사이클 끝(상위 보상). env 마다 따로(비동기) 진행한다. 상위 결정이 필요한 env 는 `need_high` 로 알린다.
+
+제어 1 step (0.05 s) = 물리 decimation 회(기본 5 × 0.01 s): 매 물리 step 마다 흙(깎기·저항) → 유압 밸브(흙 토크로
+압력-유량 정지) → 몸체. 제어 step 끝에 안식각 완화, 관측·보상·종료.
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+
+import torch
+import torch.nn.functional as F
+
+from excavator_core import interface as I
+from .config import Phase1Cfg
+from .geometry import BOOM, BUCKET, CAB, STICK, RealArm, roll_pitch, wrap
+from .machine import MachineBackend, make_backend
+from .terrain import Terrain
+from .valves import ValveBank
+
+LOW, DUMP = 0, 1
+D_LIFT, D_SWING, D_REACH, D_OPEN, D_CLOSE, D_DONE = range(6)
+
+
+@dataclass
+class StepOut:
+    low_reward: torch.Tensor       # [N]
+    low_done: torch.Tensor         # [N] bool — 하위 에피소드 끝 (low 모드: 리셋됨)
+    low_timeout: torch.Tensor      # [N] bool — 그 중 시간 초과 (bootstrap)
+    low_exit: torch.Tensor         # [N] bool — 정상 이탈
+    low_active: torch.Tensor       # [N] bool — 이 step 에 하위 정책이 조종했다 (hrl 모드에서 배토 중이면 False)
+    cycle_done: torch.Tensor       # [N] bool — 사이클 끝 (상위 전이 하나 완성, hrl)
+    high_reward: torch.Tensor      # [N]
+    high_done: torch.Tensor        # [N] bool — 상위 에피소드 끝 (리셋됨)
+    high_timeout: torch.Tensor     # [N] bool
+    delta_E: torch.Tensor          # [N] 이번 사이클 E 감소
+    final_low_obs: dict | None     # 리셋 직전 하위 관측 (bootstrap 용, low_done 인 env 만 의미)
+    final_high_obs: dict | None
+    info: dict
+
+
+class Phase1Env:
+    def __init__(self, cfg: Phase1Cfg, backend: MachineBackend | None = None, app=None):
+        self.cfg = cfg
+        s = cfg.sim
+        self.N, self.device = s.num_envs, torch.device(s.device)
+        self.dt, self.dec = s.physics_dt, s.decimation
+        self.ctrl_dt = s.control_dt
+        self.arm = RealArm(self.device)
+        self.terrain = Terrain(self.N, cfg.terrain, cfg.error, self.arm, self.device, seed=s.seed)
+        self.valves = ValveBank(self.N, self.dt, self.device, randomize=True, seed=s.seed + 1)
+        self.machine = backend if backend is not None else make_backend(cfg, self.arm, app)
+        self.gen = torch.Generator(device="cpu").manual_seed(s.seed + 2)
+        N, dev = self.N, self.device
+        z = lambda *shape, dtype=torch.float32: torch.zeros(*shape, device=dev, dtype=dtype)  # noqa: E731
+        self.mode = "low"
+        self.phase = z(N, dtype=torch.long)
+        self.goal = z(N)
+        self.hist = z(N, 4 * cfg.low_task.action_history)
+        self.prev_action = z(N, 4)
+        self.scoop_steps = z(N, dtype=torch.long)
+        self.entered = z(N, dtype=torch.bool)
+        self.entry_gerr = torch.full((N,), float("nan"), device=self.device)   # 이 스쿱 흙 진입 순간 |Δθ_goal| (진입 전 NaN)
+        self.E = z(N)
+        self.E_prev = z(N)
+        self.cycle_E0 = z(N)
+        self.cycle_t = z(N)
+        self.scoop_idx = z(N, dtype=torch.long)
+        self.stall = z(N, dtype=torch.long)
+        self.need_high = torch.ones(N, dtype=torch.bool, device=dev)
+        self.dphase = z(N, dtype=torch.long)
+        self.dtimer = z(N)
+        self.dump_goal = z(N, 4)
+        self.ep_time = z(N)
+        self.dumped_ep = z(N)
+        self.removed_ep = z(N)
+        self.base_p0 = z(N, 3)
+        self.fail_reason = z(N, dtype=torch.long)
+        self.terrain_source = self._default_source       # (ids) → 지형을 놓는다 (trainer 가 replay 혼합으로 바꾼다)
+        self.goal_source = None                           # low 모드 θ_goal (None = 남은 흙 방향 샘플)
+        self.entry_weight = 1.0                           # 진입 방위 벌점 배율 (Trainer 커리큘럼이 0 → 1 로, 검증은 1)
+        self.start_cab_source = None                      # (ids) → 시작 선회각 (None = 랜덤)
+        self.tip_force = z(N, 3)
+        self._last_wrench = (z(N, 3), z(N, 3), z(N, 3))
+        self._tau = z(N, 4)
+        self.q_prev = z(N, 4)                             # 직전 제어 step 관절각 (ω_t)
+        self.clearance = torch.full((N,), float("inf"), device=dev)   # 버킷–밑 땅 거리 (배토 중 갱신)
+        self.clearance_ahead = self.clearance.clone()
+        self._n_ctrl = 0
+        self._tick = 0                                     # 누적 물리 tick (흙 갱신 예약 — soil_every)
+        self.dump_fail = z(N, dtype=torch.bool)            # 이번 사이클 배토 실패 (도착 못 함·덜 쏟음)
+        self.cycle_ship0 = z(N)                            # 사이클 시작 때 실어 보낸 흙 (작업별 보상 비교용)
+        self._dump_new = z(N, dtype=torch.bool)            # 이번 step 에 배토로 들어온 env
+        self._dpose = z(N, 5)                              # 배토 자세 캐시 (boom, stick, bucket, az, α)
+        self._dpose_ok = z(N, dtype=torch.bool)
+        self._dpose_step = -1
+        self.reset_all()
+
+    # ─────────────────────────── 리셋 ───────────────────────────
+    def _default_source(self, ids):
+        self.terrain.generate_cut(ids)
+
+    def _rand(self, *shape, lo=0.0, hi=1.0):
+        return (lo + (hi - lo) * torch.rand(*shape, generator=self.gen)).to(self.device)
+
+    def ready_pose(self, ids, cab: torch.Tensor, jitter: bool = True) -> torch.Tensor:
+        """배토 직후처럼 팔을 든 시작 자세 (버킷 피벗 r 0.40 · z 0.25 · 피치 1.3 ± 지터)."""
+        m = len(ids)
+        j = 1.0 if jitter else 0.0
+        r = 0.40 + j * self._rand(m, lo=-0.06, hi=0.06)
+        zz = 0.25 + j * self._rand(m, lo=-0.04, hi=0.04)
+        pitch = 1.3 + j * self._rand(m, lo=-0.25, hi=0.25)
+        q3 = self.arm.ik_pivot(r, zz, pitch)
+        return torch.cat([q3, cab[:, None]], -1)
+
+    def soil_sectors(self, ids):
+        """후보 방위 θ_k (±goal_max_deg, 1° 간격, 하부 차체 좌표) [K] 와 각 θ_k ± goal_soil_half_deg 부채꼴
+        (선회축 low_r_min_m ~ low_r_max_m) 안 남은 흙 부피 L [m, K]."""
+        t, lt = self.terrain, self.cfg.low_task
+        gm, step = math.radians(lt.goal_max_deg), math.radians(1.0)
+        K = int(round(2 * gm / step)) + 1
+        hw = int(round(lt.goal_soil_half_deg))
+        soil = (torch.relu(t.h[ids] - t.design[ids]) * ~t.blocked[ids]) * t.area * 1e3      # 칸별 L
+        ax, yaw = self.swing_axis_xy()[ids], self.base_yaw()[ids]
+        dx, dy = t.X[None] - ax[:, 0, None, None], t.Y[None] - ax[:, 1, None, None]
+        r = torch.hypot(dx, dy)
+        az = wrap(torch.atan2(dy, dx) - yaw[:, None, None])
+        lo = -gm - hw * step - step / 2
+        nb = K + 2 * hw
+        b = torch.floor((az - lo) / step).long()
+        ok = (r >= self.cfg.terrain.low_r_min_m) & (r <= self.cfg.terrain.low_r_max_m) & (b >= 0) & (b < nb)
+        hist = torch.zeros(len(ids), nb, device=soil.device).scatter_add_(
+            1, b.clamp(0, nb - 1).flatten(1), (soil * ok).flatten(1))
+        cs = torch.cat([torch.zeros(len(ids), 1, device=soil.device), hist.cumsum(1)], 1)
+        k = torch.arange(K, device=soil.device)
+        return -gm + k.float() * step, cs[:, k + 2 * hw + 1] - cs[:, k]
+
+    def soil_goal(self, ids, u: torch.Tensor):
+        """흙 있는 방위(soil_sectors ≥ goal_soil_min_l) 중 u ∈ [0, 1) 분위의 것 [m] 과 그런 방위가 있었나 [m] bool."""
+        th, L = self.soil_sectors(ids)
+        ok = L >= self.cfg.low_task.goal_soil_min_l
+        n = ok.sum(1)
+        pick = torch.floor(u.to(L.device) * n).long().clamp(max=(n - 1).clamp(min=0))
+        hit = ok & ((ok.long().cumsum(1) - 1) == pick[:, None])
+        return th[hit.float().argmax(1)], n > 0
+
+    def sample_goal(self, ids) -> torch.Tensor:
+        """[SPEC Step 1] 남은 흙 방향 주변 θ_goal: 남은 흙(ΔH⁺·칸 넓이)에 비례해 칸 하나를 뽑아 그 방위 + N(0, σ).
+        low_task.goal_uniform_prob 확률로는 ±goal_max_deg 에서 고르게 (12-10 — 흙 쪽이 아닌 지시도 따르게)."""
+        t = self.terrain
+        w = (torch.relu(t.h[ids] - t.design[ids]) * ~t.blocked[ids]).flatten(1)
+        none = w.sum(1) <= 0
+        w = torch.where(none[:, None], torch.ones_like(w), w)
+        k = torch.multinomial(w.cpu(), 1, generator=self.gen)[:, 0].to(self.device)
+        x, y = t.X.flatten()[k], t.Y.flatten()[k]
+        sig = math.radians(self.cfg.low_task.goal_sigma_deg)
+        th = self.az_in_base(x, y, ids) + sig * torch.randn(len(ids), generator=self.gen).to(self.device)
+        gm = math.radians(self.cfg.low_task.goal_max_deg)
+        p = self.cfg.low_task.goal_uniform_prob
+        if p > 0:
+            uni = torch.rand(len(ids), generator=self.gen).to(self.device) < p
+            th = torch.where(uni, self._rand(len(ids), lo=-gm, hi=gm), th)
+        th = torch.clamp(wrap(th), -gm, gm)
+        if self.cfg.low_task.goal_soil_only:              # 빈 땅 지시는 흙 있는 방위에서 고르게 다시 (12-11)
+            tk, L = self.soil_sectors(ids)
+            k = torch.round((th - tk[0]) / (tk[1] - tk[0])).long().clamp(0, len(tk) - 1)
+            empty = L.gather(1, k[:, None])[:, 0] < self.cfg.low_task.goal_soil_min_l
+            if bool(empty.any()):
+                alt, has = self.soil_goal(ids, torch.rand(len(ids), generator=self.gen))
+                th = torch.where(empty & has, alt, th)
+        return th
+
+    def reset_envs(self, ids: torch.Tensor, new_terrain: bool = True):
+        ids = torch.as_tensor(ids, dtype=torch.long, device=self.device)
+        if len(ids) == 0:
+            return
+        if new_terrain:
+            self.terrain_source(ids)
+        t = self.terrain
+        m = len(ids)
+        lt = self.cfg.low_task
+        gm = math.radians(lt.goal_max_deg)
+        near = torch.rand(m, generator=self.gen).to(self.device) < lt.start_near_dump_prob
+        cab = torch.where(near, t.box_az[ids], self._rand(m, lo=-gm, hi=gm))      # (리셋 때 차체 = 원점·yaw 0)
+        if self.start_cab_source is not None:              # 고정 검증 사례: 사례마다 정해 둔 시작 선회각
+            cab = self.start_cab_source(ids).to(self.device)
+        q0 = self.ready_pose(ids, cab, jitter=self.valves.randomize)
+        self.machine.reset(ids, q0)
+        self.valves.reset(ids, q0)
+        t.reset_bucket(ids)
+        self.phase[ids] = LOW
+        self.hist[ids] = 0.0
+        self.prev_action[ids] = 0.0
+        self.q_prev[ids] = self.machine.q[ids]
+        for w in self._last_wrench:                       # 직전 에피소드 흙 힘이 다음 흙 계산 전 물리에 걸리지 않게
+            w[ids] = 0.0
+        self._tau[ids] = 0.0
+        self.scoop_steps[ids] = 0
+        self.entered[ids] = False
+        self.entry_gerr[ids] = float("nan")
+        self.cycle_t[ids] = 0.0
+        self.scoop_idx[ids] = 0
+        self.stall[ids] = 0
+        self.ep_time[ids] = 0.0
+        self.dumped_ep[ids] = 0.0
+        self.removed_ep[ids] = 0.0
+        self.fail_reason[ids] = 0
+        self.dump_fail[ids] = False
+        self.cycle_ship0[ids] = t.shipped_m3[ids]
+        E = t.error()
+        self.E[ids] = E[ids]
+        self.E_prev[ids] = E[ids]
+        self.cycle_E0[ids] = E[ids]
+        self.base_p0[ids] = self.machine.base_p[ids]
+        if self.mode == "low":
+            self.goal[ids] = self.goal_source(ids) if self.goal_source is not None else self.sample_goal(ids)
+            self.need_high[ids] = False
+        else:
+            self.need_high[ids] = True
+
+    def next_scoop_in_place(self, ids):
+        """low 모드: 지형·자세·버킷을 그대로 두고 새 지시로 다음 스쿱 (빈 버킷 이탈 — hrl 의 배토 건너뛰기와 같은 시작 상태)."""
+        ids = torch.as_tensor(ids, dtype=torch.long, device=self.device)
+        if len(ids) == 0:
+            return
+        self.scoop_steps[ids] = 0
+        self.entered[ids] = False
+        self.entry_gerr[ids] = float("nan")
+        self.cycle_E0[ids] = self.E[ids]
+        self.cycle_t[ids] = 0.0
+        self.goal[ids] = self.goal_source(ids) if self.goal_source is not None else self.sample_goal(ids)
+        self.need_high[ids] = False
+
+    def reset_all(self, mode: str | None = None):
+        if mode is not None:
+            self.mode = mode
+        self.reset_envs(torch.arange(self.N, device=self.device))
+
+    def set_goal(self, ids, theta: torch.Tensor):
+        """상위 정책 행동 θ_goal 을 넣는다 (선회는 잠그지 않는다 — 하위 나침반 상태로만)."""
+        ids = torch.as_tensor(ids, dtype=torch.long, device=self.device)
+        gm = math.radians(self.cfg.low_task.goal_max_deg)
+        self.goal[ids] = torch.clamp(theta, -gm, gm)
+        self.need_high[ids] = False
+        self.cycle_E0[ids] = self.E[ids]
+        self.cycle_t[ids] = 0.0
+        self.cycle_ship0[ids] = self.terrain.shipped_m3[ids]
+        self.phase[ids] = LOW
+        self.scoop_steps[ids] = 0
+        self.entered[ids] = False
+        self.entry_gerr[ids] = float("nan")
+
+    # ─────────────────────────── 차체(하부) 좌표 ───────────────────────────
+    def base_yaw(self) -> torch.Tensor:
+        R = self.machine.base_R
+        return torch.atan2(R[:, 1, 0], R[:, 0, 0])
+
+    def swing_axis_xy(self) -> torch.Tensor:
+        """선회축의 world xy [N,2] (자유 차체가 밀려도 따라간다)."""
+        m = self.machine
+        return (m.base_p + (m.base_R @ self.arm.p_cab))[:, :2]
+
+    def az_in_base(self, x: torch.Tensor, y: torch.Tensor, ids=None) -> torch.Tensor:
+        """world 점 (x, y) [m,…] 의 선회축 기준 방위를 하부 차체 좌표로 (q_swing·θ_goal 과 같은 좌표)."""
+        ax = self.swing_axis_xy() if ids is None else self.swing_axis_xy()[ids]
+        yaw = self.base_yaw() if ids is None else self.base_yaw()[ids]
+        shp = (-1,) + (1,) * (x.dim() - 1)
+        return wrap(torch.atan2(y - ax[:, 1].view(shp), x - ax[:, 0].view(shp)) - yaw.view(shp))
+
+    def box_in_base(self, ids=None):
+        """덤프트럭 중심의 (반경, 하부 좌표 방위) — 실제 차체 자세 기준."""
+        t = self.terrain
+        c = t.box_c if ids is None else t.box_c[ids]
+        ax = self.swing_axis_xy() if ids is None else self.swing_axis_xy()[ids]
+        return (c - ax).norm(dim=-1), self.az_in_base(c[:, 0], c[:, 1], ids)
+
+    # ─────────────────────────── 관측 ───────────────────────────
+    def frames(self):
+        m = self.machine
+        return self.arm.fk(m.q, m.base_p, m.base_R)
+
+    def _tip_heights(self, fr):
+        tip = fr["tip"]
+        xy = tip[:, None, :2]
+        return tip, self.terrain.sample(self.terrain.h, xy)[:, 0], self.terrain.sample(self.terrain.design, xy)[:, 0]
+
+    def low_obs(self) -> dict:
+        """[SPEC 4.2] map 4 × 32 × 32 (상부 정면 12 시 정렬 전방 크롭) + vec + priv.
+        채널: 흙 높이 − 날끝 높이 · 흙 높이 · 목표면 높이 (둘 다 차체 바닥점 기준, 12-11 사용자 — 예전엔 ΔH 한 장) · 버킷이 덮는 칸."""
+        cfg, t, m = self.cfg, self.terrain, self.machine
+        tc = cfg.terrain
+        fr = self.frames()
+        tip, _, _ = self._tip_heights(fr)               # 날끝 높이는 맵 채널 1 에만 (벡터엔 안 넣는다 — 사용자 12-10)
+        n = tc.low_obs_n
+        Rc = fr["R_cab"]
+        c = torch.atan2(Rc[:, 1, 0], Rc[:, 0, 0])                      # 상부 정면의 world 방위 (차체 yaw 포함)
+        s = tc.low_r_max_m - (torch.arange(n, device=self.device) + 0.5) * (tc.low_r_max_m - tc.low_r_min_m) / n
+        lat = tc.low_half_width_m - (torch.arange(n, device=self.device) + 0.5) * (2 * tc.low_half_width_m) / n
+        S, L = torch.meshgrid(s, lat, indexing="ij")                    # 행 = 먼 쪽(위) → 가까운 쪽, 열 = 왼쪽 → 오른쪽
+        cc, sc = torch.cos(c)[:, None, None], torch.sin(c)[:, None, None]
+        ax = fr["cab"][:, :2]                                           # 선회축
+        X = ax[:, 0, None, None] + S * cc - L * sc
+        Y = ax[:, 1, None, None] + S * sc + L * cc
+        xy = torch.stack([X, Y], -1).view(self.N, -1, 2)
+        hc = t.sample(t.h, xy).view(self.N, n, n)
+        hd = t.sample(t.design, xy).view(self.N, n, n)
+        # 채널 3: 버킷(양 끝 폭 포함)이 덮는 칸
+        R, pb = fr["R_bucket"], fr["bucket_pin"]
+        ay = R[:, :, 1]
+        ah = torch.stack([torch.cos(c), torch.sin(c), torch.zeros_like(c)], -1)
+        P = self.arm.bucket_to_world(fr, self.arm.poly)
+        sp = ((P - pb[:, None]) * ah[:, None]).sum(-1)
+        rx, ry = X - pb[:, 0, None, None], Y - pb[:, 1, None, None]
+        sb = rx * ah[:, 0, None, None] + ry * ah[:, 1, None, None]
+        yb = rx * ay[:, 0, None, None] + ry * ay[:, 1, None, None]
+        mask = ((sb >= sp.min(1).values[:, None, None]) & (sb <= sp.max(1).values[:, None, None])
+                & (yb.abs() <= self.arm.width / 2)).float()
+        k = cfg.low_net.map_scale_m
+        zb = m.base_p[:, 2, None, None]                                  # 차체 바닥점 높이 (선회축이 지면과 만나는 점)
+        img = torch.stack([(hc - tip[:, 2, None, None]) / k, (hc - zb) / k, (hd - zb) / k, mask], 1)
+        lo, hi = self.valves.lo, self.valves.hi
+        # 절대 선회각은 low_task.obs_abs_swing 일 때만 (12-10 기본 끔 — 방향은 Δθ_goal 로만. 선회 각속도는 아래 qd 에 남는다)
+        qn = torch.stack(([wrap(m.q[:, CAB]) / math.pi] if self.cfg.low_task.obs_abs_swing else [])
+                         + [2 * (m.q[:, j] - lo[j]) / (hi[j] - lo[j]) - 1 for j in (BOOM, STICK, BUCKET)], -1)
+        # [SPEC 4.2] 실제 각속도 ω_t = (q_t − q_{t−1}) / Δt (제어 주기 0.05 s)
+        omega = (m.q - self.q_prev) / self.ctrl_dt
+        qd = omega[:, [CAB, BOOM, STICK, BUCKET]] / self.valves.v_max[[CAB, BOOM, STICK, BUCKET]]
+        dgoal = wrap(self.goal - m.q[:, CAB])
+        # IMU (사용자 12-09: 연구실 IMU) — 차체 피치·롤 [rad], 선택적 측정 잡음
+        roll, pitch = roll_pitch(m.base_R)
+        sd = math.radians(self.cfg.low_task.imu_noise_deg)
+        if sd > 0:
+            roll = roll + sd * torch.randn_like(roll)
+            pitch = pitch + sd * torch.randn_like(pitch)
+        lt = self.cfg.low_task
+        # vec 14 = Δθ_goal 1 · 관절각 3 (붐·암·버킷, obs_abs_swing 이면 + 선회 = 15) · 각속도 4 · a_{t−1} 4 · IMU 피치·롤 2.
+        # Δθ_goal = wrap(θ_goal − q_swing) ∈ (−π, π]: 부호가 도는 방향(+ = 반시계, 위에서 볼 때), 크기가 남은 각 (짧은 쪽).
+        # 명세서 4.2 의 두 수직 간격(날끝 − 땅, 날끝 − 목표면)은 사용자 결정(12-10)으로 actor·critic 모두에서 뺐다 (맵 채널 1·2 엔 그대로).
+        vec = torch.cat([dgoal[:, None], qn, qd.clamp(-3, 3), self.hist,
+                         torch.stack([pitch, roll], -1) / math.radians(lt.tilt_limit_deg)], -1)
+        # ⚠️ actor 에는 적재량(fill)을 넣지 않는다 — fill 은 정상 이탈 때 한 번만 계산해 보상에만 쓴다.
+        priv = self.critic_priv(fr)
+        return {"map": torch.nan_to_num(img), "vec": torch.nan_to_num(vec), "priv": torch.nan_to_num(priv)}
+
+    def critic_priv(self, fr) -> torch.Tensor:
+        """[SPEC 5.1.4 · 사용자 12-09] 비대칭 Critic 전용 정답 [N,11]:
+        토양 물성 정답 5 (밀도·점착력·마찰각·안식각·부피팽창) · 실시간 3 축 흙 반력 3 (버킷에 걸린 힘, 상부(cab) 좌표 x 앞·y 옆·z 위,
+        ÷ 50 N) · 실시간 버킷 적재량 1 (÷ 평적 용량) · 차체 밀림 속도 2 (하부 좌표 x·y, ÷ 0.05 m/s)."""
+        t, m = self.terrain, self.machine
+        Fw = (t.last or {}).get("force", torch.zeros(self.N, 3, device=self.device))
+        F_cab = (fr["R_cab"].transpose(1, 2) @ Fw.unsqueeze(-1)).squeeze(-1) / 50.0
+        v_base = (m.base_R.transpose(1, 2) @ m.base_v.unsqueeze(-1)).squeeze(-1)[:, :2] / 0.05
+        return torch.cat([t.soil.privileged(), F_cab, (t.load / t.cap_struck)[:, None], v_base], -1)
+
+    def high_obs(self) -> dict:
+        """[SPEC 4.1] 전체 높이맵 2 × 64 × 64 = 흙 높이 · 목표면 높이 (차체 바닥점 기준, 하부 차체 고정 좌표, 클리핑 없음;
+        12-11 사용자 — 예전엔 ΔH 한 장. 트럭 자리는 목표면 = 흙 높이라 차이 0) + [q_swing, θ_dump]."""
+        t = self.terrain
+        f = t.cfg.grid_n // self.cfg.terrain.high_obs_n
+        design = torch.where(t.blocked, t.h, t.design)
+        # 하부 차체 고정 좌표 격자 (원본 해상도) → world 로 옮겨 표본 → 평균 풀링. 차체가 원점·yaw 0 이면 원본 격자와 같다.
+        yaw = self.base_yaw()
+        cy, sy = torch.cos(yaw)[:, None, None], torch.sin(yaw)[:, None, None]
+        o = self.machine.base_p[:, :2]
+        Xw = o[:, 0, None, None] + t.X[None] * cy - t.Y[None] * sy
+        Yw = o[:, 1, None, None] + t.X[None] * sy + t.Y[None] * cy
+        pts = torch.stack([Xw, Yw], -1).view(self.N, -1, 2)
+        zb = self.machine.base_p[:, 2, None, None]
+        hb = t.sample(t.h, pts).view(self.N, t.n, t.n) - zb
+        db = t.sample(design, pts).view(self.N, t.n, t.n) - zb
+        img = F.avg_pool2d(torch.stack([hb, db], 1), f) / self.cfg.high_net.map_scale_m
+        _, az_box = self.box_in_base()
+        vec = torch.stack([wrap(self.machine.q[:, CAB]) / math.pi, az_box / math.pi], -1)
+        # 상위 Critic 정답 = 토양 물성 5 개만 (사용자 12-10). 반력·적재량·밀림 속도는 스쿱 중에만 뜻이 있고, 상위가 결정하는
+        # 순간(배토 뒤 버킷이 공중·빈 채·차체 정지)엔 늘 ≈ 0 이라 정보가 없다 — 하위 Critic 에만 넣는다.
+        priv = self.terrain.soil.privileged()
+        return {"map": torch.nan_to_num(img), "vec": torch.nan_to_num(vec), "priv": torch.nan_to_num(priv)}
+
+    def obs_dims(self) -> dict:
+        lo, hi = self.low_obs(), self.high_obs()
+        return {"low": {k: tuple(v.shape[1:]) for k, v in lo.items()},
+                "high": {k: tuple(v.shape[1:]) for k, v in hi.items()}}
+
+    # ─────────────────────────── 규칙/IK 배토 ───────────────────────────
+    def _dump_pose(self, ids):
+        """덤프트럭 중앙에 쏟는 자세 (IK, 선회 제외) [m,3] 와 그때 버킷 절대 피치 (실을 때·쏟을 때).
+
+        쏟을 때(open_pitch) 입술 가운데가 상자 중심(반경 R_dump) 위에 오게 피벗 반경을 정하고, 피벗 높이는 실을 때 → 쏟을 때
+        피치를 훑는 동안 버킷 최저점이 상자 벽 위끝(앞 벽 + front_extra_h) + clearance_m 위가 되게 정한다."""
+        d, t, arm = self.cfg.dump, self.terrain, self.arm
+
+        m_ = self.machine
+        Rb, pb = m_.base_R[ids], m_.base_p[ids]
+        # 트럭 중심(벽 위끝 높이)을 하부 차체 좌표로 → 팔 방위 az·수평 거리 r_c·높이 z_w (하부 좌표의 '위' 기준)
+        c3 = torch.cat([t.box_c[ids], torch.full((len(ids), 1), float(t.box_wall_top), device=self.device)], -1)
+        cb = (Rb.transpose(1, 2) @ (c3 - pb).unsqueeze(-1)).squeeze(-1) - self.arm.p_cab
+        az_box = torch.atan2(cb[:, 1], cb[:, 0])
+        r_c = cb[:, :2].norm(dim=-1)
+        # 이 방위의 팔이 world 에서 위로 기운 각 α: world 피치 φ_w = 하부 좌표 피치 φ_b − α → φ_b = φ_w + α
+        dirw = (Rb @ torch.stack([torch.cos(az_box), torch.sin(az_box), torch.zeros_like(az_box)], -1).unsqueeze(-1))
+        alpha = torch.asin(dirw[:, 2, 0].clamp(-1, 1))
+        lip = arm.lip.mean(0)
+        po = d.open_pitch_rad + alpha                                  # [m]
+        dr_lip = lip[0] * torch.cos(po) + lip[1] * torch.sin(po)
+        sweep = torch.linspace(0.0, 1.0, 24, device=self.device)
+        ps = (d.open_pitch_rad + (d.carry_pitch_rad - d.open_pitch_rad) * sweep)[None] + alpha[:, None]   # [m,24] 펴는 도중
+        dz = (-arm.poly[None, None, :, 0] * torch.sin(ps)[..., None] + arm.poly[None, None, :, 1] * torch.cos(ps)[..., None])
+        low = dz.flatten(1).min(1).values                              # 펴는 동안 버킷 최저점 (피벗 기준)
+        r = r_c - dr_lip
+        z = cb[:, 2] + d.clearance_m - low
+        # 하부 좌표 팔 평면 근사 → world FK 로 고쳐 간다 (차체 기울기에서 입술 중심·최저점 높이를 world 로 맞춘다)
+        piv = torch.stack([r * torch.cos(az_box), r * torch.sin(az_box), z], -1)       # 버킷 핀 (선회축 기준 하부 좌표)
+        fs = torch.linspace(0.0, 1.0, 9, device=self.device)
+        wall = float(t.box_wall_top) + d.clearance_m
+        for _ in range(3):
+            az_box = torch.atan2(piv[:, 1], piv[:, 0])
+            q3 = self.arm.ik_pivot(piv[:, :2].norm(dim=-1), piv[:, 2], d.carry_pitch_rad + alpha)
+            q = torch.cat([q3, az_box[:, None]], -1)
+            lows, lip_w = [], None
+            for f in fs:                                   # 실을 때 → 쏟을 때 (펴는 도중)
+                qq = q.clone()
+                qq[:, BUCKET] = d.carry_pitch_rad + (d.open_pitch_rad - d.carry_pitch_rad) * f + alpha - q[:, BOOM] - q[:, STICK]
+                fr = self.arm.fk(qq, pb, Rb)
+                P = self.arm.bucket_to_world(fr, arm.poly)
+                side = fr["R_bucket"][:, None, :, 1] * (arm.width / 2)             # 양 옆판 (가드가 재는 것과 같게)
+                lows.append(torch.cat([P + side, P - side], 1)[..., 2].min(1).values)
+            lip_w = self.arm.bucket_to_world(fr, lip[None])[:, 0]
+            dw = torch.stack([t.box_c[ids, 0] - lip_w[:, 0], t.box_c[ids, 1] - lip_w[:, 1],
+                              wall - torch.stack(lows).min(0).values], -1)
+            piv = piv + (Rb.transpose(1, 2) @ dw.unsqueeze(-1)).squeeze(-1)
+        az_box = torch.atan2(piv[:, 1], piv[:, 0])
+        q3 = self.arm.ik_pivot(piv[:, :2].norm(dim=-1), piv[:, 2], d.carry_pitch_rad + alpha)
+        return q3, az_box, alpha
+
+    def _arm_alpha(self, ids, cab: torch.Tensor) -> torch.Tensor:
+        """하부 좌표 선회각 cab 방향의 팔이 world 에서 위로 기운 각 [m] (world 피치 = 하부 좌표 피치 − α)."""
+        Rb = self.machine.base_R[ids]
+        d = Rb @ torch.stack([torch.cos(cab), torch.sin(cab), torch.zeros_like(cab)], -1).unsqueeze(-1)
+        return torch.asin(d[:, 2, 0].clamp(-1, 1))
+
+    def _dump_pose_cached(self, ids):
+        """제어 step 마다 한 번 계산한 배토 자세 (물리 step 마다 FK 반복을 하지 않게)."""
+        if self._dpose_step != self._n_ctrl:
+            self._dpose_ok[:] = False
+            self._dpose_step = self._n_ctrl
+        need = ids[~self._dpose_ok[ids]]
+        if len(need):
+            q3, az, al = self._dump_pose(need)
+            self._dpose[need] = torch.cat([q3, az[:, None], al[:, None]], -1)
+            self._dpose_ok[need] = True
+        v = self._dpose[ids]
+        return v[:, :3], v[:, 3], v[:, 4]
+
+    def _dump_targets(self, ids):
+        """배토 단계별 관절 목표 [m,4] (boom, stick, bucket, cab). 버킷 바닥과 땅 사이 10 cm 는 _dump_action 이 지킨다."""
+        d, m, t = self.cfg.dump, self.machine, self.terrain
+        q = m.q[ids]
+        ph = self.dphase[ids]
+        q3, az_box, alpha = self._dump_pose_cached(ids)
+        cab_t = q[:, CAB] + wrap(az_box - q[:, CAB])
+        reach = torch.cat([q3, cab_t[:, None]], -1)
+        # D_LIFT: 버킷을 말아 쥐고(실을 때 피치) 붐을 올린다 (붐은 간격 가드가 정한다)
+        lift = q.clone()
+        alpha_now = self._arm_alpha(ids, q[:, CAB])                     # 들기·선회 중엔 지금 팔 방향의 기울기
+        lift[:, BUCKET] = d.carry_pitch_rad + alpha_now - q[:, BOOM] - q[:, STICK]
+        lift[:, BOOM] = torch.minimum(q[:, BOOM], reach[:, BOOM])
+        sw = lift.clone()
+        sw[:, CAB] = cab_t
+        op = reach.clone()
+        op[:, BUCKET] = d.open_pitch_rad + alpha - reach[:, BOOM] - reach[:, STICK]
+        goal = torch.where((ph == D_LIFT)[:, None], lift, q)
+        goal = torch.where((ph == D_SWING)[:, None], sw, goal)
+        goal = torch.where((ph == D_REACH)[:, None], reach, goal)
+        goal = torch.where((ph == D_OPEN)[:, None], op, goal)
+        goal = torch.where((ph >= D_CLOSE)[:, None], reach, goal)
+        lo, hi = self.valves.lo, self.valves.hi
+        return torch.maximum(torch.minimum(goal, hi), lo)
+
+    def _dump_action(self, ids) -> torch.Tensor:
+        """규칙 제어: 관절 P 제어 → 밸브 비율 (명세서 행동 순서 [swing, boom, arm, bucket]).
+        [사용자 12-09] 버킷과 그 밑 땅(상자 위면 상자 벽 위끝)의 거리가 clearance_m 보다 작으면 선회·암·버킷은 멈추고
+        붐만 올린다 → 땅·상자와 부딪히지 않는다."""
+        d = self.cfg.dump
+        goal = self._dump_targets(ids)
+        self.dump_goal[ids] = goal
+        err = goal - self.machine.q[ids]
+        mag = torch.clamp(d.kp * err.abs() + d.min_cmd, max=1.0)       # P + 최소 명령 (밸브 데드존 넘기)
+        a = torch.where(err.abs() > 0.5 * d.tol_rad, torch.sign(err) * mag, torch.zeros_like(err))
+        low_clear = torch.minimum(self.clearance[ids], self.clearance_ahead[ids]) < d.clearance_m + d.guard_margin_m
+        guard = torch.zeros_like(a)
+        guard[:, BOOM] = -1.0                                               # 붐 − = 올림
+        lifting = self.dphase[ids] == D_LIFT                                # 들 때는 버킷을 함께 말아 흙을 쥔다
+        guard[:, BUCKET] = torch.where(lifting, a[:, BUCKET], guard[:, BUCKET])
+        a = torch.where(low_clear[:, None], guard, a)                        # 펴는 중에도 (입술이 내려간다)
+        return a[:, [CAB, BOOM, STICK, BUCKET]]
+
+    def _dump_advance(self):
+        """배토 단계 넘기기 (목표 도달 또는 단계 제한 시간). 끝나면 덤프트럭 흙을 리셋 (실어 보냄)."""
+        ids = torch.nonzero((self.phase == DUMP) & ~self._dump_new).flatten()      # 이번 step 에 들어온 env 는 다음부터
+        if len(ids) == 0:
+            z = torch.zeros(self.N, dtype=torch.bool, device=self.device)
+            return z, z.clone()
+        d = self.cfg.dump
+        self.dtimer[ids] += self.ctrl_dt
+        err = (self.dump_goal[ids] - self.machine.q[ids]).abs()
+        ph = self.dphase[ids]
+        t = self.terrain
+        clear_ok = torch.minimum(self.clearance[ids], self.clearance_ahead[ids]) >= d.clearance_m
+        joints_ok = (err.max(1).values < d.tol_rad) & clear_ok
+        lift_ok = (ph == D_LIFT) & clear_ok & (err[:, BUCKET] < d.tol_rad)
+        # 펴기 전 확인: 지금 붐·암·선회로 버킷을 펴면 입술 가운데가 트럭 안쪽(가장자리 3 cm 여유) world 위치에 오나
+        q_open = self.machine.q[ids].clone()
+        _, _, alpha = self._dump_pose_cached(ids)
+        q_open[:, BUCKET] = d.open_pitch_rad + alpha - q_open[:, BOOM] - q_open[:, STICK]
+        m_ = self.machine
+        fr_o = self.arm.fk(q_open, m_.base_p[ids], m_.base_R[ids])
+        lip = self.arm.bucket_to_world(fr_o, self.arm.lip.mean(0)[None])[:, 0]
+        az, c = t.box_az[ids], t.box_c[ids]
+        du, dv = lip[:, 0] - c[:, 0], lip[:, 1] - c[:, 1]
+        u = du * torch.cos(az) + dv * torch.sin(az)
+        v = -du * torch.sin(az) + dv * torch.cos(az)
+        over_center = (u.abs() <= t.box_half_in[0] - 0.03) & (v.abs() <= t.box_half_in[1] - 0.03)
+        reach_ok = (ph == D_REACH) & joints_ok & over_center
+        emptied = t.load[ids] < 1e-6
+        hold = (ph == D_OPEN) & (self.dtimer[ids] >= d.open_hold_s) & emptied
+        close_ok = (ph == D_CLOSE) & joints_ok
+        timed = self.dtimer[ids] >= d.phase_timeout_s
+        other = (ph == D_SWING) & joints_ok
+        nxt = lift_ok | other | reach_ok | hold | close_ok
+        # 제한 시간 안에 도착·간격 확보·다 쏟기·되접기를 못 하면 배토 실패 (사이클 실패 — 정상 출하로 세지 않는다). 도달이 먼저.
+        failed = timed & ~nxt
+        self.dphase[ids] = torch.where(nxt, ph + 1, ph)
+        self.dtimer[ids] = torch.where(nxt, torch.zeros_like(self.dtimer[ids]), self.dtimer[ids])
+        done = torch.zeros(self.N, dtype=torch.bool, device=self.device)
+        done[ids] = self.dphase[ids] >= D_DONE
+        dfail = torch.zeros_like(done)
+        dfail[ids] = failed
+        if bool(done.any()):
+            t.reset_truck(done)                                             # [사용자 12-09] 덤프 끝 → 트럭 흙 리셋
+        return done, dfail
+
+    # ─────────────────────────── step ───────────────────────────
+    def step(self, low_action: torch.Tensor) -> StepOut:
+        cfg, t, mch, N, dev = self.cfg, self.terrain, self.machine, self.N, self.device
+        a = torch.clamp(torch.nan_to_num(low_action), -1.0, 1.0)
+        low_active = self.phase == LOW
+        dump_ids = torch.nonzero(~low_active).flatten()
+        self.q_prev = self.machine.q.clone()
+        act = a.clone()
+        soil_on = torch.ones(N, dtype=torch.bool, device=dev)
+        for k in range(self.dec):
+            fr = self.frames()
+            if len(dump_ids):
+                self.clearance = self.terrain.bucket_clearance(fr)
+                # 미리 보기: 지금 관절 속도(밸브 목표 속도)로 lookahead 뒤 자세의 간격 — 선회 관성·밸브 지연을 넘어 미리 멈춘다
+                q_ahead = mch.q + self.valves.v_cmd * cfg.dump.lookahead_s
+                self.clearance_ahead = self.terrain.bucket_clearance(self.arm.fk(q_ahead, mch.base_p, mch.base_R))
+                act[dump_ids] = self._dump_action(dump_ids)
+            se = max(1, cfg.sim.soil_every)
+            if self._tick % se == 0:                                        # 실제 경과 = se × physics_dt
+                # 레버가 여는 날끝 속도 (흙 반력으로 줄이기 전 밸브 의도 유량)
+                tip1 = self.arm.tip(mch.q + self.valves.intent * self.dt, mch.base_p, mch.base_R)
+                v_cmd = (tip1 - fr["tip"]) / self.dt
+                info = t.bucket_step(fr, v_cmd, self.dt * max(1, cfg.sim.soil_every), soil_on)
+                F_c, P_c = info["force"], info["point"]
+                if mch.rigid_floor_in_task:
+                    F_c = F_c + self._floor_force(fr, P_c)
+                pin = fr["bucket_pin"]
+                F_tot = F_c.clone()
+                T_tot = torch.cross(P_c - pin, F_c, dim=-1)
+                if not mch.load_in_com:
+                    F_tot = F_tot + info["load_force"]
+                    T_tot = T_tot + torch.cross(info["load_point"] - pin, info["load_force"], dim=-1)
+                tau = self.arm.joint_torques(fr, P_c, F_c) + self.arm.joint_torques(fr, info["load_point"], info["load_force"])
+                self._last_wrench = (F_tot, T_tot, pin)
+                self._tau = tau
+                mch.set_load_mass(t.load * t.soil.v["density"] / t.soil.v["swell"])
+                if cfg.sim.soil_relax_iters > 0:                            # core·텔레옵처럼 흙 step 마다 완화
+                    t.relax_local(fr["bucket_pin"][:, :2], cfg.sim.soil_relax_window, cfg.sim.soil_relax_iters)
+            q_t, qd_t = self.valves.step(act, mch.q, self._tau)
+            mch.step(q_t, qd_t, self._last_wrench)
+            self._tick += 1
+        if cfg.sim.relax_iters > 0:
+            t.relax_local(self.frames()["bucket_pin"][:, :2], cfg.sim.relax_window, cfg.sim.relax_iters)
+        self._n_ctrl += 1
+        if cfg.sim.full_relax_every > 0 and self._n_ctrl % cfg.sim.full_relax_every == 0:
+            t.relax(1)
+        return self._post_step(a, low_active, act)
+
+    def _floor_force(self, fr, p_low, k: float = 2.0e4) -> torch.Tensor:
+        """충돌체가 없는 백엔드용 단단한 바닥 반력 (버킷 최저점이 파낼 수 없는 층 아래면 위로 k × 관통)."""
+        fl = self.terrain.sample(self.terrain.floor, p_low[:, None, :2])[:, 0]
+        pen = torch.relu(fl - p_low[:, 2])
+        f = torch.zeros_like(p_low)
+        f[:, 2] = k * pen
+        return f
+
+    def _post_step(self, a, low_active, act_exec) -> StepOut:
+        cfg, t, mch, N, dev = self.cfg, self.terrain, self.machine, self.N, self.device
+        lt, rw = cfg.low_task, cfg.reward_low
+        fr = self.frames()
+        tip, h_tip, _ = self._tip_heights(fr)
+        E = t.error()
+        dE = self.E_prev - E
+        self.E_prev = E
+        self.E = E
+        self.ep_time += self.ctrl_dt
+        self.cycle_t += self.ctrl_dt
+        # 하위 종료
+        self.scoop_steps += low_active.long()
+        entered_before = self.entered.clone()
+        self.entered |= low_active & (tip[:, 2] < h_tip - lt.enter_depth_m)
+        entry_now = self.entered & ~entered_before                   # 이 step 에 흙에 처음 들어갔다
+        roll, pitch = roll_pitch(mch.base_R)
+        tl = math.radians(lt.tilt_limit_deg)
+        slide = (mch.base_p[:, :2] - self.base_p0[:, :2]).norm(dim=-1)
+        lift = mch.base_p[:, 2] - self.base_p0[:, 2]
+        finite = (torch.isfinite(mch.q).all(1) & torch.isfinite(mch.qd).all(1) & torch.isfinite(mch.base_p).all(1)
+                  & torch.isfinite(mch.base_v).all(1) & torch.isfinite(mch.base_R.flatten(1)).all(1)
+                  & torch.isfinite(t.h.flatten(1)).all(1) & torch.isfinite(E) & torch.isfinite(t.load))
+        roll, pitch = torch.nan_to_num(roll, nan=10.0), torch.nan_to_num(pitch, nan=10.0)
+        fail = (pitch.abs() > tl) | (roll.abs() > tl) | (slide > lt.slide_limit_m) | (lift > lt.lift_limit_m) | \
+               (torch.nan_to_num(mch.base_v, nan=1e3).norm(dim=-1) > lt.speed_limit_m_s) | ~finite
+        self.fail_reason.copy_(torch.where(fail, torch.where(~finite, 3, torch.where(slide > lt.slide_limit_m, 2, 1)),
+                                           torch.zeros_like(self.fail_reason)))     # 제자리 (entry_gerr 와 같은 이유)
+        # 실패가 정상 이탈보다 우선 (실패 스텝은 성공으로 세지 않는다)
+        exit_ = low_active & self.entered & (tip[:, 2] >= h_tip + lt.clear_height_m) & ~fail
+        timeout = low_active & (self.scoop_steps.float() * self.ctrl_dt >= lt.scoop_timeout_s) & ~exit_ & ~fail
+        # 하위 보상 (명세서 4.2)
+        fill = t.load / t.cap_struck
+        dgoal = wrap(self.goal - mch.q[:, CAB])
+        da = (a - self.prev_action).pow(2).sum(-1)
+        vb = mch.base_v.pow(2).sum(-1)
+        r_stab = -rw.w_p * (pitch ** 2 + roll ** 2 + vb)
+        # 진입 방위 벌점 (12-10 사용자): 흙에 처음 들어가는 순간 한 번, 허용 각 밖만
+        entry_err = dgoal.abs()
+        over = torch.relu(entry_err - math.radians(rw.entry_tol_deg)) / math.radians(rw.entry_scale_deg)
+        r_entry = -rw.w_entry * self.entry_weight * torch.clamp(over ** 2, max=rw.entry_cap) * entry_now.float()
+        # 지시 묶음 (12-11): 파는 보상 × gate. 진입 뒤엔 진입 순간 각, 진입 전엔 지금 각. 커리큘럼 배율 entry_weight 만큼만 건다
+        # 제자리 복사: 새 텐서로 바꿔 끼우면 inference_mode 안(view_phase1)에서 만든 텐서가 되어, 밖의 set_goal·리셋이
+        # 제자리로 고칠 때 RuntimeError (12-11 — 보기 창이 첫 사이클 뒤 닫혔다)
+        self.entry_gerr.copy_(torch.where(entry_now, entry_err, self.entry_gerr))
+        gate = torch.ones(N, device=dev)
+        if rw.goal_gate:
+            ge = torch.where(torch.isnan(self.entry_gerr), entry_err, self.entry_gerr)
+            g0, g1 = math.radians(rw.entry_tol_deg), math.radians(max(rw.goal_gate_zero_deg, rw.entry_tol_deg + 1e-3))
+            g = torch.clamp((g1 - ge) / (g1 - g0), 0.0, 1.0)
+            gate = 1.0 - self.entry_weight * (1.0 - g)
+        dE0 = torch.nan_to_num(dE)
+        r_dig = rw.w_g * (gate * torch.relu(dE0) - torch.relu(-dE0)) + exit_.float() * rw.w_f * fill * gate
+        if rw.mode == "fill_time":                     # 비교용: 작업별 보상 (충전량 · 사이클 시간)
+            r = exit_.float() * rw.w_f * fill - rw.w_t * self.ctrl_dt
+        else:
+            r = (r_dig - rw.w_d * dgoal ** 2 + r_entry + r_stab
+                 - rw.w_t * self.ctrl_dt - rw.w_s * da)
+        r = r - rw.r_timeout * timeout.float()            # 시간 초과 벌점 (12-10 — 공중에서 버티기 함정 막기)
+        r = torch.where(fail, torch.full_like(r, -rw.r_fail), r)
+        r = torch.clamp(torch.nan_to_num(r), -rw.reward_clip, rw.reward_clip) * low_active.float()
+        # a_{t−1} = 이 제어 주기에 실제로 낸 4 축 명령 (배토 중이면 규칙 명령) — 다음 스쿱 첫 관측·부드러움 기준이 실제 움직임과 맞게
+        self.prev_action = act_exec.clone()
+        h = lt.action_history
+        self.hist = torch.cat([act_exec, self.hist[:, :-4]], -1) if h > 1 else act_exec.clone()
+        low_end = exit_ | timeout | (fail & low_active)
+        zeros = torch.zeros(N, device=dev)
+        fz = torch.zeros(N, dtype=torch.bool, device=dev)
+        # low_timeout = bootstrap 할 시간 초과. 시간 초과 벌점이 있으면 시간 초과 = 과제 실패라 종료로 둔다 (bootstrap 안 함)
+        out = dict(low_reward=r, low_done=low_end | (fail & ~low_active), low_timeout=timeout & ~fail & (rw.r_timeout <= 0),
+                   low_exit=exit_, low_active=low_active, cycle_done=fz.clone(), high_reward=zeros.clone(), high_done=fz.clone(),
+                   high_timeout=fz.clone(), delta_E=zeros.clone())
+        info = dict(fill=fill.clone(), exit=exit_.clone(), fail=fail.clone(), timeout=timeout.clone(),
+                    E=E.clone(), rmse=t.rmse(), pitch=pitch, roll=roll, slide=slide, nonfinite=(~finite).clone(),
+                    outside_m3=t.outside_m3(),
+                    scoop_time=self.scoop_steps.float() * self.ctrl_dt,
+                    entry_now=entry_now.clone(), entry_err=entry_err.clone(), entry_dgoal=dgoal.clone(), gate=gate.clone())   # 진입 순간 |Δθ_goal| (entry_now 인 env 만 의미)
+        final_low = final_high = None
+        if self.mode == "low":
+            done = out["low_done"]
+            if bool(done.any()):
+                final_low = self.low_obs()
+                keep = torch.zeros_like(done)
+                if self.cfg.low_task.empty_exit_continue and self.cfg.dump.min_fill > 0:
+                    keep = done & out["low_exit"] & (info["fill"] < self.cfg.dump.min_fill)
+                self.next_scoop_in_place(torch.nonzero(keep).flatten())
+                self.reset_envs(torch.nonzero(done & ~keep).flatten())
+        else:
+            final_low, final_high = self._hrl_transitions(out, info, low_end, fail)
+        return StepOut(final_low_obs=final_low, final_high_obs=final_high, info=info, **out)
+
+    def _hrl_transitions(self, out, info, low_end, fail):
+        cfg, t, N, dev = self.cfg, self.terrain, self.N, self.device
+        ht, rh = cfg.high_task, cfg.reward_high
+        # 하위 끝 (정상 이탈·타임아웃) → 배토로. 버킷이 거의 비었으면 배토 없이 그 자리에서 사이클 끝 → 상위가 바로 다음 지시 (12-11)
+        ended = low_end & ~fail & (self.phase == LOW)
+        empty = ended & (info["fill"] < cfg.dump.min_fill)
+        to_dump = ended & ~empty
+        self._dump_new = to_dump
+        info["dump_skipped"] = empty.clone()
+        if bool(to_dump.any()):
+            ids = torch.nonzero(to_dump).flatten()
+            self.phase[ids] = DUMP
+            self.dphase[ids] = D_LIFT
+            self.dtimer[ids] = 0.0
+            self.clearance[ids] = self.terrain.bucket_clearance(self.frames())[ids]
+            self.clearance_ahead[ids] = self.clearance[ids]
+            self.dump_goal[ids] = self._dump_targets(ids)          # 단계 판정은 새 목표로 (이전 사이클 값 X)
+        dump_done, dump_fail = self._dump_advance()
+        cycle = dump_done | dump_fail | (fail & ~self.need_high) | empty
+        final_low = None
+        if bool(out["low_done"].any()):
+            final_low = self.low_obs()
+        if not bool(cycle.any()):
+            return final_low, None
+        ids = torch.nonzero(cycle).flatten()
+        E_b, E_a = self.cycle_E0[ids], self.E[ids]
+        dEk = E_b - E_a
+        rmse = t.rmse()[ids]
+        # [SPEC 4.1] 완수: 작업 구역 RMSE ≤ ε 그리고 구역 밖으로 옮긴·흘린 흙 ≤ 허용 (흙을 밖으로 밀어 놓고 끝내지 못하게)
+        done_ok = (rmse <= ht.done_rmse_m) & (t.outside_m3()[ids] <= ht.done_outside_m3)
+        self.scoop_idx[ids] += 1
+        self.stall[ids] = torch.where(dEk <= ht.stall_eps, self.stall[ids] + 1, torch.zeros_like(self.stall[ids]))
+        failed = fail[ids] | dump_fail[ids]
+        done_ok = done_ok & ~failed                                   # 실패가 완수보다 우선
+        if rh.mode == "fill_time":                                    # 비교용 작업별 보상: 실어 보낸 흙(평적 용량 단위) · 사이클 시간
+            shipped = (t.shipped_m3[ids] - self.cycle_ship0[ids]) / t.cap_struck
+            r = rh.w_fill * shipped - rh.w_c * self.cycle_t[ids]
+        else:
+            r = rh.w_e * dEk - rh.w_c * self.cycle_t[ids] + rh.r_done * done_ok.float()
+        r = torch.where(failed, torch.full_like(r, -rh.r_fail), r)
+        terminal = done_ok | failed | (self.stall[ids] >= ht.stall_scoops)
+        tout = ~terminal & (self.scoop_idx[ids] >= ht.max_scoops)
+        out["cycle_done"][ids] = True
+        out["high_reward"][ids] = torch.nan_to_num(r)
+        out["delta_E"][ids] = dEk
+        out["high_done"][ids] = terminal | tout
+        out["high_timeout"][ids] = tout
+        info["done_ok"] = torch.zeros(N, dtype=torch.bool, device=dev)
+        info["done_ok"][ids] = done_ok
+        info["cycle_fail"] = torch.zeros(N, dtype=torch.bool, device=dev)
+        info["cycle_fail"][ids] = failed
+        info["dump_fail"] = dump_fail.clone()
+        info["cycle_time"] = torch.zeros(N, device=dev)
+        info["cycle_time"][ids] = self.cycle_t[ids]
+        self.removed_ep[ids] += dEk
+        final_high = self.high_obs()
+        end = torch.nonzero(out["high_done"]).flatten()
+        cont = ids[~(terminal | tout)]
+        info["episode_time"] = self.ep_time.clone()
+        info["episode_E0"] = t.E0.clone()
+        info["box_m3"] = t.box_m3 + t.shipped_m3
+        info["over_m3"] = t.over_m3()
+        info["remaining_m3"] = t.remaining_m3()
+        info["over_max"] = t.over_max()
+        info["scoops"] = self.scoop_idx.float().clone()
+        if len(cont):
+            self.phase[cont] = LOW
+            self.need_high[cont] = True
+            self.cycle_E0[cont] = self.E[cont]
+            self.cycle_t[cont] = 0.0
+            self.cycle_ship0[cont] = t.shipped_m3[cont]
+        if len(end):
+            self.reset_envs(end)
+        return final_low, final_high
+
+    # ─────────────────────────── 기타 ───────────────────────────
+    def close(self):
+        self.machine.close()

@@ -96,7 +96,8 @@ def test_sites_dig_soil_all_around_the_machine(kind):
     # 오프라인 텔레옵: 목표 밖(오른쪽 40°)·뒤(180°)에서도 버킷이 찬다
     for cab in (np.radians(-40.0), np.pi):
         _, soil, _ = _drive(kind, "S:1.5,Q:1.6,W:3.5,D:1.5", cab=cab)
-        assert soil.totals["taken_m3"] == pytest.approx(soil.heaped_capacity, rel=1e-6)   # 고봉까지
+        # 입으로 든 만큼만 담는다(12-10) — 같은 키로 평적의 8 할 넘게 (예전엔 몸체가 깎은 흙까지 담아 늘 고봉)
+        assert 0.8 * soil.b.capacity < soil.totals["taken_m3"] <= soil.heaped_capacity + 1e-12
 
 
 def test_trench_site_depth_pad_and_target_reachable():
@@ -244,7 +245,7 @@ TRENCH_CYCLE = "S:1.5,Q:1.6,W:3.5,D:1.5,E:2.5,S:3,A:2.5"
 def test_offline_dig_cycle_fills_dumps_and_keeps_ledger():
     site, soil, log = _drive("trench", TRENCH_CYCLE)
     t = soil.totals
-    assert t["taken_m3"] == pytest.approx(soil.heaped_capacity, rel=1e-6)   # 고봉까지 가득 담았다
+    assert 0.75 * soil.b.capacity < t["taken_m3"] <= soil.heaped_capacity + 1e-12   # 입으로 든 만큼 (12-10: 1.19 L)
     assert soil.load == pytest.approx(0.0, abs=1e-9)                   # 다 쏟았다
     assert t["spilled_m3"] == pytest.approx(t["taken_m3"], rel=1e-6)
     assert abs(soil.invariant() - SH.make_site("trench").field.volume()) < 1e-9
@@ -269,8 +270,8 @@ def test_dry_soil_easier_than_moist():
 def test_cut_site_face_dig_reduces_pile():
     site, soil, _ = _drive("cut", "S:2.5,Q:1.0,W:3.0,D:1.5,E:2.0")
     p = site.progress()
-    assert p["pile_m3"] < p["pile0_m3"] - 0.3e-3                     # 더미가 줄었다 (버킷 + 부풂만큼은 아님)
-    assert soil.load > 0.5 * soil.b.capacity
+    assert p["pile_m3"] < p["pile0_m3"] - 0.2e-3                     # 더미가 줄었다 (버킷 + 부풂만큼은 아님)
+    assert soil.load > 0.25 * soil.b.capacity                          # 입으로 든 만큼 (12-10: 0.34 — 예전 > 0.5)
     assert abs(soil.invariant() - SH.make_site("cut").field.volume()) < 1e-9
 
 
@@ -284,6 +285,58 @@ def test_back_of_bucket_pushes_instead_of_filling():
         soil.step(R, pin, np.array([0.24, 0, 0]), 1 / 60)
     assert soil.load == 0.0 and soil.totals["pushed_m3"] > 0
     assert soil.last.cut_force[0] < 0
+
+
+def _sweep(direction, v=0.3, depth=0.04, n=60, dt=1 / 60):
+    """입이 +x 를 보는 버킷을 땅 4 cm 깊이에 묻고 direction 으로 n step 끈다 (흙은 오프라인 core)."""
+    soil = SH.BucketSoil(SH.make_site("trench"), DEFAULT)
+    b = soil.b
+    th = np.arctan2(b.mouth_normal[1], b.mouth_normal[0])            # y 축 회전 → 입 법선이 수평 +x
+    R = np.array([[np.cos(th), 0, np.sin(th)], [0, 1, 0], [-np.sin(th), 0, np.cos(th)]])
+    zmin = (np.asarray(b.poly) @ np.array([R[2, 0], R[2, 2]])).min()
+    p0 = np.array([0.55, -0.30, -depth - zmin])                       # 오른쪽 앞, 흙 (pad·상자 밖)
+    d = np.asarray(direction, float) / np.linalg.norm(direction)
+    for k in range(n):
+        soil.step(R, p0 + d * v * dt * k, d * v, dt)
+    return soil
+
+
+def test_buried_bucket_swept_sideways_does_not_fill():
+    """12-10 사용자 "흙 안에서 좌우로 움직이면 버킷 안으로 흙이 들어온다 — 버킷을 고체로, 윗부분(입)으로만": 묻힌 버킷을
+    거의 옆으로(입 방향 성분 0.24) 18 cm 쓸면 예전엔 고봉 1.71 L 까지 찼다(몸체가 깎은 흙을 다 담음, 학습 정책이 이용).
+    이제 입이 쓸고 지나간 흙만 든다."""
+    side, fwd = _sweep((0.25, 1.0, 0.0)), _sweep((1.0, 0.0, 0.0))
+    assert side.load < 0.25 * side.b.capacity                         # 0.33 L
+    assert side.totals["pushed_m3"] > 5 * side.load                    # 나머지는 옆으로 밀린다
+    assert fwd.load > 2.5 * side.load                                   # 입으로 끌면 찬다 (0.95 L)
+    assert _sweep((0.0, 1.0, 0.0)).load == 0.0                         # 순수 옆: 하나도 안 든다
+    for s in (side, fwd):
+        assert abs(s.invariant() - SH.make_site("trench").field.volume()) < 1e-9
+
+
+def _tip_down_bucket(soil, deg):
+    """날끝(−blade_dir)이 앞(+x)으로 deg 만큼 숙인 버킷 자세 R."""
+    b = soil.b
+    th = np.arctan2(-b.blade_dir[1], -b.blade_dir[0]) + np.radians(deg)
+    return np.array([[np.cos(th), 0, np.sin(th)], [0, 1, 0], [-np.sin(th), 0, np.cos(th)]])
+
+
+def test_stabbing_bucket_down_does_not_fill():
+    """12-10 사용자 "버킷을 아래로 꾹 누르면 흙이 들어온다" → 선택 B: 아래로 찔러 넣는 성분은 담지 않는다. 날끝을 40° 숙여
+    5 cm 찍어 누르면 담기지 않고(예전 규칙은 입 면이 흙을 지나 담았다 — 학습 정책 흙의 45 %), 같은 자세로 앞으로 끌면 담긴다."""
+    out = {}
+    for name, v in (("stab", np.array([0, 0, -0.06])), ("drag", np.array([0.06, 0, 0]))):
+        soil = SH.BucketSoil(SH.make_site("trench"), DEFAULT)
+        R = _tip_down_bucket(soil, 40.0)
+        e = -(soil.b.blade_dir[0] * R[:, 0] + soil.b.blade_dir[1] * R[:, 2])
+        assert e[2] == pytest.approx(-np.sin(np.radians(40.0)), abs=1e-9)
+        zmin = (np.asarray(soil.b.poly) @ np.array([R[2, 0], R[2, 2]])).min()
+        p0 = np.array([0.55, -0.30, (0.01 if name == "stab" else -0.04) - zmin])
+        for k in range(60):
+            soil.step(R, p0 + v / 60 * k, v, 1 / 60)
+        out[name] = soil
+    assert out["stab"].load == 0.0 and out["stab"].totals["pushed_m3"] > 0
+    assert out["drag"].load > 0.1e-3
 
 
 # ── 꾹 누르기 '흙이 팍 튄다' 회귀 (11-20, Astra 검토 재현 시나리오) ─────────────────────
