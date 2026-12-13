@@ -575,7 +575,10 @@ class Raster:
         r1 = min(int(np.ceil(P[:, 1].max() + pad)) + 1, self.h)
         if c0 >= c1 or r0 >= r1:
             return None
-        cc, rr = np.meshgrid(np.arange(c0, c1) + 0.5, np.arange(r0, r1) + 0.5)
+        # Broadcast the two pixel axes. The moving worksite monitor draws
+        # many overlapping windows per frame, often over long thin links.
+        cc = np.arange(c0, c1)[None, :] + 0.5
+        rr = np.arange(r0, r1)[:, None] + 0.5
         return (slice(r0, r1), slice(c0, c1)), cc, rr
 
     def _paint(self, sl, mask, color, alpha):
@@ -595,7 +598,7 @@ class Raster:
         if win is None:
             return
         sl, cc, rr = win
-        inside = np.zeros(cc.shape, bool)
+        inside = np.zeros((rr.size, cc.size), bool)
         x, y = P[:, 0], P[:, 1]
         for xa, ya, xb, yb in zip(x, y, np.roll(x, -1), np.roll(y, -1)):
             if ya == yb:
@@ -632,12 +635,20 @@ class Raster:
         if win is None:
             return
         sl, cc, rr = win
-        dmin = np.full(cc.shape, np.inf)
-        for p0, p1 in zip(P[:-1], P[1:]):                    # 한 창에서 선분마다 거리 → 최소 (한 번에 칠한다)
+        # Visit only each edge's bounding rectangle. Accumulate a single
+        # mask to blend joints and closed corners exactly once.
+        mask = np.zeros((rr.size, cc.size), bool)
+        offset = np.array([sl[1].start, sl[0].start])
+        start = np.maximum(0, np.floor(np.minimum(P[:-1], P[1:]) - width).astype(int) - offset)
+        stop = np.ceil(np.maximum(P[:-1], P[1:]) + width).astype(int) + 1 - offset
+        for p0, p1, (x0, y0), (x1, y1) in zip(P[:-1], P[1:], start, stop):
+            if x1 <= 0 or y1 <= 0 or x0 >= cc.size or y0 >= rr.size:
+                continue
+            x, y = cc[:, x0:x1], rr[y0:y1]
             d = p1 - p0
-            t = np.clip(((cc - p0[0]) * d[0] + (rr - p0[1]) * d[1]) / max(float(d @ d), 1e-9), 0.0, 1.0)
-            np.minimum(dmin, np.hypot(cc - (p0[0] + t * d[0]), rr - (p0[1] + t * d[1])), out=dmin)
-        self._paint(sl, dmin <= width / 2, color, alpha)
+            t = np.clip(((x - p0[0]) * d[0] + (y - p0[1]) * d[1]) / max(float(d @ d), 1e-9), 0.0, 1.0)
+            mask[y0:y1, x0:x1] |= np.hypot(x - (p0[0] + t * d[0]), y - (p0[1] + t * d[1])) <= width / 2
+        self._paint(sl, mask, color, alpha)
 
     def _polyline_dense(self, uv, color, width, alpha):
         """열마다 한 점인 선 (옆모습 흙·목표면): 이웃 열 사이 세로 범위 + 두께. 계단도 세로로 이어진다."""

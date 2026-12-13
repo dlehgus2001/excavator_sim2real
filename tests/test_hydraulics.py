@@ -105,3 +105,87 @@ def test_measured_limits_and_velocity_constants():
     assert np.degrees(I.REAL_JOINT_LIMITS["bucket"]) == pytest.approx((-32.0, 119.0))
     assert [I.REAL_JOINT_MAX_VELOCITY[n] for n in ("boom", "stick", "bucket")] == [0.42, 0.49, 1.37]
     assert I.REAL_SWING_USED
+
+
+@pytest.mark.parametrize("hz", [60, 120, 200])
+def test_one_frame_pulse_survives_fractional_delay_and_deadzone(hz):
+    # A precursor formed by interpolating this step is below the deadzone.
+    # The actual held lever is above it for exactly one sample.
+    dt = 1. / hz
+    m = H.RealValveModel(dt)
+    q = np.array([-.75, 1.6, .9])
+    rates = np.array([m.mean_rate([.22 if i == 0 else 0., 0., 0.], q) for i in range(hz)])
+    gain = np.radians(51. * (.22 - .211))
+    assert np.sum(rates[:, 0]) * dt == pytest.approx(gain * dt, abs=1.e-12)
+    assert np.all(rates[:int(.040 * hz), 0] == 0.)
+    assert not rates[:, 1:].any()
+
+
+def test_pump_sharing_only_during_overlap_and_bucket_integrates_in_encoder_space():
+    m = H.RealValveModel(DT)
+    q = np.array([-.75, 1.6, np.radians(m.calib.q_of_x(4.))])
+    initial = q.copy()
+    for i in range(120):
+        u = [.5, .55, .32] if i == 0 else [0., 0., 0.]
+        q += m.mean_rate(u, q) * DT
+    common = DT - (.040 - .035)
+    moved = np.degrees(q - initial)
+    assert moved[0] == pytest.approx(51. * (.5 - .211) * (DT - .02 * common))
+    assert moved[1] == pytest.approx(57.2 * (.55 - .175) * (DT - .18 * common))
+    enc = 4. + 111.4 * (.32 - .168) * DT
+    assert np.degrees(q[2]) == pytest.approx(m.calib.q_of_x(enc), abs=1.e-5)
+
+
+def test_worksite_valves_hold_with_gravity_sag_and_resist_only_opposing_load():
+    q = np.array([-.75, 1.6, .9, 0.])
+    v = H.WorksiteValves(q, swing=False)
+    sag = np.array([.006, .001, 0., .02])
+    for _ in range(30):
+        tgt = v.step([-.05, .24, -.2, 1.], q + sag)
+        np.testing.assert_array_equal(tgt, q)
+        assert not v.velocity.any()
+    lever = [-1., 0., 0., 0.]
+    for _ in range(30):
+        v.step(lever, v.target + sag)
+    speed = np.radians(-39.9 * (.6 - .039))
+    assert v.velocity[0] == pytest.approx(speed, rel=1.e-6)
+    for load, fraction in ((-.5, 1.), (.75, .5), (1., 0.), (1.5, 0.)):
+        v.step(lever, v.target + sag, [load * v.stall_torque[0], 0., 0., 0.])
+        assert v.velocity[0] == pytest.approx(speed * fraction, rel=1.e-6)
+        assert v.stalled[0] == (load >= 1.)
+    # Resets (also Tab) flush pending commands and feed-forward velocities.
+    v.reset(q)
+    assert not v.velocity.any()
+    for _ in range(5):
+        np.testing.assert_array_equal(v.step(np.zeros(4), q), q)
+
+
+def test_worksite_slew_brakes_without_drift_or_lost_short_taps():
+    q = np.array([-.75, 1.6, .9, 0.])
+    v = H.WorksiteValves(q)
+    for i in range(180):
+        v.step([0., 0., 0., float(i < 12)], v.target)
+        if i == 0:
+            assert 0. < v.velocity[3] < .01
+        if i == 12:
+            assert .1 < v.velocity[3] < I.REAL_JOINT_MAX_VELOCITY["cab"]
+    assert v.target[3] == pytest.approx(.2 * I.REAL_JOINT_MAX_VELOCITY["cab"], abs=2.e-6)
+    brake = v.target.copy()
+    for _ in range(30):
+        v.step(np.zeros(4), brake + [0., 0., 0., .03])
+    assert v.target[3] == pytest.approx(brake[3], abs=1.e-6)
+    v.reset(q)
+    for _ in range(60):
+        v.step([0., 0., 0., -1.], q, [0., 0., 0., v.stall_torque[3]])
+    np.testing.assert_array_equal(v.target, q)
+    assert v.stalled[3] and v.velocity[3] == 0.
+
+
+def test_worksite_arm_cannot_wind_up_against_a_stop():
+    q = np.array([-.75, 1.6, .9, 0.])
+    v = H.WorksiteValves(q)
+    for _ in range(180):
+        v.step(np.ones(4), q)
+    assert np.all(v.target - q <= v.relief_dev + v.v_max * v.dt)
+    assert np.all(H.WORKSITE_TORQUE[:3] == [I.REAL_JOINT_MAX_TORQUE[n] for n in H.ARM])
+    assert H.WORKSITE_TORQUE[3] < I.REAL_JOINT_MAX_TORQUE["cab"]
