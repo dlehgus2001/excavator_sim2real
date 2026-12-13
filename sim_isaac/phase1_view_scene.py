@@ -8,7 +8,8 @@ phase1_view_scene.py — 1차 연구 RL 뷰어(learning/view_phase1.py)의 그�
     트럭 자리(blocked) 칸은 트럭 바닥 밑으로 내린다. 높이맵 밖은 z 0 평지.
   - 트럭 적재함 /World/Soil/Env/Truck: I.REAL_DUMP_BOX 치수 (바닥판·벽 넷·앞 벽 3 cm 높게·차양), 긴 변 = 반경 방향(u),
     앞 = 굴착기에서 먼 쪽(+u). 안의 흙 = box_m3 를 안쪽 바닥 넓이로 나눈 높이의 평평한 층 (학습 백엔드도 상자 안은 부피만 센다).
-  - 버킷 속 흙 = soil_height_scene.BucketLoadVisual (텔레옵과 같은 그림, 재질 경로 /World/Soil/Looks/Soil 공유).
+  - 버킷 속 흙 = soil_render.BucketFill (teleop_real 상세 그림과 같다, view_phase1 이 놓는다).
+  - sim.soil_model "grid" 는 이 그림 대신 GridSoilView (아래, teleop_real --site 와 같은 흙 그림).
 """
 from __future__ import annotations
 
@@ -161,3 +162,71 @@ class _Truck:
         self.img.MakeVisible()
         self.soil_xf.SetTranslate(Gf.Vec3d(0.0, 0.0, self.ft + lvl / 2))
         self.soil_xf.SetScale(Gf.Vec3f(2 * self.L - 0.002, 2 * self.W - 0.002, lvl))
+
+
+def _disable_colliders(stage, root: str) -> int:
+    """root 아래 충돌 prim 을 끈다 (그림 전용 — 충돌은 학습 백엔드의 작업장 콜라이더가 맡는다). 반환: 끈 수."""
+    from pxr import Usd, UsdPhysics
+    prim = stage.GetPrimAtPath(root)
+    n = 0
+    for p in Usd.PrimRange(prim):
+        if p.HasAPI(UsdPhysics.CollisionAPI):
+            UsdPhysics.CollisionAPI(p).CreateCollisionEnabledAttr(False)
+            n += 1
+    return n
+
+
+class GridSoilView:
+    """sim.soil_model "grid" 의 흙 그림 = teleop_real --site 와 같은 그림 (main-2 `HeightSoilScene(detail=True)` 흙 표면·트럭·
+    적재함 흙 + `SoilDetail` 흙 덩이·날아가는 흙·적재함 흙 덩이). env i 의 soil_grid 상태(GridTerrain.cells·bed·packet)를 numpy
+    site 로 비춰 그린다. 그 site 는 그림 전용이라 HeightSoilScene 이 만드는 콜라이더는 끈다 (충돌 = 백엔드 작업장 콜라이더).
+
+    update()        흙 표면·적재함 (5 Hz 정도로)
+    update_stream() 날아가는 흙만 (그릴 때마다 — 쏟는 흙이 끊기지 않게)
+    """
+
+    def __init__(self, stage, terrain, env_id: int = 0, origin=(0.0, 0.0, 0.0)):
+        from pxr import Gf, UsdGeom
+        from soil_grid.solver import make_site
+        from soil_height_scene import HeightSoilScene
+        from soil_render import SoilDetail
+        import warp as wp
+        self.t, self.i = terrain, int(env_id)
+        self.site = site = make_site("cut")
+        self._packet = wp.to_torch(terrain.batch.s.packet)
+        self.packets = np.zeros((self._packet.shape[1], 4), np.float32)
+        site.field.imprint = np.zeros_like(site.field.h)
+        self._copy_soil()
+        UsdGeom.XformCommonAPI(UsdGeom.Xform.Define(stage, ROOT)).SetTranslate(Gf.Vec3d(*map(float, origin)))
+        self.scene = HeightSoilScene(stage, site, detail=True, root=ROOT)
+        self.n_colliders_off = _disable_colliders(stage, ROOT)
+        self.scene.detail.material = self._material()
+        self.detail = SoilDetail(stage, site, self.packets)
+        self.update()
+
+    def _material(self) -> str:
+        """흙 표면 그림 프리셋 = env 흙 밀도에 가장 가까운 I.REAL_SOIL_MATERIALS (학습 흙은 프리셋 사이 보간)."""
+        d = float(self.t.soil.v["density"][self.i])
+        names = [n for n in ("dry", "default", "moist") if n in I.REAL_SOIL_MATERIALS]
+        return min(names, key=lambda n: abs(float(I.REAL_SOIL_MATERIALS[n]["density"]) - d))
+
+    def _copy_soil(self):
+        t, i, f = self.t, self.i, self.site.field
+        c = t.cells[i].float().cpu().numpy()
+        f.h[:], f.loose[:], f.imprint[:] = c[..., 0], c[..., 1], c[..., 2]
+        f.version += 1
+        b = t.bed[i].float().cpu().numpy()
+        bf = self.site.box.field
+        bf.h[:], bf.loose[:] = b[..., 0], b[..., 1]
+        bf.version += 1
+
+    def update(self):
+        self._copy_soil()
+        if self.scene.detail is not None:
+            self.scene.detail.material = self._material()
+        self.scene.update()
+        self.update_stream()
+
+    def update_stream(self):
+        self.packets[:] = self._packet[self.i].float().cpu().numpy()
+        self.detail.update()

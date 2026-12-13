@@ -67,20 +67,56 @@ class TerrainReplay:
         n = snap["h"].shape[0]
         self.version += n
         for i in range(n):
-            one = {"h": snap["h"][i:i + 1], "loose": snap["loose"][i:i + 1], "az": snap["az"][i:i + 1],
-                   "soil": {k: v[i:i + 1] for k, v in snap["soil"].items()}}
+            one = _snap_rows(snap, slice(i, i + 1))
             if len(self.items) < self.cap:
                 self.items.append(one)
             else:
                 self.items[self.k] = one
                 self.k = (self.k + 1) % self.cap
 
+    def keep_only(self, key) -> int:
+        """스냅샷 형식(snap_key)이 key 와 다른 항목을 버린다 (예전 높이맵 흙 128² ↔ soil_grid 192² — 한 묶음으로 되살릴 수 없다,
+        12-13 검토). 반환: 버린 수."""
+        keep = [x for x in self.items if snap_key(x) == key]
+        dropped = len(self.items) - len(keep)
+        if dropped:
+            self.items = keep
+            self.k = 0 if len(keep) < self.cap else self.k % max(len(keep), 1)
+        return dropped
+
     def sample(self, m: int) -> dict:
         idx = self.rng.integers(0, len(self.items), m)
-        its = [self.items[i] for i in idx]
-        return {"h": torch.cat([x["h"] for x in its]), "loose": torch.cat([x["loose"] for x in its]),
-                "az": torch.cat([x["az"] for x in its]),
-                "soil": {k: torch.cat([x["soil"][k] for x in its]) for k in its[0]["soil"]}}
+        return _snap_cat([self.items[i] for i in idx])
+
+
+def snap_key(snap: dict) -> tuple:
+    """스냅샷 형식: (좌표계, 격자 크기). 'world' = soil_grid(GridTerrain), 'machine' = 예전 높이맵 흙."""
+    return snap.get("frame", "machine"), tuple(snap["h"].shape[-2:])
+
+
+def _snap_rows(snap: dict, k) -> dict:
+    """지형 스냅샷의 행 k (텐서 키는 전부 — h·loose·az·design·soil …, 문자열 키(frame)는 그대로)."""
+    return {n: ({a: b[k] for a, b in v.items()} if isinstance(v, dict) else v[k] if torch.is_tensor(v) else v)
+            for n, v in snap.items()}
+
+
+def _snap_cat(its: list) -> dict:
+    """스냅샷 여러 개 → 하나. 키가 다른 스냅샷(예전 버퍼 — design 없음)이 섞이면 공통 키만."""
+    keys = set(its[0])
+    for x in its[1:]:
+        keys &= set(x)
+    out = {}
+    for n in its[0]:
+        if n not in keys:
+            continue
+        v = its[0][n]
+        if isinstance(v, dict):
+            out[n] = {a: torch.cat([x[n][a] for x in its]) for a in v}
+        elif torch.is_tensor(v):
+            out[n] = torch.cat([x[n] for x in its])
+        else:
+            out[n] = v
+    return out
 
 
 def entry_weight(it: int, rw) -> float:
@@ -242,7 +278,13 @@ class Trainer:
             self.replay.items, self.replay.k = _cpu(r["items"][: self.replay.cap]), r["k"] % max(self.replay.cap, 1)
             self.replay.version = r.get("version", len(self.replay.items))
             _say(f"[resume] Terrain Replay {len(self.replay)} 개")
-        else:
+        if len(self.replay):
+            key = snap_key(self.env.terrain.snapshot(torch.arange(1, device=self.dev)))
+            dropped = self.replay.keep_only(key)
+            if dropped:
+                _say(f"[resume] Terrain Replay {dropped} 개는 지금 흙({key[0]} {key[1][0]}²)과 형식이 달라 버린다 "
+                     f"(흙 모델을 바꿔 이어 가는 경우) - 남은 {len(self.replay)} 개")
+        if not (ck.get("replay") is not None or rp):
             _say("[resume] 경고: 이 체크포인트엔 Terrain Replay 가 없다 (Replay 는 step2·step3_roundK·final 에만) - "
                  "Step 3 첫 하위 학습은 새 절토 지형 100 % (상위 학습이 다시 채운다)")
 
@@ -457,9 +499,7 @@ class Trainer:
                 cabs.append(float(parts[-1]["az"][0]) if near else float(-gm + 2 * gm * torch.rand(1, generator=g)))
                 us.append(torch.rand(G, generator=g))     # 지시 추종 시험의 무작위 지시 분위 (흙 있는 방위 중) — 한 번 뽑아 고정
             t.gen = g_old
-            self._val = {"h": torch.cat([p["h"] for p in parts]), "loose": torch.cat([p["loose"] for p in parts]),
-                         "az": torch.cat([p["az"] for p in parts]), "cab": torch.tensor(cabs), "u": torch.stack(us),
-                         "soil": {k: torch.cat([p["soil"][k] for p in parts]) for k in parts[0]["soil"]}}
+            self._val = _snap_cat(parts) | {"cab": torch.tensor(cabs), "u": torch.stack(us)}
             self._val_off, self._val_m = 0, min(N, V)
         return self._val
 
@@ -471,8 +511,8 @@ class Trainer:
         """env 슬롯 i → 검증 지형 off + (i mod m). 슬롯 m 이상은 같은 지형을 한 번 더 (결과는 안 센다)."""
         snap = self._validation_set()
         k = self._val_off + (ids.cpu() % self._val_m)
-        self.env.terrain.restore(ids, {"h": snap["h"][k], "loose": snap["loose"][k], "az": snap["az"][k],
-                                       "soil": {n: v[k] for n, v in snap["soil"].items()}})
+        rows = _snap_rows({n: v for n, v in snap.items() if n not in ("cab", "u")}, k)
+        self.env.terrain.restore(ids, rows)
 
     def _val_goal(self, ids):
         """검증 하위 θ_goal: 남은 흙 무게중심 방위 (결정적, 하부 차체 좌표). 지시 추종 시험 중이면 슬롯 사본 c = 슬롯 // m 이

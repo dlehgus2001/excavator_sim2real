@@ -167,6 +167,8 @@ class Terrain:
         self.s_span = float(bg.poly[:, 0].max() - bg.poly[:, 0].min())
         self.E0 = torch.zeros(n_envs, device=self.device)
         self.V0 = torch.zeros(n_envs, device=self.device)            # 처음 남은 흙 (원지반 m³)
+        self.yaw0 = torch.zeros(n_envs, device=self.device)          # 차체 시작 yaw (이 흙은 늘 0 — grid_soil 은 트럭 방위로)
+        self.empty_m3 = 1e-6                                         # 배토 '다 쏟음' 판정 (버킷 흙 < 이 값)
 
     # ─────────────────────────── 기본 질의 ───────────────────────────
     @property
@@ -421,7 +423,7 @@ class Terrain:
     def snapshot(self, ids) -> dict:
         ids = torch.as_tensor(ids, dtype=torch.long, device=self.device)
         return dict(h=self.h[ids].half().cpu(), loose=self.loose[ids].half().cpu(), az=self.box_az[ids].cpu(),
-                    soil={k: v[ids].cpu() for k, v in self.soil.v.items()})
+                    design=self.design[ids].half().cpu(), soil={k: v[ids].cpu() for k, v in self.soil.v.items()})
 
     def restore(self, ids, snap: dict):
         ids = torch.as_tensor(ids, dtype=torch.long, device=self.device)
@@ -429,7 +431,10 @@ class Terrain:
         self.soil.set(ids, {k: v.to(self.device) for k, v in snap["soil"].items()})
         h, floor, pad = self._ground(ids)
         hs = snap["h"].float().to(self.device)
-        self._finish(ids, torch.maximum(hs, floor), floor, pad, torch.zeros_like(h), "cut")
+        # 목표면도 되살린다 (12-13 — 예전엔 0 으로 놓아 Step 3 재생·검증 지형이 학습의 무작위 목표면과 달랐다). 없는 스냅샷은 0
+        d = snap.get("design")
+        design = torch.zeros_like(h) if d is None else d.float().to(self.device)
+        self._finish(ids, torch.maximum(hs, floor), floor, pad, design, "cut")
         self.loose[ids] = snap["loose"].float().to(self.device).clamp(min=0.0)
 
     # ─────────────────────────── 안식각 완화 ───────────────────────────

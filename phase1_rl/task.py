@@ -8,6 +8,10 @@ task.py — 1차 연구 MDP (명세서 2~4 장): 상·하위 관측, 공통 보�
 
 제어 1 step (0.05 s) = 물리 decimation 회(기본 5 × 0.01 s): 매 물리 step 마다 흙(깎기·저항) → 유압 밸브(흙 토크로
 압력-유량 정지) → 몸체. 제어 step 끝에 안식각 완화, 관측·보상·종료.
+
+sim.soil_model "grid"(12-13, main-2 soil_grid — teleop_real --site 와 같은 흙·밸브): 물리 3 × 1/60 s. 물리 step 마다 teleop_real
+과 같은 순서 — 유압 밸브(WorksiteValves, 직전 흙 토크) → 링크 자세로 soil_grid 한 step(버킷 깎기·담기·쏟기, 궤도–흙 접촉,
+상부–흙 접촉) → 다섯 링크 렌치를 몸체에 → 물리. 완화는 soil_grid 가 한다. 트럭 방위 무작위 = 차체 시작 yaw (grid_soil).
 """
 from __future__ import annotations
 
@@ -18,7 +22,7 @@ import torch
 import torch.nn.functional as F
 
 from excavator_core import interface as I
-from .config import Phase1Cfg
+from .config import Phase1Cfg, apply_soil_model
 from .geometry import BOOM, BUCKET, CAB, STICK, RealArm, roll_pitch, wrap
 from .machine import MachineBackend, make_backend
 from .terrain import Terrain
@@ -47,15 +51,23 @@ class StepOut:
 
 class Phase1Env:
     def __init__(self, cfg: Phase1Cfg, backend: MachineBackend | None = None, app=None):
-        self.cfg = cfg
+        self.cfg = apply_soil_model(cfg)
         s = cfg.sim
         self.N, self.device = s.num_envs, torch.device(s.device)
         self.dt, self.dec = s.physics_dt, s.decimation
         self.ctrl_dt = s.control_dt
         self.arm = RealArm(self.device)
-        self.terrain = Terrain(self.N, cfg.terrain, cfg.error, self.arm, self.device, seed=s.seed)
-        self.valves = ValveBank(self.N, self.dt, self.device, randomize=True, seed=s.seed + 1)
+        self.grid = s.soil_model == "grid"
+        if self.grid:
+            from .grid_soil import GridTerrain
+            self.terrain = GridTerrain(self.N, cfg.terrain, cfg.error, self.arm, self.device, seed=s.seed)
+        else:
+            self.terrain = Terrain(self.N, cfg.terrain, cfg.error, self.arm, self.device, seed=s.seed)
+        self.valves = ValveBank(self.N, self.dt, self.device, randomize=True, seed=s.seed + 1,
+                                mode="worksite" if self.grid else "measured")
         self.machine = backend if backend is not None else make_backend(cfg, self.arm, app)
+        if self.grid:
+            self.terrain.attach(self.machine.link_poses, self.machine.origins)
         self.gen = torch.Generator(device="cpu").manual_seed(s.seed + 2)
         N, dev = self.N, self.device
         z = lambda *shape, dtype=torch.float32: torch.zeros(*shape, device=dev, dtype=dtype)  # noqa: E731
@@ -187,11 +199,12 @@ class Phase1Env:
         lt = self.cfg.low_task
         gm = math.radians(lt.goal_max_deg)
         near = torch.rand(m, generator=self.gen).to(self.device) < lt.start_near_dump_prob
-        cab = torch.where(near, t.box_az[ids], self._rand(m, lo=-gm, hi=gm))      # (리셋 때 차체 = 원점·yaw 0)
+        # 선회각은 하부 좌표: 트럭 방위 − 차체 시작 yaw (예전 흙은 yaw 0, grid 는 트럭 방위 무작위를 yaw 로 낸다)
+        cab = torch.where(near, wrap(t.box_az[ids] - t.yaw0[ids]), self._rand(m, lo=-gm, hi=gm))
         if self.start_cab_source is not None:              # 고정 검증 사례: 사례마다 정해 둔 시작 선회각
             cab = self.start_cab_source(ids).to(self.device)
         q0 = self.ready_pose(ids, cab, jitter=self.valves.randomize)
-        self.machine.reset(ids, q0)
+        self.machine.reset(ids, q0, t.yaw0[ids])
         self.valves.reset(ids, q0)
         t.reset_bucket(ids)
         self.phase[ids] = LOW
@@ -527,7 +540,7 @@ class Phase1Env:
         v = -du * torch.sin(az) + dv * torch.cos(az)
         over_center = (u.abs() <= t.box_half_in[0] - 0.03) & (v.abs() <= t.box_half_in[1] - 0.03)
         reach_ok = (ph == D_REACH) & joints_ok & over_center
-        emptied = t.load[ids] < 1e-6
+        emptied = t.load[ids] < t.empty_m3
         hold = (ph == D_OPEN) & (self.dtimer[ids] >= d.open_hold_s) & emptied
         close_ok = (ph == D_CLOSE) & joints_ok
         timed = self.dtimer[ids] >= d.phase_timeout_s
@@ -562,6 +575,10 @@ class Phase1Env:
                 q_ahead = mch.q + self.valves.v_cmd * cfg.dump.lookahead_s
                 self.clearance_ahead = self.terrain.bucket_clearance(self.arm.fk(q_ahead, mch.base_p, mch.base_R))
                 act[dump_ids] = self._dump_action(dump_ids)
+            if self.grid:
+                self._grid_physics_step(fr, act)
+                self._tick += 1
+                continue
             se = max(1, cfg.sim.soil_every)
             if self._tick % se == 0:                                        # 실제 경과 = se × physics_dt
                 # 레버가 여는 날끝 속도 (흙 반력으로 줄이기 전 밸브 의도 유량)
@@ -586,12 +603,35 @@ class Phase1Env:
             q_t, qd_t = self.valves.step(act, mch.q, self._tau)
             mch.step(q_t, qd_t, self._last_wrench)
             self._tick += 1
-        if cfg.sim.relax_iters > 0:
+        if self.grid:
+            t.sync()                                                         # 분석 격자 h ← soil 표면
+        elif cfg.sim.relax_iters > 0:
             t.relax_local(self.frames()["bucket_pin"][:, :2], cfg.sim.relax_window, cfg.sim.relax_iters)
         self._n_ctrl += 1
-        if cfg.sim.full_relax_every > 0 and self._n_ctrl % cfg.sim.full_relax_every == 0:
+        if not self.grid and cfg.sim.full_relax_every > 0 and self._n_ctrl % cfg.sim.full_relax_every == 0:
             t.relax(1)
         return self._post_step(a, low_active, act)
+
+    def _grid_physics_step(self, fr, act):
+        """soil_grid 물리 1 step (teleop_real --site 와 같은 순서): 밸브(직전 흙 토크) → 레버가 여는 날끝 속도 → 흙·궤도·상부
+        접촉 → 다섯 링크 렌치 → 몸체. 밸브 흙 토크 = 버킷 렌치의 관절 성분 + 상부–흙 토크의 선회 축 성분 (teleop 과 같다)."""
+        t, mch = self.terrain, self.machine
+        q_t, qd_t = self.valves.step(act, mch.q, self._tau)
+        tip1 = self.arm.tip(mch.q + self.valves.intent * self.dt, mch.base_p, mch.base_R)
+        v_cmd = (tip1 - fr["tip"]) / self.dt
+        info = t.bucket_step(fr, v_cmd, self.dt)
+        Fl, Tl, Pl = info["forces"].clone(), info["torques"].clone(), info["points"].clone()
+        if mch.rigid_floor_in_task:                                          # 콜라이더 없는 몸체: 단단한 바닥 반력을 버킷에
+            Ff = self._floor_force(fr, info["point"])
+            Fl[:, 4] = Fl[:, 4] + Ff
+            Tl[:, 4] = Tl[:, 4] + torch.cross(info["point"] - fr["bucket_pin"], Ff, dim=-1)
+        P4 = Pl[:, 4] - mch.origins
+        tau = self.arm.wrench_torques(fr, P4, Fl[:, 4], Tl[:, 4])
+        tau[:, CAB] = tau[:, CAB] + (fr["base_R"][:, :, 2] * Tl[:, 1]).sum(-1)
+        self._tau = tau
+        self._last_wrench = (Fl, Tl, Pl)
+        mch.set_load_mass(torch.zeros_like(t.load))                         # 담긴 흙 무게는 버킷 힘에 이미 들었다
+        mch.step(q_t, qd_t, self._last_wrench)
 
     def _floor_force(self, fr, p_low, k: float = 2.0e4) -> torch.Tensor:
         """충돌체가 없는 백엔드용 단단한 바닥 반력 (버킷 최저점이 파낼 수 없는 층 아래면 위로 k × 관통)."""

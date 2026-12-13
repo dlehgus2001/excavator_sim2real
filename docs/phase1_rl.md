@@ -25,6 +25,7 @@
 | `learning/view_phase1.py` + `sim_isaac/phase1_view_scene.py` | **Isaac GUI 로 정책 보기** (env 하나, 학습과 같은 PhysX, 흙·트럭·버킷 흙 메시) | 그림만 — 흙은 계속 torch 배열 |
 | `tools/phase1_dashboard.py` + `.html` | 학습 현황판 (실시간 그래프, 표준 라이브러리만) | `log.jsonl`·`run_status.json`·`config.json` 을 읽기만 |
 | `tests/test_phase1_rl.py` | Isaac 없이 16 개 (torch 없으면 skip) | |
+| `phase1_rl/grid_soil.py` + `tests/test_phase1_grid.py` | soil_grid 흙 어댑터 (12-13) — 시험 8 개, 그중 3 개는 warp 필요(Isaac python) | 흙 수식은 `soil_grid/` (main-2, 안 고친다) |
 
 ## 실행
 
@@ -168,6 +169,43 @@ Isaac Lab 스모크(64 env, 2 반복 + 검증) 통과.
   FK 로 3 번 고쳐 맞춤, 펴기 전에 입술이 상자 안쪽 world 위치에 오는지 확인). 간격은 버킷 옆모습 둘레(≤ 2 cm 간격) × 폭 7 줄에서
   재고 땅은 3 × 3 칸 최대(한 칸 봉우리도). 각 단계(들기·선회·뻗기·펴기·되접기)가 제한 시간 6 s 안에 끝나지 않거나 다 쏟지 못하면
   배토 실패(사이클 실패) — 도달이 제한 시간보다 먼저. **덤프가 끝나면 트럭 흙 리셋** (실어 보낸 것으로 세어 부피 장부는 유지).
+
+## 흙 모델 `sim.soil_model` (12-13 — main-2 흙·굴착기로 교체)
+사용자 12-13 "우리 학습 모델의 흙이랑 굴착기를 main-2 것(`teleop_real --site trench`)으로", "새 흙·굴착기 모델은 수정하지 말고 이식 —
+학습은 다시 한다". main-2 를 merge 커밋(7bf0e58)으로 들여왔고 `soil_grid/`·`excavator_core/hydraulics.py`·URDF 는 **그대로** 쓴다.
+
+| | `grid` (새 학습 기본, `train_phase1`) | `height` (12-09 ~ 12-11 체크포인트·테스트 기본) |
+|---|---|---|
+| 흙 | `soil_grid` Warp GPU 1 cm 격자 (`phase1_rl/grid_soil.py` = `Terrain` 인터페이스 어댑터) | `terrain.py` torch 높이맵 1.56 cm |
+| 물리·제어 | 60 Hz (`I.PHYSICS_HZ`) × 3 = 0.05 s | 100 Hz × 5 |
+| 밸브 | `ValveBank(mode="worksite")` = `WorksiteValves` 배치판 (core 와 1e-4 rad) | `MeasuredValves` 배치판 |
+| 드라이브 | `hydraulics.WORKSITE_STIFFNESS·DAMPING·TORQUE` (`set_worksite_drives` 와 같다), PGS | `I.REAL_DRIVE_*`, TGS |
+| 차체 | 궤도–흙 접촉 힘으로 흙 위에 선다 (z 0.002), 단단한 것 = 지면 −0.20 · 패치 밖 apron · 트럭 적재함 콜라이더 | 보이지 않는 pad 위 |
+| 흙 힘 | `WorksiteContact` 다섯 링크 렌치 (궤도 반력·상부 접촉·버킷 절삭+적재) | 버킷 핀 렌치 하나 |
+| 트럭 | soil_grid 에 고정(왼쪽 45°) → **트럭 방위 무작위 = 차체 시작 yaw** ψ = 45° − β | 상자를 β 에 놓는다 |
+| 분석 격자 | soil 격자에서 잘라 낸 192² (±0.96 m) — E·RMSE·관측·목표면 | 128² (±1.0 m) |
+
+물리 step 순서는 teleop_real `--site` 와 같다: 밸브(직전 흙 토크) → 레버가 여는 날끝 속도 → soil_grid 한 step → 렌치 → PhysX.
+밸브 흙 토크 = 버킷 렌치의 관절 성분 + 상부–흙 토크의 선회 축 성분. 지형 생성은 예전 생성기(더미 모양·재질·매끄러운 목표면)를
+굴착기 좌표에서 돌려 ψ 만큼 돌려 쓴다(`grid_sample`). 스냅샷은 월드 격자 그대로(`frame: "world"`) + β + 목표면 — 예전 스냅샷도 읽는다.
+⚠️ Replay 스냅샷이 3 장(h·loose·design) × 192² half = 221 KB 라 `replay_capacity` 20000 이면 RAM ≈ 4.4 GB.
+torch 근사 몸체에서도 돈다(궤도 반력은 안 쓰고 버킷 렌치만). 예전 체크포인트를 새 흙에서 이어 가려면 `--set sim.soil_model=grid`
+(망 입력 크기는 같다 — 하위 32², 상위 64²).
+
+같은 날 고친 것: 예전 흙 `Terrain.snapshot/restore` 가 목표면을 버려 Step 3 재생·검증 지형의 목표면이 0 이었다 → 저장·복원.
+
+같은 날 검토 뒤 고친 것 (`tests/test_phase1_grid.py` 끝 3 개):
+- 보기 `view_phase1` = teleop_real `--site` 상세 그림: PC490 외형(`apply_pc490_appearance`, 단순 URDF 외형은 숨김)·실린더(같은 외형)·
+  무한궤도 그림(안 돈다)·버킷 속 흙 `soil_render.BucketFill`(예전 `BucketLoadVisual(stage, bucket)` 호출은 main-2 의 새 서명과 안 맞아
+  뷰어가 안 떴다). grid 흙 그림 = `phase1_view_scene.GridSoilView`(main-2 `HeightSoilScene(detail=True)`·`SoilDetail` 에 env 0 의
+  soil_grid 상태를 비춤, 그림용 site 콜라이더는 끔). lab7 정책 30 s GUI 캡처: 담기·트럭에 쏟는 흙 줄기 보임, 실측 ×0.86 ~ 1.35.
+- Isaac Lab 리셋 때 그 env 의 `permanent_wrench_composer` 를 먼저 비운다 — 안 비우면 `write_data_to_sim` 이 직전 흙 렌치를 다시 보냈다.
+- Terrain Replay 를 흙 모델을 바꿔 이어 가면(128² 높이맵 ↔ 192² grid) 섞인 항목이 `sample` 에서 터졌다 → 재개 때 지금 흙과
+  형식(`snap_key` = 좌표계·격자 크기)이 다른 항목은 버린다(로그에 수).
+- `GridTerrain.generate_cut(ids, dump_az)` 가 생성기 덩어리(128 env)마다 늘 `dump_az` 앞 행을 썼다 → 덩어리의 행.
+- 검증 절토 지형(`evaluate.site_source "cut"`)을 env 하나씩 시드 seed + env 번호로 만든다 — 예전엔 한 번에 뽑아 지형 k 가 함께
+  리셋한 env 수에 따라 달라 `view_phase1 --case k` 와 달랐다. ⚠️ 그래서 이 날 전의 `eval_phase1 --site cut` 결과와는 지형 묶음이
+  다르다(같은 시드라도). 학습 중 검증 세트(`trainer`)는 그대로.
 
 ## 두 백엔드
 - `isaaclab`: 실기 URDF 를 importer 로 USD 변환 → N 대 복제. 궤도가 보이지 않는 단단한 pad(윗면 z 0, μ 0.8) 위에 서고 지면

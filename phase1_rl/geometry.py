@@ -58,6 +58,23 @@ def quat_wxyz_to_matrix(q: torch.Tensor) -> torch.Tensor:
         torch.stack([2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)], -1)], -2)
 
 
+def matrix_to_quat_xyzw(R: torch.Tensor) -> torch.Tensor:
+    """회전 행렬 [...,3,3] → 단위 쿼터니언 (x, y, z, w) [...,4] (soil_grid·Isaac Lab 순서). 가지는 대각합 최대 쪽."""
+    m = R
+    t0 = 1 + m[..., 0, 0] + m[..., 1, 1] + m[..., 2, 2]
+    t1 = 1 + m[..., 0, 0] - m[..., 1, 1] - m[..., 2, 2]
+    t2 = 1 - m[..., 0, 0] + m[..., 1, 1] - m[..., 2, 2]
+    t3 = 1 - m[..., 0, 0] - m[..., 1, 1] + m[..., 2, 2]
+    cand = torch.stack([
+        torch.stack([m[..., 2, 1] - m[..., 1, 2], m[..., 0, 2] - m[..., 2, 0], m[..., 1, 0] - m[..., 0, 1], t0], -1),
+        torch.stack([t1, m[..., 0, 1] + m[..., 1, 0], m[..., 0, 2] + m[..., 2, 0], m[..., 2, 1] - m[..., 1, 2]], -1),
+        torch.stack([m[..., 0, 1] + m[..., 1, 0], t2, m[..., 1, 2] + m[..., 2, 1], m[..., 0, 2] - m[..., 2, 0]], -1),
+        torch.stack([m[..., 0, 2] + m[..., 2, 0], m[..., 1, 2] + m[..., 2, 1], t3, m[..., 1, 0] - m[..., 0, 1]], -1)], -2)
+    k = torch.stack([t0, t1, t2, t3], -1).argmax(-1)
+    q = torch.gather(cand, -2, k[..., None, None].expand(*k.shape, 1, 4)).squeeze(-2)
+    return q / q.norm(dim=-1, keepdim=True)
+
+
 def roll_pitch(R: torch.Tensor):
     """base 회전 → (roll, pitch) rad (Rz·Ry·Rx 분해, 작은 각에서 차체 들림·기울음)."""
     pitch = torch.asin(torch.clamp(-R[..., 2, 0], -1.0, 1.0))
@@ -146,6 +163,21 @@ class RealArm:
                for k in ("boom_pin", "stick_pin", "bucket_pin")]
         tau.append(torch.sum(torch.cross(point - fr["cab"], force, dim=-1) * az, -1))
         return torch.stack(tau, -1)
+
+    def wrench_torques(self, fr: dict, point: torch.Tensor, force: torch.Tensor, torque: torch.Tensor) -> torch.Tensor:
+        """버킷 링크 렌치 (작용점·힘·그 점 기준 토크 world) → 관절 일반화 힘 [N,4]. 순수 토크는 관절 축 성분이 그대로 든다."""
+        ay = fr["R_cab"][:, :, 1]
+        az = fr["base_R"][:, :, 2]
+        ty, tz = (torque * ay).sum(-1), (torque * az).sum(-1)
+        return self.joint_torques(fr, point, force) + torch.stack([ty, ty, ty, tz], -1)
+
+    @staticmethod
+    def link_poses(fr: dict) -> torch.Tensor:
+        """FK 프레임 → 링크 자세 [N,5,7] (real_shape.LINKS 순서 base_link·cab·boom·stick·bucket, xyz + 쿼터니언 xyzw).
+        URDF 링크 원점 = 관절 원점이라 FK 의 각 핀이 곧 링크 원점이다 (PhysX 없는 백엔드가 soil_grid 에 넘긴다)."""
+        ps = [fr["base_p"].expand_as(fr["cab"]), fr["cab"], fr["boom_pin"], fr["stick_pin"], fr["bucket_pin"]]
+        Rs = [fr["base_R"].expand_as(fr["R_cab"]), fr["R_cab"], fr["R_boom"], fr["R_stick"], fr["R_bucket"]]
+        return torch.cat([torch.stack(ps, 1), matrix_to_quat_xyzw(torch.stack(Rs, 1))], -1)
 
     def ik_pivot(self, r: torch.Tensor, z: torch.Tensor, pitch: torch.Tensor):
         """팔 평면 IK: 버킷 피벗을 선회축에서 수평 r, 높이 z 에, 버킷 절대 피치 = pitch (boom+stick+bucket)

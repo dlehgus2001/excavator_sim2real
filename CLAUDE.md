@@ -381,7 +381,7 @@ Isaac Sim 6.2 URDF importer(11-18 확인): ⚠️ 사용자 이름이 한글이�
 | 기능 | 파일 | 상태 |
 |---|---|---|
 | **기본: 실기 모형 텔레옵** | `sim_isaac/teleop_real.py`, `assets/urdf_real/` | 궤도로 지면에 서기·유압 밸브·관통 막기·PC490LC-11 디자인 v6·실시간 맞추기·**Tab 이동 모드(궤도 주행, 평지)**·**작업 모니터**(머신 가이던스, `excavator_core/guidance.py`). `--site cut|trench` = 높이맵 흙 절토·터파기(`excavator_core/soil_height.py`, 절토·터파기 모두 왼쪽 45° 덤프 상자 + T 트럭 교대). MPM 흙·brick·LiDAR 없음. 한계·토크·속도 보정 `[TODO]` |
-| **1차 연구: 절토 2 계층 RL** | `phase1_rl/`, `sim_isaac/phase1_isaaclab_backend.py`, `learning/train_phase1.py`·`eval_phase1.py` | 명세서 `Phase1_IsaacLab_RL_Spec.md` 구현(12-09). 학습·평가 = 절토(더미 모양·재질·위치 랜덤), 터파기 = 시험용. 하이퍼파라미터 `phase1_rl/config.py`, 알고리즘 `phase1_rl/ppo.py`. 백엔드 isaaclab(PhysX) / torch(근사). 규칙 배토(간격 10 cm·트럭 중앙·트럭 흙 리셋). 학습 현황판 `tools/phase1_dashboard.py`(실시간 그래프). 정책 보기 `learning/view_phase1.py`(Isaac GUI, 흙·트럭 메시 + teleop_real 과 같은 작업 모니터(`phase1_rl/guidance_bridge.py`, 12-11) · 보기 기본 더미는 학습 범위 위쪽 끝 0.12 ~ 0.16 m — 꼭대기는 흙 띠 0.35 ~ 0.85 m 양쪽 30° 깎기로 14.4 cm 상한(학습 지형도) — Lab 3.0 은 `visualizer=["kit"]` 라야 창이 열린다, env 1 개라 `--device cpu` 기본 — GPU 는 실시간 0.24 배; cpu + torch 스레드 1 + inference_mode + 뒤처지면 그리기 건너뛰기(최소 4 step 에 한 번)·흙 메시 5 Hz → 실측 ×0.96~1.0, 완화는 이웃 8 방향을 한 번 덧댄 조각으로 relax 25 → 10 ms). 학습 흙(`terrain.py`)은 core 흙과 같은 버킷 움직임에서 15 % 안(12-10 맞춤 — 옆판 폭·물리 step 마다 완화, 버킷 = 입만 열린 고체). Isaac Lab 1024 env = 10.4 GB·반복 17 s (RTX 5070). Codex `gpt-6.2-astra` high 검토 10 회(18 · 15 · 13 · 7 · 6 · 3 · 4 · 3 · 2 · 2 건) 반영. 학습 결과 아직 없음. **`docs/phase1_rl.md`** |
+| **1차 연구: 절토 2 계층 RL** | `phase1_rl/`, `sim_isaac/phase1_isaaclab_backend.py`, `learning/train_phase1.py`·`eval_phase1.py` | 명세서 `Phase1_IsaacLab_RL_Spec.md` 구현(12-09). 학습·평가 = 절토(더미 모양·재질·위치 랜덤), 터파기 = 시험용. 하이퍼파라미터 `phase1_rl/config.py`, 알고리즘 `phase1_rl/ppo.py`. 백엔드 isaaclab(PhysX) / torch(근사). 규칙 배토(간격 10 cm·트럭 중앙·트럭 흙 리셋). **흙 = main-2 `soil_grid`(12-13, `phase1_rl/grid_soil.py`, `sim.soil_model`)** — 예전 체크포인트는 예전 높이맵 흙. 학습 현황판 `tools/phase1_dashboard.py`(실시간 그래프). 정책 보기 `learning/view_phase1.py`(Isaac GUI, 흙·트럭 메시 + teleop_real 과 같은 작업 모니터(`phase1_rl/guidance_bridge.py`, 12-11) · 보기 기본 더미는 학습 범위 위쪽 끝 0.12 ~ 0.16 m — 꼭대기는 흙 띠 0.35 ~ 0.85 m 양쪽 30° 깎기로 14.4 cm 상한(학습 지형도) — Lab 3.0 은 `visualizer=["kit"]` 라야 창이 열린다, env 1 개라 `--device cpu` 기본 — GPU 는 실시간 0.24 배; cpu + torch 스레드 1 + inference_mode + 뒤처지면 그리기 건너뛰기(최소 4 step 에 한 번)·흙 메시 5 Hz → 실측 ×0.96~1.0, 완화는 이웃 8 방향을 한 번 덧댄 조각으로 relax 25 → 10 ms). 학습 흙(`terrain.py`)은 core 흙과 같은 버킷 움직임에서 15 % 안(12-10 맞춤 — 옆판 폭·물리 step 마다 완화, 버킷 = 입만 열린 고체). Isaac Lab 1024 env = 10.4 GB·반복 17 s (RTX 5070). Codex `gpt-6.2-astra` high 검토 10 회(18 · 15 · 13 · 7 · 6 · 3 · 4 · 3 · 2 · 2 건) 반영. 학습 결과 아직 없음. **`docs/phase1_rl.md`** |
 | brick(boulder) 상호작용 (실물 크기) | `sim_isaac/collect_boulder_demo.py` | 6.2.0 동작(GUI 확인). 키보드 텔레옵 scoop→swing→드롭존 dump, 데모 npz 저장 |
 | 관절 각도 센싱 | `excavator_core/sensors.py`, `sim_isaac/sim_sensors.py` | **흉내 수준으로 고정**(sim 관절값 → `JointState`). 엔코더 모델링은 각자 확장 |
 | 흙(MPM)–굴착기 상호작용 | `soil_mpm/solver.py`(Warp), `excavator_core/soil_mpm.py`, `sim_isaac/soil_mpm_scene.py`·`smoke_soil_mpm.py`·`teleop_soil_mpm.py`, `sim_isaac/isaaclab_soil_mpm_env.py`·`run_isaaclab_soil_mpm.py` | Kumar lab(UT Austin) CB-Geo Mohr-Coulomb·마찰 접촉 이식, 양방향 결합(버킷·스틱·붐·cab·차체 전부와 충돌, 11-01). Isaac Sim·Lab(4 env) 스크립트 사이클 통과(11 m³ 더미, 11-03 기본 = 건조·축축 중간 흙·실기 질량 ≈ 450 kg 하역). 키보드 텔레옵 GUI 확인(11-01, brick 과 같은 키 + B 리셋·C 자동 사이클·P 캡처·1/2/3 흙 재료). 재료 보정은 `[TODO]`. **`docs/soil_mpm.md`** |
@@ -392,6 +392,15 @@ brick 특성: 직육면체 5종(analytic box collider → 수백 개도 실시�
 loguniform)·밀도·마찰 조절, 분포는 데모 npz `dist` 에 기록. 자세한 노브는 스크립트 docstring.
 
 ## 1차 연구 RL (12-09) — 확정 사항
+- **흙·굴착기 = main-2 것(12-13, 사용자 "teleop_real --site trench 의 흙·굴착기로 바꿔줘", "새 흙·굴착기 모델은 수정하지 말고 이식,
+  학습은 다시")**: main-2 를 merge(7bf0e58, main-2 워크트리는 안 건드린다). `sim.soil_model` "grid" = `soil_grid`(Warp GPU 1 cm) +
+  `WorksiteValves` 배치판(`ValveBank(mode="worksite")`, core 와 1e-4 rad) + worksite 드라이브·PGS·60 Hz × 3 + 궤도–흙 접촉으로 선
+  free base + 다섯 링크 렌치(`WorksiteContact`) + 트럭·apron 콜라이더. 트럭은 soil_grid 에 고정(왼쪽 45°)이라 **트럭 방위 무작위 =
+  차체 시작 yaw**(`grid_soil.GridTerrain`, ψ = 45° − β; 커널은 안 고쳤다). 분석 격자 = soil 격자에서 잘라 낸 192²(±0.96 m).
+  새 학습(`train_phase1`)은 grid, 예전 체크포인트는 height(`from_checkpoint`) — 새 흙으로 이으려면 `--set sim.soil_model=grid`,
+  보기는 `view_phase1 --soil grid`(teleop_real `--site` 와 같은 PC490 외형·흙 그림). 자세한 표는 `docs/phase1_rl.md` '흙 모델'. 함께 고침: 예전 흙 스냅샷이 목표면을 버려 Step 3 재생·
+  검증 지형의 목표면이 0 이었다. 검토 뒤(12-13): 리셋 env 의 남은 흙 렌치 비우기 · 흙 모델이 다른 Replay 항목 버리기 · 덩어리별
+  덤프 방위 · `eval_phase1 --site cut` 지형을 env 하나씩 시드 seed + k 로(뷰어 `--case k` 와 같다 — 그 전 eval 결과와 지형 묶음이 다르다).
 - 하이퍼파라미터는 `phase1_rl/config.py` 한 곳(물리 상수는 계속 interface). 알고리즘을 바꿀 땐 `phase1_rl/ppo.py` 만.
 - Actor 에 적재량 없음(fill 은 정상 이탈 보상에만), Actor 에 IMU 피치·롤. **하위 Actor 에 절대 선회각 없음**(사용자 12-10 — 방향은
   Δθ_goal 로만; 넣었더니 더미가 늘 정면이라 지시를 무시했다, 반사실 기울기 0.04). Step 1 목표 30 % 는 ±60° 고르게, 방위 벌점은 흙 진입

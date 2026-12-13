@@ -27,6 +27,10 @@ from dataclasses import dataclass, field
 @dataclass
 class SimCfg:
     backend: str = "torch"          # "isaaclab" = Isaac Lab PhysX 굴착기(명세서 기본 학습) | "torch" = 순수 torch 근사(빠른 디버깅·테스트)
+    soil_model: str = "height"      # "grid" = main-2 soil_grid (Warp GPU 1 cm 격자, teleop_real --site 와 같은 흙·궤도–흙 접촉·트럭,
+                                    #   12-13 사용자 "학습 흙·굴착기를 이거로") — 물리 60 Hz (I.PHYSICS_HZ) × 3 = 제어 0.05 s,
+                                    #   분석 격자 terrain.grid_n_soil 칸 1 cm, 밸브 = WorksiteValves, 드라이브 = hydraulics.WORKSITE_*.
+                                    # "height" = 예전 torch 높이맵 흙 (12-09 ~ 12-11 체크포인트·테스트). 새 학습(train_phase1)은 grid
     num_envs: int = 1024            # [SPEC] 1,000+ 병렬 환경 (Isaac Lab 은 VRAM 에 맞춰 줄인다)
     device: str = "cuda:0"
     physics_dt: float = 0.01        # [SPEC] 액추에이터 100~200 Hz → 100 Hz (실기 밸브 명령 주기 I.REAL_CMD_HZ 와 같다)
@@ -54,6 +58,7 @@ class SimCfg:
 class TerrainCfg:
     grid_n: int = 128               # [SPEC 예] 원본 지형 격자 128 × 128 (흙·보상·RMSE 는 이 해상도)
     extent_m: float = 2.0           # 선회축 중심 정사각형 한 변 (날끝 지면 도달 0.9 m + 여유) → 칸 1.56 cm
+    grid_n_soil: int = 192          # soil_model "grid": 분석 격자 = soil 격자(1 cm)에서 잘라 낸 192 × 192 칸 (±0.96 m, high_obs_n 배수)
     high_obs_n: int = 64            # [SPEC] 상위 관측 64 × 64 (평균 풀링)
     low_obs_n: int = 32             # [SPEC] 하위 관측 32 × 32 (회전 정렬·전방 크롭)
     low_r_min_m: float = 0.05       # [SPEC R_min] 하위 크롭: 선회축에서 앞으로 (실기 지면 날끝 도달 ≈ 0.06 m)
@@ -364,7 +369,9 @@ class Phase1Cfg:
         for sec in ("low_net", "high_net"):
             if "log_std_min" not in d.get(sec, {}):
                 getattr(cfg, sec).log_std_min = -5.0
-        return cfg
+        if "soil_model" not in d.get("sim", {}):
+            cfg.sim.soil_model = "height"
+        return apply_soil_model(cfg)
 
     @staticmethod
     def load(path) -> "Phase1Cfg":
@@ -372,10 +379,27 @@ class Phase1Cfg:
             return Phase1Cfg().update(json.load(f))
 
 
+def apply_soil_model(cfg: Phase1Cfg) -> Phase1Cfg:
+    """soil_model 이 정하는 값 맞추기 (여러 번 불러도 같다). grid: 물리 주기 = soil_grid 주기(I.PHYSICS_HZ), 제어 주기 0.05 s 에
+    가장 가까운 decimation, 분석 격자 = grid_n_soil × 1 cm."""
+    if cfg.sim.soil_model not in ("height", "grid"):
+        raise ValueError(f"sim.soil_model {cfg.sim.soil_model!r} (height | grid)")
+    if cfg.sim.soil_model == "grid":
+        from excavator_core import interface as I
+        ctrl = 0.05
+        cfg.sim.physics_dt = 1.0 / float(I.PHYSICS_HZ)
+        cfg.sim.decimation = max(1, round(ctrl / cfg.sim.physics_dt))
+        cfg.sim.soil_every = 1
+        cfg.terrain.grid_n = int(cfg.terrain.grid_n_soil)
+        cfg.terrain.extent_m = cfg.terrain.grid_n * float(I.REAL_SOIL_RES_M)
+    return cfg
+
+
 def make_cfg(config_path=None, overrides=(), base: Phase1Cfg | None = None) -> Phase1Cfg:
     cfg = base if base is not None else (Phase1Cfg.load(config_path) if config_path else Phase1Cfg())
     for s in overrides or ():
         cfg.set(s)
+    apply_soil_model(cfg)
     if cfg.sim.decimation < 1 or cfg.sim.physics_dt <= 0:
         raise ValueError("physics_dt > 0, decimation ≥ 1")
     if cfg.error.w_over <= cfg.error.w_under:

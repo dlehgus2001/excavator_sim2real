@@ -160,9 +160,12 @@ def site_source(env: Phase1Env, site: str, seed: int = 12345, material: str = "d
     t = env.terrain
     if site == "cut":
         def src(ids):
+            # env 하나씩 시드 seed + env 번호로 (12-13 검토): 예전엔 한 번에 뽑아 지형 k 가 함께 리셋한 env 수에 따라 달라져
+            # view_phase1 --case k (env 하나, 시드 seed + k) 와 다른 지형이 나왔다
             g = t.gen
-            t.gen = torch.Generator(device="cpu").manual_seed(seed + int(ids[0]))
-            t.generate_cut(ids)
+            for i in torch.as_tensor(ids).reshape(-1).tolist():
+                t.gen = torch.Generator(device="cpu").manual_seed(seed + int(i))
+                t.generate_cut(torch.tensor([i], device=t.device))
             t.gen = g
         return src
     if site == "cut_nominal":

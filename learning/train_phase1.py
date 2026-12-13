@@ -8,6 +8,8 @@
     ... --steps 1            ... --steps 23 --resume runs/phase1/lab/step1.pt
     ... --set low_ppo.learning_rate=1e-4 --set reward_low.w_f=2 --config my.json
 
+새 학습의 흙 = main-2 soil_grid (sim.soil_model grid, 12-13 — teleop_real --site 와 같은 흙·밸브·궤도–흙 접촉). 예전
+체크포인트를 --resume 하면 그 체크포인트의 흙(height)을 쓴다 — 새 흙으로 이어 가려면 --set sim.soil_model=grid.
 학습·검증 지형은 절토(cut)뿐이다 (더미 모양·흙 재질·더미 위치를 굴착 가능 범위에서 랜덤). 터파기는 eval_phase1.py --site trench.
 """
 import argparse
@@ -79,6 +81,7 @@ def main():
         else:
             cfg = Phase1Cfg()
             cfg.sim.backend = "isaaclab"                 # 명세서 학습 백엔드 (Phase1Cfg 기본 torch 는 테스트·디버깅용)
+            cfg.sim.soil_model = "grid"                  # 12-13: main-2 soil_grid 흙·WorksiteValves (예전 흙은 --set sim.soil_model=height)
         cfg_json = json.loads(pathlib.Path(a.config).read_text(encoding="utf-8")) if a.config else {}
         cfg.update(cfg_json)
         sets = list(a.set)

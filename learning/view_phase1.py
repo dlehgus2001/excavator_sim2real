@@ -53,6 +53,8 @@ def main():
     p.add_argument("--once", action="store_true", help="지형 하나만")
     p.add_argument("--seconds", type=float, default=None, help="이 sim 시간(초) 뒤 끝 (점검용)")
     p.add_argument("--shot", default=None, help="이 폴더(영문 경로)에 화면을 5 sim 초마다 PNG 로 (점검용)")
+    p.add_argument("--soil", choices=["auto", "grid", "height"], default="auto",
+                   help="흙: auto = 체크포인트 것 (새 학습 grid = main-2 soil_grid, 12-11 이전 height), grid·height 로 바꿔 보기")
     p.add_argument("--tmp", default="C:/isaac_tmp")
     p.add_argument("--device", default="cpu",
                    help="물리·흙 장치. env 1 개는 cpu 가 빠르다 (12-10 실측 제어 step 50 ms 에 cuda 206 ms = 실시간 0.24 배, cpu 29 ms)")
@@ -71,6 +73,10 @@ def main():
     if ck and not trained_high and policy in ("learned", "rule_low_learned_high"):
         print("경고: 이 체크포인트는 상위를 학습한 적이 없다 - 상위 정책은 무작위다")
     cfg = Phase1Cfg.from_checkpoint(ck["cfg"]) if ck else Phase1Cfg()
+    if a.soil != "auto":
+        cfg.sim.soil_model = a.soil
+    elif not ck:
+        cfg.sim.soil_model = "grid"
     cfg.sim.num_envs = 1
     cfg.sim.backend = "isaaclab"
     cfg.sim.device = a.device
@@ -98,9 +104,12 @@ def run(a, cfg, ck, policy, app):
     from phase1_rl.evaluate import load_actors, policy_fns, site_source
     from phase1_rl.geometry import roll_pitch
     from phase1_rl.task import DUMP, LOW, Phase1Env
-    from phase1_view_scene import Phase1SoilView
-    from real_visuals import HydCylinders, polish_materials
-    from soil_height_scene import BucketLoadVisual
+    from pathlib import Path
+    from excavator_core import real_shape as RS
+    from phase1_view_scene import GridSoilView, Phase1SoilView
+    from real_visuals import HydCylinders, apply_pc490_appearance
+    from soil_render import BucketFill
+    from teleop_real import find_link_prim
 
     env = Phase1Env(cfg, app=app)
     m = env.machine
@@ -131,11 +140,20 @@ def run(a, cfg, ck, policy, app):
 
     stage = omni.usd.get_context().get_stage()
     origin = m.origins[0].cpu().numpy()
-    view = Phase1SoilView(stage, t, 0, origin)
-    load_vis = BucketLoadVisual(stage, env.arm.bucket)
-    cyl = HydCylinders(stage)
-    print(f"  재질 손질: {polish_materials(stage)} 개")
-    body = {k: m.robot.find_bodies(k)[0][0] for k in ("cab", "boom", "stick", "bucket")}
+    # 외형 = teleop_real --site 의 상세 그림 (12-13 검토: 예전 단순 외형·BucketLoadVisual 예전 호출로 뷰어가 안 떴다)
+    #   PC490 상세 외형(assets/pc490 → 링크 visual 교체) + 실린더(같은 외형 USD) + 무한궤도 그림 + 버킷 속 흙(BucketFill)
+    bodies = [find_link_prim(stage, link) for link in RS.LINKS]
+    jacket = apply_pc490_appearance(stage, Path(m.usd_path).parent, bodies)
+    try:
+        from crawler_visuals import CrawlerVisuals
+        CrawlerVisuals(find_link_prim(stage, "base_link"))            # 궤도는 안 돈다 (Phase 1 은 주행 명령 없음)
+    except Exception as exc:
+        print("  무한궤도 그림 없음:", repr(exc))
+    cyl = HydCylinders(stage, jacket=jacket)
+    load_vis = BucketFill(stage, env.arm.bucket, find_link_prim(stage, "bucket"))
+    # 흙 그림: grid = teleop_real --site 와 같은 흙 표면·흙 덩이·날아가는 흙 (main-2 그림), height = 예전 높이맵 메시
+    view = GridSoilView(stage, t, 0, origin) if env.grid else Phase1SoilView(stage, t, 0, origin)
+    body = {k: m.robot.find_bodies(k)[0][0] for k in ("base_link", "cab", "boom", "stick", "bucket")}
     guide = monitor = None
     if not a.no_monitor:                                     # 작업 모니터 (teleop_real 과 같은 창 · core guidance 그림)
         try:
@@ -221,6 +239,8 @@ def run(a, cfg, ck, policy, app):
         if soil_now:
             view.update()
             soil_w, soil_force = time.perf_counter(), False
+        elif draw and hasattr(view, "update_stream"):
+            view.update_stream()                             # 쏟는 흙은 그릴 때마다
         if draw:
             since_draw = 0
             L = links()
@@ -232,7 +252,7 @@ def run(a, cfg, ck, policy, app):
                 gr = guide.read(L, origin)
                 monitor.update(gr, guide.guide.render(gr) if soil_now else None)
             cyl.update(L)
-            load_vis.update(*L["bucket"], float(t.load[0]))
+            load_vis.update(L["bucket"][0], float(t.load[0]))
             roll, pitch = roll_pitch(m.base_R)
             ph = "scoop" if int(env.phase[0]) == LOW else "dump:" + DUMP_NAMES[min(int(env.dphase[0]), 5)]
             hud.set(f"terrain #{state['shown']}  scoop {int(env.scoop_idx[0]) + (1 if int(env.phase[0]) == LOW else 0)}  [{ph}]",
