@@ -8,7 +8,7 @@ import numpy as np
 import warp as wp
 
 from excavator_core import interface as I, real_shape as RS
-from .kernels import FREE, GRAVITY, RUT, SWELL, Grid, Soil, at, height, inside, wake
+from .kernels import FREE, GRAVITY, RUT, SWELL, Grid, Soil, at, bucket_moment, height, inside, wake
 
 wp.set_module_options({"enable_backward": False})
 CX = float(I.REAL_TRACK_CENTER_X_M)
@@ -237,8 +237,7 @@ def solve_contacts(s: Soil, tr: Tracks, dt: float, passes: int):
     w = tr.omega[e]
     v = tr.v[e] + wp.cross(w, c - R * tr.com[0])
     v += dt * (wp.vec3(0., 0., -GRAVITY) + (s.force[e] + s.weight[e]) / MASS)
-    w += dt * (inv * (wp.cross(s.point[e] - base - c, s.force[e]) +
-                      wp.cross(s.center[e] - base - c, s.weight[e])))
+    w += dt * (inv * bucket_moment(s, e, base + c))
     heading = R * wp.vec3(1., 0., 0.)
     up = R * wp.vec3(0., 0., 1.)
     cab_dir = wp.transpose(R) * (tr.R[e, 1] * wp.vec3(1., 0., 0.))

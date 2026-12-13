@@ -2,13 +2,15 @@
 from __future__ import annotations
 
 import os
+from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 import tempfile
 
 import numpy as np
 import warp as wp
 
-from excavator_core import interface as I, soil_height as SH
+from excavator_core import interface as I, real_shape as shape, soil_height as SH
 from . import kernels as k
 
 
@@ -39,6 +41,43 @@ def material_row(p: SH.SoilParams):
     kp = np.tan(np.radians(45. + p.friction_deg * .5)) ** 2
     return np.array([p.density, p.cohesion_pa, kp, tangent, p.swell, p.stand_height,
                      k.B.heap_volume(tangent)], np.float32)
+
+
+@lru_cache(maxsize=1)
+def _side_faces():
+    """Shared quadrature mesh of one cheek and the five leading tooth faces.
+
+    The normal is the local y axis. The opposite cheek and opposite tooth
+    faces are mirror images. Use the open side profile, excluding the empty
+    space between the heel of the teeth and the tips.
+    """
+    outline = shape.bucket_side_profile()
+    todo = list(outline[shape.triangulate(outline)])
+    faces = []
+    while todo:
+        triangle = todo.pop()
+        lengths = np.linalg.norm(triangle - np.roll(triangle, -1, axis=0), axis=1)
+        # Subdivide the original concave profile once on the host. The
+        # terrain is interpolated locally over each small triangle.
+        if lengths.max() > .025:
+            a, b, c = np.roll(triangle, -int(lengths.argmax()), axis=0)
+            m = .5 * (a + b)
+            todo.extend((np.array([a, m, c]), np.array([m, b, c])))
+        else:
+            faces.append(np.insert(triangle, 1, k.HALF, axis=1))
+    # Use the triangular ends of the original tooth meshes. The shanks
+    # extend inside the wrap, so trim them at the cutting edge.
+    vertices, indices = shape.bucket_parts()["teeth"]
+    triangles = vertices[indices]
+    normal = np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0])
+    tip, root = k.B.poly[:2]
+    axis = root - tip
+    for wedge in triangles[normal[:, 1] > 0.]:
+        v = wedge[:, [0, 2]] - tip
+        t = (v @ axis) / (axis @ axis)
+        wedge[:, [0, 2]] = tip + v / np.maximum(1., t[:, None])
+        faces.append(wedge)
+    return np.asarray(faces, dtype=np.float32)
 
 
 def _grid(field, floor, n, device, dt):
@@ -92,6 +131,7 @@ class SoilBatch:
         b = k.B
         profile = np.c_[b.poly[:, 0], np.zeros(len(b.poly)), b.poly[:, 1]]
         s.profile = wp.array(profile, dtype=wp.vec3, device=self.device)
+        s.faces = wp.array(_side_faces(), dtype=wp.vec3, device=self.device)
         self.initial = wp.array(self.site.h0, dtype=float, device=self.device)
 
         def buf(dtype, *shape):
@@ -99,16 +139,20 @@ class SoilBatch:
 
         self.pin, self.rotation, self.intent = buf(wp.vec3), buf(wp.mat33), buf(wp.vec3)
         s.params = buf(float, 7)
-        s.sums, s.ledger = buf(float, 10), buf(wp.float64, 10)
+        s.sums, s.ledger = buf(float, k.SUM_COUNT), buf(wp.float64, 10)
         s.valid, s.age = buf(int), buf(int)
         s.last_p, s.last_R = buf(wp.vec3), buf(wp.mat33)
         s.last_v, s.accel, s.resistance = buf(wp.vec3), buf(wp.vec3), buf(wp.vec3)
         s.load, s.strain = buf(float), buf(wp.vec2)
         s.bounds, s.velocity_tip = buf(wp.vec4), buf(wp.vec3)
         self.window = 2 * int(np.ceil((np.hypot(I.REAL_TIP_LEN_M, k.HALF) + .08) / f.res)) + 1
-        s.scratch = buf(wp.vec2, self.window, self.window)
+        s.scratch = buf(wp.vec3, self.window, self.window)
         s.packet, s.velocity = buf(wp.vec4, k.SLOTS), buf(wp.vec3, k.SLOTS)
         s.force, s.point = buf(wp.vec3), buf(wp.vec3)
+        s.flanks = buf(wp.vec4, 2)
+        s.sweep, s.stroke = buf(wp.vec3), buf(wp.vec3)
+        s.engaged, s.drag = buf(float), buf(float)
+        s.side_force, s.side_point = buf(wp.vec3), buf(wp.vec3)
         s.weight, s.center = buf(wp.vec3), buf(wp.vec3)
         s.result = buf(wp.vec4)
         self.ids = wp.array(np.arange(self.n, dtype=np.int32), device=self.device)
@@ -199,6 +243,8 @@ class SoilBatch:
         self._launch(k.prepare, self.n, s, self.pin, self.rotation, self.dt)
         self._launch(k.release, s.scratch.shape, s)
         self._launch(k.inspect_cut, s.scratch.shape, *args, self.dt)
+        self._launch(k.spread_targets, s.scratch.shape, s, self.pin, self.rotation, self.dt)
+        self._launch(k.inspect_flanks, (self.n, 2, s.faces.shape[0]), s, self.pin, self.rotation)
         self._launch(k.cut_balance, self.n, *args, self.dt)
         self._launch(k.move_cut, s.scratch.shape, s, self.pin)
         self._launch(k.spill, self.n, s, self.pin, self.rotation, self.dt)
@@ -213,6 +259,19 @@ class SoilBatch:
 
 TOTALS = ("cut_bank_m3", "cut_loose_m3", "swell_m3", "taken_m3", "pushed_m3",
           "spilled_m3", "boxed_m3", "box_overflow_m3", "outside_m3", "rut_m3")
+
+
+@dataclass
+class GridContact(SH.SoilContact):
+    """Keep the reported net cutting force while applying the correct moments."""
+    side_force: np.ndarray | None = None
+    side_point: np.ndarray | None = None
+
+    def wrenches(self):
+        if self.side_force is None or not self.side_force.any():
+            return super().wrenches()
+        return [(self.cut_point, self.cut_force - self.side_force),
+                (self.side_point, self.side_force), (self.load_point, self.load_force)]
 
 
 class WorksiteSoil:
@@ -236,6 +295,7 @@ class WorksiteSoil:
         self._totals = s.ledger.numpy()[0]
         self._result = s.result.numpy()[0]
         self._forces = [v.numpy()[0] for v in (s.force, s.point, s.weight, s.center)]
+        self._side_force, self._side_point = s.side_force.numpy()[0], s.side_point.numpy()[0]
         self.last = None
 
     @property
@@ -300,6 +360,13 @@ class WorksiteSoil:
         self.s.valid.zero_()
         self.s.resistance.zero_()
         self.s.strain.zero_()
+        self.s.flanks.zero_()
+        self.s.sweep.zero_()
+        self.s.stroke.zero_()
+        self.s.engaged.zero_()
+        self.s.drag.zero_()
+        self.s.side_force.zero_()
+        self.s.side_point.zero_()
         self.s.accel.zero_()
         self.s.ground.next_active.fill_(3)
 
@@ -312,6 +379,7 @@ class WorksiteSoil:
         self.site.box.field.version += int(self._changed[1][0])
         self.site.box.overflow_m3 = float(self._totals[k.OVERFLOW])
         d, take, push, spill = map(float, self._result)
-        self.last = SH.SoilContact(*(a.astype(float) for a in self._forces), depth_m=d,
-                                   taken_m3=take, pushed_m3=push, spilled_m3=spill)
+        self.last = GridContact(*(a.astype(float) for a in self._forces), depth_m=d,
+                                taken_m3=take, pushed_m3=push, spilled_m3=spill,
+                                side_force=self._side_force.astype(float), side_point=self._side_point.astype(float))
         return self.last

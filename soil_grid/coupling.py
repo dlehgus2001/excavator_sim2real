@@ -6,7 +6,7 @@ the poses. Only external wrenches go back to it, in world axes and SI units.
 import warp as wp
 
 from excavator_core.real_shape import LINKS
-from .kernels import Soil
+from .kernels import Soil, bucket_moment
 from .tracks import TrackContact, Tracks
 
 wp.set_module_options({"enable_backward": False})
@@ -54,10 +54,10 @@ def _wrenches(s: Soil, tr: Tracks, tf: wp.array3d(dtype=float), forces: wp.array
     torques[e, 0] = tr.torque[e]
     forces[e, 1] = tr.upper_force[e]
     torques[e, 1] = tr.upper_torque[e]
-    # Cutting pressure and weight act at different points on the bucket.
+    # The cutting edge, side plates and payload have separate moment arms.
     pin = tr.p[e, 4]
     forces[e, 4] = s.force[e] + s.weight[e]
-    torques[e, 4] = wp.cross(s.point[e] - pin, s.force[e]) + wp.cross(s.center[e] - pin, s.weight[e])
+    torques[e, 4] = bucket_moment(s, e, pin)
 
 
 class WorksiteContact:
