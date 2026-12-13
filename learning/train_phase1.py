@@ -7,6 +7,8 @@
     # 단계만 / 이어서 / 하이퍼파라미터 덮어쓰기
     ... --steps 1            ... --steps 23 --resume runs/phase1/lab/step1.pt
     ... --set low_ppo.learning_rate=1e-4 --set reward_low.w_f=2 --config my.json
+    # 하위는 새 흙에서 처음부터, Step 1 지시는 예전 Step 2 상위가 (12-13), Step 2 는 그 상위에서 이어 학습
+    ... --init-high runs/phase1/lab7_s2/high_best.pt --set protocol.step1_high_goal_frac=1 --steps 12
 
 새 학습의 흙 = main-2 soil_grid (sim.soil_model grid, 12-13 — teleop_real --site 와 같은 흙·밸브·궤도–흙 접촉). 예전
 체크포인트를 --resume 하면 그 체크포인트의 흙(height)을 쓴다 — 새 흙으로 이어 가려면 --set sim.soil_model=grid.
@@ -37,6 +39,9 @@ def main():
     p.add_argument("--resume", default=None, help="체크포인트 .pt (가중치·설정·Terrain Replay). 설정은 체크포인트 것 + --config/--set 덮어쓰기")
     p.add_argument("--config", default=None, help="JSON 설정 (일부 키만)")
     p.add_argument("--set", action="append", default=[], help="section.key=value (여러 번)")
+    p.add_argument("--init-high", default=None,
+                   help="상위 망 가중치만 이 체크포인트에서 (하위는 처음부터, 옵티마이저·Replay 새로). 상위 망 설정·θ_max 는 체크포인트 것. "
+                        "Step 1 지시를 이 상위가 내게 하려면 --set protocol.step1_high_goal_frac=1")
     p.add_argument("--reset-plateau", action="store_true",
                    help="--resume 때 체크포인트의 검증 기록(정체 판정용)을 비운다 — 같은 보상으로 이어 학습하되 예전 최고점과 비교하지 않게")
     p.add_argument("--gui", action="store_true", help="isaaclab: 창 띄우기")
@@ -82,6 +87,17 @@ def main():
             cfg = Phase1Cfg()
             cfg.sim.backend = "isaaclab"                 # 명세서 학습 백엔드 (Phase1Cfg 기본 torch 는 테스트·디버깅용)
             cfg.sim.soil_model = "grid"                  # 12-13: main-2 soil_grid 흙·WorksiteValves (예전 흙은 --set sim.soil_model=height)
+        init_ck = None
+        if a.init_high:
+            if a.resume:
+                raise SystemExit("--init-high 와 --resume 은 같이 못 쓴다 (--resume 은 하위·상위 모두 이어 간다)")
+            import torch
+            init_ck = torch.load(a.init_high, map_location="cpu", weights_only=False)
+            old = Phase1Cfg.from_checkpoint(init_ck["cfg"])
+            cfg.high_net = old.high_net                  # 망 모양·tanh·표준편차 하한이 가중치와 맞게
+            if old.low_task.goal_max_deg != cfg.low_task.goal_max_deg:
+                print(f"[init-high] θ_max {cfg.low_task.goal_max_deg} → {old.low_task.goal_max_deg}° (상위 출력의 뜻을 같게)", flush=True)
+                cfg.low_task.goal_max_deg = old.low_task.goal_max_deg
         cfg_json = json.loads(pathlib.Path(a.config).read_text(encoding="utf-8")) if a.config else {}
         cfg.update(cfg_json)
         sets = list(a.set)
@@ -98,6 +114,9 @@ def main():
                               **({"visualizer": ["kit"]} if a.gui else {})).app  # Isaac Lab 3.0: 창은 visualizer kit 을 줘야 열린다 (headless=False 만으론 조용히 헤드리스)
         from phase1_rl.trainer import Trainer
         tr = Trainer(cfg, out, app=app, lock=lock)
+        if init_ck is not None:
+            tr.init_high(init_ck, a.init_high)
+            del init_ck
         if a.resume:
             # 명시한 학습률(--set 또는 --config)은 옵티마이저 복원 뒤 적용
             lr = {}

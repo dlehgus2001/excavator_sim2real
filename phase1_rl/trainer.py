@@ -304,6 +304,28 @@ class Trainer:
         if len(n_ids):
             self._cut_source(n_ids)
 
+    def _step1_goal(self, ids):
+        """Step 1 θ_goal: protocol.step1_high_goal_frac 비율은 얼린 상위가, 나머지는 명세서 샘플(sample_goal)."""
+        g = self._high_goal(ids)
+        frac = self.cfg.protocol.step1_high_goal_frac
+        if frac < 1.0:
+            own = torch.rand(len(ids), device=g.device) >= frac
+            if own.any():
+                g[own] = self.env.sample_goal(ids[own.to(ids.device)]).to(g.dtype)
+        return g
+
+    def init_high(self, ck: dict, path=""):
+        """상위 망 가중치만 체크포인트에서 (하위 망·옵티마이저·Replay·검증 기록은 새로). 12-13 사용자: 하위를 새 흙에서 처음부터 학습하며
+        예전 Step 2 상위가 지시를 낸다. 설정(high_net·goal_max_deg)은 train_phase1 이 체크포인트 것으로 맞춘 뒤 Trainer 를 만든다."""
+        from .networks import split_height_channels
+        sd, ch = split_height_channels(ck["high"], self.high.actor.enc.conv[0].in_channels)
+        try:
+            self.high.load_state_dict(sd)
+        except RuntimeError as e:
+            raise SystemExit(f"--init-high {path}: 상위 망 형식이 지금 망과 다르다\n{str(e)[:300]}")
+        _say(f"[init-high] 상위 망을 {path} 에서 (상위 학습 {int(ck.get('iters', {}).get('high', 0))} 반복분"
+             f"{' · 맵 채널 옮김' if ch else ''}) - 하위는 처음부터")
+
     def _high_goal(self, ids):
         """Step 3 하위: θ_goal 을 얼린 상위 정책이 (평균 행동) 고른다 — 공진화."""
         with torch.no_grad():
@@ -375,7 +397,8 @@ class Trainer:
                 obs = env.low_obs()
                 ep["r"].zero_()
                 ramped = cfg.reward_low.w_entry <= 0 or entry_weight(self.iters["low"], cfg.reward_low) >= 1.0
-                if self._low_passed(v) and self._plateau("low") and ramped:                    # 진입 벌점이 다 켜지기 전엔 전환 안 함 (지시 추종을 다 배우기 전)
+                if (self._low_passed(v) and self._plateau("low") and ramped
+                        and (phase != "step1" or it + 1 >= cfg.protocol.step1_min_iters)):                    # 진입 벌점이 다 켜지기 전엔 전환 안 함 (지시 추종을 다 배우기 전)
                     self.log(f"{phase}/switch", {"reason": "success+plateau", "iter": self.iters["low"]})
                     passed = True
                     break
@@ -723,7 +746,8 @@ class Trainer:
     def run(self, steps=("1", "2", "3")):
         p = self.cfg.protocol
         if "1" in steps:
-            r = self.train_low(p.step1_max_iters, phase="step1")
+            r = self.train_low(p.step1_max_iters, phase="step1",
+                               goal_source=self._step1_goal if p.step1_high_goal_frac > 0 else None)
             self.save("step1")
             if not r["passed"] and p.require_pass:
                 self.log("step1/stop", {"reason": "전환 기준 미달 (성공률·정체) — 최대 반복 소진", "iter": self.iters["low"]})

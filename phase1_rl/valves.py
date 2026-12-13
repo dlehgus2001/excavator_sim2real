@@ -120,6 +120,12 @@ class ValveBank:
     def _rand(self, shape, lo, hi):
         return lo + (hi - lo) * torch.rand(shape, generator=self.gen).to(self.device)
 
+    @property
+    def slew_stop_s(self) -> float:
+        """레버를 놓은 뒤 선회가 더 가는 각 ≈ 지금 선회 속도 × 이 시간 [s] (같은 τ 의 1 차 지연 두 단 → 2τ).
+        worksite = 2 × hydraulics._SLEW_TAU (0.33 s), measured = 예전 스풀 2 × TELEOP_VALVE_TAU_S (0.2 s). 규칙 배토가 쓴다."""
+        return 2.0 * (H._SLEW_TAU if self.mode == "worksite" else I.TELEOP_VALVE_TAU_S)
+
     def reset(self, ids: torch.Tensor, q: torch.Tensor):
         self.target[ids] = q
         self.hist[ids] = 0.0

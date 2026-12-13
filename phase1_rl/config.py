@@ -145,6 +145,11 @@ class LowTaskCfg:
     imu_noise_deg: float = 0.0      # actor 피치·롤(IMU) 측정 잡음 표준편차 (도). 실기 IMU 사양으로 [TODO]
     empty_exit_continue: bool = True    # Step 1·3 (low 모드): 빈 버킷(dump.min_fill 미만)으로 정상 이탈하면 지형·자세를 그대로 두고 새 지시로
                                     # 다음 스쿱 (hrl 에서 배토를 건너뛰고 그 자리에서 이어 가는 것과 같은 시작 상태를 하위가 배우게, 12-11)
+    continue_terrain: float = 0.0   # Step 1·3 (low 모드): 흙을 담고 정상 이탈하면 이 확률로 지형을 그대로 두고 다음 스쿱 (12-13 사용자 —
+                                    # Step 1 이 첫 스쿱(새 더미)만 배워 낮아지고 흐트러진 더미·마무리 평탄화가 부족했다). 버킷 흙은 실어 보낸
+                                    # 것으로 센다(배토 동작은 건너뜀), 자세는 리셋 때처럼 준비 자세(배토 방위 시작 확률 그대로), 새 지시.
+                                    # 지형을 새로 뽑는 때: 완수(high_task.done_rmse_m·done_outside_m3) · 이 지형 스쿱 high_task.max_scoops ·
+                                    # 연속 무진전 high_task.stall_scoops · 실패·시간 초과. 0 = 예전(정상 이탈마다 새 지형)
 
 
 @dataclass
@@ -216,6 +221,10 @@ class DumpCfg:
     kp: float = 3.0                 # 관절 P 제어 이득 (rad 오차 → 밸브 비율)
     min_cmd: float = 0.35           # 오차가 tol/2 넘으면 더하는 최소 명령 (밸브 데드존 넘기)
     tol_rad: float = 0.05
+    swing_lead: float = 0.75        # 선회만: 오차에서 '지금 속도로 멈출 때까지 더 갈 각'(ω × valves.slew_stop_s × 이 값)을 빼고 레버를 정한다
+                                    # (12-13 사용자 "IK 덤프에서 좌우로 왔다갔다" — 새 선회 밸브(두 단 τ 0.165 s)는 놓은 뒤 0.33 s 를 더 가
+                                    # P + 최소 명령이 목표를 지나쳐 덤프 한 번에 방향이 10.7 번 바뀌었다, 예전 밸브 3.1).
+                                    # 규칙 상·하위 torch 16 env 실측: 0.75 → 0.58 번(최대 2) · 1.0 → 1.2 ~ 1.4 번(최대 11) · 1.5 → 8.2 번. 0 = 예전 그대로
     phase_timeout_s: float = 6.0
     open_hold_s: float = 1.2
 
@@ -278,6 +287,10 @@ def _high_ppo():
 class ProtocolCfg:
     step1_max_iters: int = 3000     # Step 1 하위 단독 최대 반복 (rollout 1 회 = 1 반복)
     step2_max_iters: int = 300      # Step 2 상위 최대 갱신 횟수
+    step1_high_goal_frac: float = 0.0   # Step 1 θ_goal 중 얼린 상위 정책(평균 행동)이 내는 비율, 나머지는 sample_goal (12-13 사용자 —
+                                    # 새 흙에서 하위를 처음부터, 지시는 예전 Step 2 상위가: train_phase1 --init-high 와 함께). 0 = 명세서 Step 1
+    step1_min_iters: int = 0        # 이번 실행의 Step 1 이 이만큼 돌기 전엔 전환 기준을 채워도 Step 2 로 안 넘어간다 (12-13 — 이어 학습할 때.
+                                    # 검증은 첫 스쿱 지형이라 이어 파기를 배우는 동안에도 바로 통과할 수 있다)
     step3_rounds: int = 3           # [SPEC] 교대 라운드 (통상 2~3)
     step3_low_iters: int = 500
     step3_high_iters: int = 100

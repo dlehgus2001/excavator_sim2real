@@ -282,6 +282,11 @@ class Terrain:
         self.E0[ids] = self.error()[ids]
         self.V0[ids] = self.remaining_m3()[ids]
 
+    def ship_bucket(self, ids):
+        """버킷 흙을 실어 보낸 것으로 센다 (배토 동작 없이 — low_task.continue_terrain)."""
+        self.shipped_m3[ids] = self.shipped_m3[ids] + self.load[ids]
+        self.reset_bucket(ids)
+
     def reset_bucket(self, ids):
         self.load[ids] = 0.0
         self.force[ids] = 0.0

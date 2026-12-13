@@ -223,3 +223,34 @@ def test_eval_cut_terrain_matches_single_env_viewer():
         one.terrain.generate_cut(torch.tensor([0]))
         one.terrain.gen = g
         assert torch.allclose(env.terrain.h[k], one.terrain.h[0]), k
+
+
+def _continue_check(env):
+    t = env.terrain
+    env.reset_all("low")
+    ids = torch.tensor([0], device=env.device)
+    h0 = t.h[0].clone()
+    if env.grid:
+        t._load[0] = 5e-4
+    else:
+        t.load[0] = 5e-4
+    led0 = t.ledger()[0].item() if env.grid else None
+    env.scoop_idx[0], env.stall[0] = 3, 1
+    env.continue_terrain(ids)
+    if env.grid:
+        t.sync()
+    assert torch.equal(t.h[0], h0)                                     # 지형 그대로
+    assert float(t.load[0]) == 0.0 and abs(float(t.shipped_m3[0]) - 5e-4) < 1e-9   # 버킷 흙 = 실어 보냄
+    assert int(env.scoop_idx[0]) == 3 and int(env.stall[0]) == 1      # 지형 계수기 그대로
+    if led0 is not None:                                               # 부피 장부: 버킷 → 반출로 옮겼을 뿐
+        assert abs(t.ledger()[0].item() - led0) < 1e-9
+
+
+def test_continue_terrain_keeps_terrain_and_ships_bucket():
+    """low_task.continue_terrain (12-13 사용자 — 첫 스쿱만 배운 하위가 낮아진·흐트러진 더미도 배우게): 같은 지형에서 다음 스쿱."""
+    cfg = make_cfg(overrides=["sim.num_envs=2", "sim.device=cpu", "sim.backend=torch", "low_task.continue_terrain=1"])
+    _continue_check(Phase1Env(cfg))
+
+
+def test_continue_terrain_grid():
+    _continue_check(_grid_env(2))

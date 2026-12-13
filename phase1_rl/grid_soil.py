@@ -96,6 +96,7 @@ class GridTerrain(Terrain):
         self.ground_dep = wp.to_torch(s.ground.deposit)
         self.bed_dep = wp.to_torch(s.truck.bed.deposit)
         self._load = wp.to_torch(s.load)
+        self._valid = wp.to_torch(s.valid)                             # 버킷 속도 기록 (순간 이동 뒤 다시 쌓게)
         self._intent = wp.to_torch(self.batch.intent)
         self.box_floor_z = float(self.site.box.floor_z)
         self.bed_area = float(s.truck.bed.dx) ** 2
@@ -318,6 +319,17 @@ class GridTerrain(Terrain):
         for k in ("force", "load_force"):
             if k in self.last:
                 self.last[k][ids] = 0.0
+
+    def ship_bucket(self, ids):
+        """버킷 흙을 실어 보낸 것으로 센다 (배토 동작 없이 — low_task.continue_terrain). soil_grid 의 버킷 적재량만 비우고
+        (reset_device 가 버킷에 하는 것과 같은 값) 속도 기록을 지워 준비 자세로 옮긴 버킷이 순간 속도를 갖지 않게 한다."""
+        ids = torch.as_tensor(ids, dtype=torch.long, device=self.device)
+        if len(ids) == 0:
+            return
+        self.shipped_m3[ids] = self.shipped_m3[ids] + self._load[ids].to(self.shipped_m3.dtype)
+        self._load[ids] = 0.0
+        self._valid[ids] = 0
+        self.reset_bucket(ids)
 
     def reset_truck(self, ids_mask: torch.Tensor):
         """덤프가 끝나면 적재함 흙을 반출로 센다 (soil_grid 적재함 격자를 바닥으로)."""
