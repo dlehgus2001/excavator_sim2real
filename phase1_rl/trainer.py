@@ -27,7 +27,7 @@ from .config import Phase1Cfg
 from .networks import ActorCritic
 from .ppo import PPO, HighBuffer, RolloutBuffer
 from .dirlock import _lock_dir
-from .task import Phase1Env
+from .task import CAB, Phase1Env
 
 ACT_DIM_LOW, ACT_DIM_HIGH = 4, 1
 
@@ -147,7 +147,15 @@ class Trainer:
         self.iters = {"low": 0, "high": 0}
         self.history = {"low": [], "high": []}
         self._val = None
+        self._val_mid = None                             # 이어 파던 지형 검증 사례 (고정, 체크포인트에 저장)
+        self._val_low = None                             # 하위 검증 세트 = 첫 스쿱 + 이어 파던 지형 (캐시)
+        self._use_low_set = False
+        self._in_val = False
+        self._mid_pool, self._mid_seen = None, None
+        self._mid_rng = np.random.default_rng(cfg.terrain.validation_seed + 7)
         self.theta_max = math.radians(cfg.low_task.goal_max_deg)
+        if cfg.protocol.val_mid_cases > 0:
+            self.env.on_continue = self._collect_mid
 
     # ─────────────────────────── 기록 ───────────────────────────
     def log(self, kind: str, d: dict):
@@ -186,7 +194,7 @@ class Trainer:
             torch.save({"low": self.low.state_dict(), "high": self.high.state_dict(),
                         "low_opt": self.low_algo.state_dict(), "high_opt": self.high_algo.state_dict(),
                         "iters": self.iters, "history": self.history, "cfg": self.cfg.to_dict(),
-                        "replay": replay, "format": 4}, tmp)
+                        "replay": replay, "val_mid": self._val_mid, "format": 4}, tmp)
             os.replace(tmp, ck_f)                        # 원자적 교체
         except BaseException:
             try:
@@ -278,6 +286,14 @@ class Trainer:
             self.replay.items, self.replay.k = _cpu(r["items"][: self.replay.cap]), r["k"] % max(self.replay.cap, 1)
             self.replay.version = r.get("version", len(self.replay.items))
             _say(f"[resume] Terrain Replay {len(self.replay)} 개")
+        vm = ck.get("val_mid")
+        if vm is not None and self.cfg.protocol.val_mid_cases > 0:
+            key = snap_key(self.env.terrain.snapshot(torch.arange(1, device=self.dev)))
+            if snap_key(vm) == key:
+                self._val_mid, self._val_low = vm, None
+                _say(f"[resume] 이어 파던 지형 검증 사례 {int(vm['h'].shape[0])} 개 (체크포인트 것 그대로)")
+            else:
+                _say("[resume] 체크포인트의 이어 파던 지형 검증 사례는 지금 흙과 형식이 달라 버린다 - 이번 학습에서 다시 모은다")
         if len(self.replay):
             key = snap_key(self.env.terrain.snapshot(torch.arange(1, device=self.dev)))
             dropped = self.replay.keep_only(key)
@@ -502,6 +518,16 @@ class Trainer:
     # ─────────────────────────── 검증 (고정 절토 세트) ───────────────────────────
     def _validation_set(self):
         """validation_size 개 절토 지형 스냅샷 (고정 시드, 병렬 수와 무관 — env N 개씩 만들어 붙인다). 처음 한 번 만든다."""
+        if self._use_low_set and self._val_mid is not None:
+            if self._val is None:
+                self._use_low_set = False
+                self._validation_set()
+                self._use_low_set = True
+            if self._val_low is None:
+                a, b = self._val, self._val_mid
+                core = _snap_cat([{k: v for k, v in x.items() if k not in ("cab", "u")} for x in (a, b)])
+                self._val_low = core | {"cab": torch.cat([a["cab"], b["cab"]]), "u": torch.cat([a["u"], b["u"]])}
+            return self._val_low
         if self._val is None:
             t, N = self.env.terrain, self.env.N
             V = self.cfg.terrain.validation_size
@@ -525,6 +551,70 @@ class Trainer:
             self._val = _snap_cat(parts) | {"cab": torch.tensor(cabs), "u": torch.stack(us)}
             self._val_off, self._val_m = 0, min(N, V)
         return self._val
+
+    # ── 이어 파던 지형 검증 사례 (protocol.val_mid_cases) ──
+    def _collect_mid(self, ids):
+        """이어 파기로 다음 스쿱을 시작한 env 의 지형·시작 선회각을 남은 흙 E/E0 구간별 저수지 표본으로 모은다 (검증 중엔 안 모은다)."""
+        if self._val_mid is not None or self._in_val or len(ids) == 0:
+            return
+        p, env, t = self.cfg.protocol, self.env, self.env.terrain
+        bins = np.asarray(p.val_mid_bins, float)
+        nb = len(bins) - 1
+        cap = max(4 * (-(-p.val_mid_cases // nb)), 8)    # 구간마다 필요한 수의 4 배까지 들고 있다가 고른다
+        if self._mid_pool is None:
+            self._mid_pool, self._mid_seen = [[] for _ in range(nb)], [0] * nb
+        ratio = (env.E[ids] / t.E0[ids].clamp(min=1e-9)).clamp(0.0, 0.999).cpu().numpy()
+        b = np.clip(np.searchsorted(bins, ratio, side="right") - 1, 0, nb - 1)
+        take = []
+        for j, (i, bi) in enumerate(zip(ids.tolist(), b.tolist())):
+            if ratio[j] < bins[0] or ratio[j] >= bins[-1]:
+                continue
+            self._mid_seen[bi] += 1
+            pool = self._mid_pool[bi]
+            if len(pool) < cap:
+                take.append((i, bi, len(pool)))
+                pool.append(None)
+            else:
+                k = int(self._mid_rng.integers(self._mid_seen[bi]))
+                if k < cap:
+                    take.append((i, bi, k))
+        if take:
+            sel = torch.tensor([x[0] for x in take], device=self.dev)
+            snap = self.env.terrain.snapshot(sel)
+            cab = env.machine.q[sel, CAB].cpu()
+            for j, (_, bi, slot) in enumerate(take):
+                row = _cpu(_snap_rows(snap, slice(j, j + 1)))
+                row["cab"] = cab[j:j + 1]
+                self._mid_pool[bi][slot] = row
+
+    def _freeze_mid(self):
+        """이번 실행의 첫 하위 검증 직전: 모은 표본에서 구간마다 고르게 골라 이어 파던 지형 검증 사례로 고정."""
+        p = self.cfg.protocol
+        if p.val_mid_cases <= 0 or self._val_mid is not None:
+            return
+        if not self._mid_pool or not any(self._mid_pool):
+            self.log("val_mid", {"note": "모인 지형 없음 (low_task.continue_terrain 이 꺼져 있거나 아직 이어 판 스쿱이 없다) - 첫 스쿱 지형만으로 검증"})
+            return
+        nb = len(self._mid_pool)
+        want = [p.val_mid_cases // nb + (1 if b < p.val_mid_cases % nb else 0) for b in range(nb)]
+        rows, got = [], []
+        for b in range(nb):
+            pool = [x for x in self._mid_pool[b] if x is not None]
+            k = min(want[b], len(pool))
+            pick = self._mid_rng.choice(len(pool), k, replace=False) if k else []
+            rows += [pool[i] for i in pick]
+            got.append(k)
+        G = max(int(p.val_follow_goals), 0)
+        g = torch.Generator(device="cpu").manual_seed(self.cfg.terrain.validation_seed + 11)
+        snap = _snap_cat([{k: v for k, v in r.items() if k != "cab"} for r in rows])
+        self._val_mid = snap | {"cab": torch.cat([r["cab"] for r in rows]), "u": torch.rand(len(rows), G, generator=g)}
+        self._val_low = None
+        self._mid_pool = None
+        if self.history["low"]:
+            _say(f"[val_mid] 검증 세트가 바뀌어 하위 검증 기록 {len(self.history['low'])} 개(정체 판정용)를 비운다")
+            self.history["low"] = []
+        self.log("val_mid", {"cases": len(rows), "per_bin": got, "want": want, "bins": list(p.val_mid_bins),
+                             "seen": self._mid_seen})
 
     def _val_chunks(self):
         V, N = self._validation_set()["h"].shape[0], self.env.N
@@ -555,7 +645,7 @@ class Trainer:
         rnd = cp >= 1
         if bool(rnd.any()):
             k = self._val_off + ic[rnd] % self._val_m
-            sg, has = self.env.soil_goal(ids[rnd.to(ids.device)], self._val["u"][k, cp[rnd] - 1])
+            sg, has = self.env.soil_goal(ids[rnd.to(ids.device)], self._validation_set()["u"][k, cp[rnd] - 1])
             goal[rnd.to(goal.device)] = torch.where(has, sg, cent[rnd.to(cent.device)])
         self._val_grel[ids] = goal - cent
         return goal
@@ -565,7 +655,8 @@ class Trainer:
         saved = (env.terrain_source, env.goal_source, env.valves.randomize, env.mode, env.start_cab_source)
         self._val_off, self._val_m = off, m
         env.terrain_source, env.valves.randomize = self._val_source, False
-        env.start_cab_source = lambda ids: self._val["cab"][self._val_off + (ids.cpu() % self._val_m)]
+        env.start_cab_source = lambda ids: self._validation_set()["cab"][self._val_off + (ids.cpu() % self._val_m)]
+        self._in_val = True
         if mode == "low":
             env.goal_source = self._val_goal
         g = env.gen
@@ -577,6 +668,7 @@ class Trainer:
         env = self.env
         env.terrain_source, env.goal_source, env.valves.randomize, env.mode, env.start_cab_source = saved
         env.gen = g
+        self._in_val = False
 
     @torch.no_grad()
     def validate_low(self) -> dict:
@@ -586,6 +678,14 @@ class Trainer:
         follow_slope = 진입 방위(흙 방향 기준)를 지시(흙 방향 기준)에 1 차 회귀한 기울기 (1 = 따름, 0 = 무시),
         follow_err_deg = 무작위 지시의 진입 순간 |Δθ_goal| 중앙값, follow_success·follow_fill = 그 스쿱들의 정상 이탈률·채움.
         남는 env 슬롯(슬롯 c·m + j = 지형 j 의 사본 c)에서 함께 돌린다 — 모자라면 한 번 더."""
+        self._freeze_mid()
+        self._use_low_set = True
+        try:
+            return self._validate_low()
+        finally:
+            self._use_low_set = False
+
+    def _validate_low(self) -> dict:
         env = self.env
         keys = ("exit", "fill", "dE", "time", "fail", "ret", "nonfinite")
         allres = {k: [] for k in keys}
@@ -657,6 +757,15 @@ class Trainer:
         ge = valid & torch.isfinite(gerr)
         r["goal_err_deg"] = math.degrees(float(gerr[ge].median())) if bool(ge.any()) else None   # 진입 방위 − 지시 (중앙값)
         r["n"], r["invalid"] = n, int((~valid).sum())
+        V1 = int(self._val["h"].shape[0]) if self._val is not None else n
+        if n > V1:                                       # 첫 스쿱 지형 / 이어 파던 지형 따로 (사례 순서 = 첫 스쿱 V1 개 → 이어 파던 지형)
+            for tag, sl in (("first", slice(0, V1)), ("mid", slice(V1, n))):
+                v_, e_ = valid[sl], ok_exit[sl]
+                r[f"score_{tag}"] = mean(res["ret"][sl], v_)
+                r[f"success_{tag}"] = float(e_.sum()) / max(int(v_.numel()), 1)
+                r[f"fill_{tag}"] = mean(res["fill"][sl], v_)
+                r[f"dE_{tag}"] = mean(res["dE"][sl], v_)
+            r["n_mid"] = n - V1
         r.update(self._follow_stats({k: torch.cat(v) for k, v in fol.items()}))
         return r
 

@@ -103,6 +103,7 @@ class Phase1Env:
         self._tau = z(N, 4)
         self.q_prev = z(N, 4)                             # 직전 제어 step 관절각 (ω_t)
         self.omega = z(N, 4)                              # 직전 제어 step 동안의 관절 각속도 (규칙 배토 선회 앞섬)
+        self.on_continue = None                           # 이어 파기로 다음 스쿱을 시작한 env 를 알려 받는 함수 (ids) — 검증 지형 모으기
         self.clearance = torch.full((N,), float("inf"), device=dev)   # 버킷–밑 땅 거리 (배토 중 갱신)
         self.clearance_ahead = self.clearance.clone()
         self._n_ctrl = 0
@@ -252,20 +253,29 @@ class Phase1Env:
         self.goal[ids] = self.goal_source(ids) if self.goal_source is not None else self.sample_goal(ids)
         self.need_high[ids] = False
 
-    def _continue_mask(self, cand, out, info, fail):
-        """low 모드: 흙을 담고 정상 이탈한 env 중 같은 지형에서 이어 팔 것 (low_task.continue_terrain)."""
-        p = self.cfg.low_task.continue_terrain
-        if p <= 0 or not bool(cand.any()):
-            return torch.zeros_like(cand)
-        ht = self.cfg.high_task
-        full = cand & out["low_exit"] & ~fail
-        # 이 지형의 스쿱 수·연속 무진전 (low 모드에선 hrl 계수기를 이 용도로 쓴다 — reset_envs 가 0 으로)
-        self.scoop_idx = torch.where(full, self.scoop_idx + 1, self.scoop_idx)
+    def _continue_masks(self, done, out, info, fail):
+        """low 모드에서 스쿱이 끝난 env 를 셋으로 나눈다 → (keep, cont). 나머지(done & ~keep & ~cont)는 새 지형.
+          keep = 빈 버킷(dump.min_fill 미만) 정상 이탈 → 지형·자세 그대로 새 지시 (low_task.empty_exit_continue — hrl 배토 건너뛰기)
+          cont = 흙을 담은 정상 이탈 → 확률 low_task.continue_terrain 로 같은 지형, 준비 자세에서 다음 스쿱
+        정상 이탈은 빈 버킷이어도 이 지형의 스쿱 수·연속 무진전(ΔE ≤ stall_eps — 평탄화로 지형을 바꿨으면 진전)에 세고, 완수
+        (작업 구역 RMSE·구역 밖 흙) · high_task.max_scoops · stall_scoops 면 새 지형 (12-13 사용자 — 예전엔 빈 버킷 이탈이 계수기를
+        안 거쳐 흙이 거의 없는 지형에 검증 리셋(≤ 50 반복)까지 머물렀다). 실패·시간 초과는 늘 새 지형."""
+        lt, ht = self.cfg.low_task, self.cfg.high_task
+        z = torch.zeros_like(done)
+        ex = done & out["low_exit"] & ~fail
+        if not bool(ex.any()):
+            return z, z
+        empty = ex & (info["fill"] < self.cfg.dump.min_fill) if (lt.empty_exit_continue and self.cfg.dump.min_fill > 0) else z
+        loaded = ex & ~empty
+        # 이 지형의 스쿱 수·연속 무진전 (low 모드에선 hrl 계수기를 이 용도로 쓴다 — 새 지형이면 reset_envs 가 0 으로)
+        self.scoop_idx = torch.where(ex, self.scoop_idx + 1, self.scoop_idx)
         progress = (self.cycle_E0 - self.E) > ht.stall_eps
-        self.stall = torch.where(full, torch.where(progress, torch.zeros_like(self.stall), self.stall + 1), self.stall)
+        self.stall = torch.where(ex, torch.where(progress, torch.zeros_like(self.stall), self.stall + 1), self.stall)
         finished = (info["rmse"] <= ht.done_rmse_m) & (info["outside_m3"] <= ht.done_outside_m3)
-        lucky = torch.rand(self.N, generator=self.gen).to(self.device) < p
-        return full & lucky & ~finished & (self.scoop_idx < ht.max_scoops) & (self.stall < ht.stall_scoops)
+        alive = ~finished & (self.scoop_idx < ht.max_scoops) & (self.stall < ht.stall_scoops)
+        p = lt.continue_terrain
+        lucky = (torch.rand(self.N, generator=self.gen).to(self.device) < p) if p > 0 else z
+        return empty & alive, loaded & alive & lucky
 
     def continue_terrain(self, ids):
         """같은 지형에서 다음 스쿱: 버킷 흙은 실어 보낸 것으로 세고 리셋 때처럼 준비 자세·새 지시 (지형·지형 계수기는 그대로)."""
@@ -276,6 +286,8 @@ class Phase1Env:
         n, st = self.scoop_idx[ids].clone(), self.stall[ids].clone()
         self.reset_envs(ids, new_terrain=False)
         self.scoop_idx[ids], self.stall[ids] = n, st
+        if self.on_continue is not None:
+            self.on_continue(ids)
 
     def reset_all(self, mode: str | None = None):
         if mode is not None:
@@ -753,11 +765,8 @@ class Phase1Env:
             done = out["low_done"]
             if bool(done.any()):
                 final_low = self.low_obs()
-                keep = torch.zeros_like(done)
-                if self.cfg.low_task.empty_exit_continue and self.cfg.dump.min_fill > 0:
-                    keep = done & out["low_exit"] & (info["fill"] < self.cfg.dump.min_fill)
+                keep, cont = self._continue_masks(done, out, info, fail)
                 self.next_scoop_in_place(torch.nonzero(keep).flatten())
-                cont = self._continue_mask(done & ~keep, out, info, fail)
                 self.continue_terrain(torch.nonzero(cont).flatten())
                 self.reset_envs(torch.nonzero(done & ~keep & ~cont).flatten())
         else:

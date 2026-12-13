@@ -149,7 +149,8 @@ class LowTaskCfg:
                                     # Step 1 이 첫 스쿱(새 더미)만 배워 낮아지고 흐트러진 더미·마무리 평탄화가 부족했다). 버킷 흙은 실어 보낸
                                     # 것으로 센다(배토 동작은 건너뜀), 자세는 리셋 때처럼 준비 자세(배토 방위 시작 확률 그대로), 새 지시.
                                     # 지형을 새로 뽑는 때: 완수(high_task.done_rmse_m·done_outside_m3) · 이 지형 스쿱 high_task.max_scoops ·
-                                    # 연속 무진전 high_task.stall_scoops · 실패·시간 초과. 0 = 예전(정상 이탈마다 새 지형)
+                                    # 연속 무진전 high_task.stall_scoops · 실패·시간 초과. 빈 버킷 이탈도 이 계수기에 센다(Task._continue_masks).
+                                    # 0 = 예전(흙을 담은 정상 이탈마다 새 지형)
 
 
 @dataclass
@@ -188,7 +189,8 @@ class LowRewardCfg:
 # ─────────────────────────────────────────────────────────────────────
 @dataclass
 class HighTaskCfg:
-    max_scoops: int = 25            # [SPEC] 최대 스쿱 (20~25) → time_out
+    max_scoops: int = 40            # 최대 스쿱 → time_out ([SPEC] 20~25, 12-13 사용자 40 — 마무리 평탄화까지. Step 1·3 이어 파기의 지형당
+                                    # 최대 스쿱도 이 값). 예전 체크포인트를 --resume 하면 그 설정(25)이라 --set high_task.max_scoops=40
     stall_scoops: int = 3           # [SPEC] 연속 무진전 스쿱 → 종료
     stall_eps: float = 0.5          # ΔE ≤ 이 값 (E 단위)이면 무진전
     done_rmse_m: float = 0.01       # [SPEC ε] 작업 구역 RMSE ≤ 이 값이면 완수
@@ -301,6 +303,12 @@ class ProtocolCfg:
                                     # 검증이 좋았다): 지형마다 흙 있는 방위(low_task.goal_soil_*)에서 무작위 지시 이 수만큼 — 검증 시드로
                                     # 처음 한 번 뽑아 늘 같다. 남는 env 슬롯에서 돌려 시간은 거의 그대로. 점수·성공률은 지금처럼 무게중심
                                     # 지시 몫만 (예전 검증과 비교되게). 0 = 안 함
+    val_mid_cases: int = 0          # 하위 검증에 더할 '이어 파던 지형' 수 (12-13 사용자 — 검증이 첫 스쿱 지형뿐이었다). 이어 파기
+                                    # (low_task.continue_terrain) 중 스쿱을 시작하는 상태(지형·시작 선회각)를 남은 흙 E/E0 구간
+                                    # val_mid_bins 마다 모아 이번 실행의 첫 하위 검증 때 구간마다 고르게 뽑아 고정 → 체크포인트에 저장해
+                                    # 이어 학습해도 같은 세트. 하위 검증 점수·성공률(전환 기준)은 첫 스쿱 + 이 지형 전체, 따로도 기록.
+                                    # 상위 검증은 첫 스쿱 지형 그대로. 0 = 첫 스쿱 지형만
+    val_mid_bins: tuple = (0.0, 0.35, 0.7, 1.0)
     low_follow_slope: float = 0.8   # 현황판 '지시 추종 기울기' 그래프의 기준선만 (0 = 선 없음). 전환 기준엔 안 쓴다 — 12-11 사용자
                                     # "기울기는 중단 기준에서 빼고 보기만" (학습 초반 오차 50° 인 정책이 1.09 로 나오기도 했다)
     plateau_rel: float = 0.02       # [SPEC] 개선율 1~2 % 미만이면 정체(plateau)

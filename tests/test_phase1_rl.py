@@ -1115,3 +1115,53 @@ def test_goal_gate_ties_dig_reward_to_instruction():
     assert float(lost.max()) > 1e-3
     # 예전 체크포인트(필드 없음) = 묶음 없음
     assert not Phase1Cfg.from_checkpoint(Phase1Cfg().to_dict() | {"reward_low": {}}).reward_low.goal_gate
+
+
+def test_validation_adds_mid_dig_terrains(tmp_path):
+    """protocol.val_mid_cases (12-13 사용자 — 검증이 첫 스쿱 지형뿐): 이어 파던 지형을 남은 흙 구간별로 모아 하위 검증에 고정해 더한다.
+    상위 검증 세트는 그대로, 체크포인트로 이어 가면 같은 사례."""
+    from phase1_rl.trainer import Trainer
+    cfg = small_cfg(4, "low_task.continue_terrain=1", "protocol.val_mid_cases=3", "terrain.validation_size=2",
+                    "protocol.val_follow_goals=1", "low_task.scoop_timeout_s=1.0")
+    tr = Trainer(cfg, tmp_path / "a")
+    env, t = tr.env, tr.env.terrain
+    env.reset_all("low")
+    ids = torch.arange(3, device=env.device)
+    for i, k in zip(ids.tolist(), (0.4, 0.75, 0.93)):               # 남은 흙 E/E0 ≈ 0.16 · 0.56 · 0.86 → 세 구간에 하나씩
+        t.h[i] = t.design[i] + (t.h[i] - t.design[i]) * k
+    env.E = t.error()
+    env.continue_terrain(ids)
+    tr.history["low"] = [1.0]
+    tr._freeze_mid()
+    assert tr._val_mid["h"].shape[0] == 3 and tr.history["low"] == []
+    assert tr._validation_set()["h"].shape[0] == 2                       # 상위 검증 = 첫 스쿱 지형 그대로
+    r = tr.validate_low()
+    assert r["n"] == 5 and r["n_mid"] == 3 and "score_mid" in r and "success_first" in r
+    tr.save("x")
+    tr2 = Trainer(cfg, tmp_path / "b")
+    tr2.load(tmp_path / "a" / "x.pt")
+    assert torch.equal(tr2._val_mid["h"], tr._val_mid["h"]) and torch.equal(tr2._val_mid["cab"], tr._val_mid["cab"])
+
+
+def test_low_mode_terrain_continuation_rules():
+    """low 모드 스쿱 끝 분류 (12-13 사용자): 빈 버킷 정상 이탈도 이 지형의 스쿱 수·연속 무진전·완수 판정을 거친다 (예전엔 안 거쳐
+    흙 없는 지형에 머물렀다). 흙을 담은 이탈은 continue_terrain 확률로 이어 파기. 최대 스쿱 40."""
+    cfg = small_cfg(5, "low_task.continue_terrain=1")
+    assert cfg.high_task.max_scoops == 40
+    env = Phase1Env(cfg)
+    env.reset_all("low")
+    N, dev = env.N, env.device
+    done = torch.ones(N, dtype=torch.bool, device=dev)
+    out = {"low_exit": torch.ones(N, dtype=torch.bool, device=dev)}
+    fill = torch.tensor([0.0, 0.0, 0.0, 0.8, 0.8], device=dev)          # 0·1·2 빈 버킷, 3·4 흙 담음
+    rmse = torch.tensor([0.05, 0.005, 0.05, 0.05, 0.05], device=dev)   # 1 = 완수
+    info = {"fill": fill, "rmse": rmse, "outside_m3": torch.zeros(N, device=dev)}
+    env.cycle_E0 = torch.full((N,), 10.0, device=dev)
+    env.E = torch.tensor([5.0, 5.0, 10.0, 5.0, 5.0], device=dev)        # 2 = 진전 없음
+    env.stall = torch.tensor([0, 0, 2, 0, 0], device=dev)               # 2 → 3 번째 무진전 = 끝
+    env.scoop_idx = torch.tensor([0, 0, 0, 39, 0], device=dev)          # 3 → 40 번째 = 끝
+    fail = torch.zeros(N, dtype=torch.bool, device=dev)
+    keep, cont = env._continue_masks(done, out, info, fail)
+    assert keep.tolist() == [True, False, False, False, False]
+    assert cont.tolist() == [False, False, False, False, True]
+    assert env.scoop_idx.tolist() == [1, 1, 1, 40, 1] and env.stall.tolist() == [0, 0, 3, 0, 0]
