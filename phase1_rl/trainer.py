@@ -148,6 +148,7 @@ class Trainer:
         self.history = {"low": [], "high": []}
         self._val = None
         self._val_mid = None                             # 이어 파던 지형 검증 사례 (고정, 체크포인트에 저장)
+        self._mid_gave_up = False                        # val_mid_wait 까지 기다려도 모인 지형이 없었다
         self._val_low = None                             # 하위 검증 세트 = 첫 스쿱 + 이어 파던 지형 (캐시)
         self._use_low_set = False
         self._in_val = False
@@ -257,6 +258,16 @@ class Trainer:
                 if self.history.get(kind) and getattr(old, sec) != getattr(self.cfg, sec):
                     _say(f"[resume] {sec} 가 체크포인트와 달라 {kind} 검증 기록 {len(self.history[kind])} 개(정체 판정용)를 비운다")
                     self.history[kind] = []
+        # 지형 분포(terrain)가 바뀌었으면 검증 지형(첫 스쿱 세트는 설정으로 다시 뽑힌다)·이어 파던 검증 사례·Terrain Replay 가 예전
+        # 분포 것이다 → 기록을 비우고 버린다 (12-13 흙 시작 거리 0.35 → 0.50: 예전 지형은 못 파는 가까운 흙을 품는다)
+        terrain_changed = "cfg" in ck and Phase1Cfg.from_checkpoint(ck["cfg"]).terrain != self.cfg.terrain
+        if terrain_changed:
+            for kind in ("low", "high"):
+                if self.history.get(kind):
+                    _say(f"[resume] terrain 설정이 체크포인트와 달라 {kind} 검증 기록 {len(self.history[kind])} 개(정체 판정용)를 비운다")
+                    self.history[kind] = []
+            ck = {k: v for k, v in ck.items() if k not in ("replay", "replay_file", "val_mid")}
+            _say("[resume] terrain 설정이 달라 체크포인트의 Terrain Replay·이어 파던 지형 검증 사례를 버린다 (새 분포로 다시 모은다)")
         rp = ck.get("replay_file")
         if ck.get("replay") is not None:                 # format 4: 체크포인트 안에
             r = ck.pop("replay")                         # 호출자 dict 에 사본이 남지 않게
@@ -400,6 +411,8 @@ class Trainer:
             if self.iters["low"] % cfg.protocol.checkpoint_every == 0:
                 self.save(f"low_{self.iters['low']}")
             if (it + 1) % cfg.protocol.validate_every == 0:
+                # 이어 파기면 학습 지형을 들고 있다가 검증 뒤 되살린다 (검증마다 첫 스쿱으로 돌아가지 않게)
+                held = env.hold_low_state() if cfg.low_task.continue_terrain > 0 else None
                 v = self.validate_low()
                 if v["invalid"] == 0:
                     self.history["low"].append(v["score"])
@@ -409,11 +422,18 @@ class Trainer:
                     self.save("low_best")
                 env.terrain_source = terrain_source or self._cut_source
                 env.goal_source = goal_source
-                env.reset_all("low")
+                if held is not None:
+                    env.mode = "low"
+                    env.resume_low_state(held)
+                    del held
+                else:
+                    env.reset_all("low")
                 obs = env.low_obs()
                 ep["r"].zero_()
                 ramped = cfg.reward_low.w_entry <= 0 or entry_weight(self.iters["low"], cfg.reward_low) >= 1.0
-                if (self._low_passed(v) and self._plateau("low") and ramped
+                mid_ready = (cfg.protocol.val_mid_cases <= 0 or cfg.low_task.continue_terrain <= 0
+                             or self._val_mid is not None or self._mid_gave_up)     # 이어 파던 지형 검증 세트가 고정된 뒤에만 전환
+                if (self._low_passed(v) and self._plateau("low") and ramped and mid_ready
                         and (phase != "step1" or it + 1 >= cfg.protocol.step1_min_iters)):                    # 진입 벌점이 다 켜지기 전엔 전환 안 함 (지시 추종을 다 배우기 전)
                     self.log(f"{phase}/switch", {"reason": "success+plateau", "iter": self.iters["low"]})
                     passed = True
@@ -558,6 +578,8 @@ class Trainer:
         if self._val_mid is not None or self._in_val or len(ids) == 0:
             return
         p, env, t = self.cfg.protocol, self.env, self.env.terrain
+        if self.iters["low"] < p.val_mid_after - p.validate_every:   # 처음부터 학습: 정책이 흙을 팔 줄 알게 된 뒤부터 모은다
+            return
         bins = np.asarray(p.val_mid_bins, float)
         nb = len(bins) - 1
         cap = max(4 * (-(-p.val_mid_cases // nb)), 8)    # 구간마다 필요한 수의 4 배까지 들고 있다가 고른다
@@ -590,13 +612,24 @@ class Trainer:
     def _freeze_mid(self):
         """이번 실행의 첫 하위 검증 직전: 모은 표본에서 구간마다 고르게 골라 이어 파던 지형 검증 사례로 고정."""
         p = self.cfg.protocol
-        if p.val_mid_cases <= 0 or self._val_mid is not None:
+        if p.val_mid_cases <= 0 or self._val_mid is not None or self._mid_gave_up:
             return
-        if not self._mid_pool or not any(self._mid_pool):
-            self.log("val_mid", {"note": "모인 지형 없음 (low_task.continue_terrain 이 꺼져 있거나 아직 이어 판 스쿱이 없다) - 첫 스쿱 지형만으로 검증"})
+        it = self.iters["low"]
+        if it < p.val_mid_after:
             return
-        nb = len(self._mid_pool)
+        late = it >= p.val_mid_after + p.val_mid_wait
+        nb = len(p.val_mid_bins) - 1
         want = [p.val_mid_cases // nb + (1 if b < p.val_mid_cases % nb else 0) for b in range(nb)]
+        if not self._mid_pool or not any(self._mid_pool):
+            if late:
+                self._mid_gave_up = True
+            self.log("val_mid", {"note": "모인 지형 없음 (low_task.continue_terrain 이 꺼져 있거나 아직 이어 판 스쿱이 없다) - 첫 스쿱 지형만으로 검증"
+                                         + (" (기다림 끝 — 이번 실행은 첫 스쿱 지형만)" if late else "")})
+            return
+        have = [sum(x is not None for x in pool) for pool in self._mid_pool]
+        if not late and any(h < w for h, w in zip(have, want)):
+            self.log("val_mid", {"note": "구간마다 몫이 아직 안 찼다 - 이번 검증은 첫 스쿱 지형만", "have": have, "want": want})
+            return
         rows, got = [], []
         for b in range(nb):
             pool = [x for x in self._mid_pool[b] if x is not None]

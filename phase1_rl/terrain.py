@@ -377,7 +377,8 @@ class Terrain:
         nom = (torch.rand(m, generator=self.gen) < c.nominal_prob).to(self.device)
         cc = I.REAL_CUT_SITE
         tn = math.tan(math.radians(cc["slope_deg"]))
-        apex = cc["toe_x"] + cc["height"] / tn
+        # 원래 꼭대기(x 0.50)는 흙 띠 안쪽 끝이라 거의 다 깎인다 → 흙 띠 가운데로 옮긴다 (12-13 soil_clear_r_m 0.50)
+        apex = max(cc["toe_x"] + cc["height"] / tn, 0.5 * (c.soil_clear_r_m + c.reach_r_m))
         cone = torch.clamp(cc["height"] - tn * torch.hypot(X - apex, Y), min=0.0).expand(m, -1, -1)
         hm = torch.where(nom[:, None, None], cone, hm)
         # 굴착 가능 범위·pad·상자 둘레에서 같은 경사로 걷어낸다 (처음부터 안정, 못 닿는 흙 없음)
@@ -425,6 +426,26 @@ class Terrain:
         self._finish(ids, h + cone, floor, pad, torch.zeros_like(h), "cut")
 
     # ── 중간 지형 스냅샷 (Terrain Replay Buffer) ──
+    def hold_state(self) -> dict:
+        """모든 env 의 지형 상태를 그대로 CPU 로 (검증이 학습 env 를 빌려 쓰는 동안 — Phase1Env.hold_low_state).
+        snapshot 과 달리 작업 구역·E0·장부·트럭까지 전부: 앞 차원이 env 수인 텐서 속성 전부 + 흙 물성 + 지형 종류."""
+        st = {k: v.detach().to("cpu", copy=True) for k, v in vars(self).items()
+              if torch.is_tensor(v) and v.dim() >= 1 and v.shape[0] == self.N
+              and (self.N == 1 or v.stride(0) != 0)}         # env 가 공유하는 상수(expand — grid 의 blocked·floor·box_c)는 빼고
+        st["_soil"] = {k: v.detach().to("cpu", copy=True) for k, v in self.soil.v.items()}
+        st["_kind"] = list(self.kind)
+        return st
+
+    def resume_state(self, st: dict):
+        """hold_state 되살리기 (제자리 복사 — 다른 객체가 들고 있는 뷰도 그대로 유효)."""
+        for k, v in st["_soil"].items():
+            self.soil.v[k].copy_(v.to(self.device))
+        for k, v in st.items():
+            if k in ("_soil", "_kind") or k not in vars(self):
+                continue
+            getattr(self, k).copy_(v.to(self.device))
+        self.kind[:] = st["_kind"]
+
     def snapshot(self, ids) -> dict:
         ids = torch.as_tensor(ids, dtype=torch.long, device=self.device)
         return dict(h=self.h[ids].half().cpu(), loose=self.loose[ids].half().cpu(), az=self.box_az[ids].cpu(),

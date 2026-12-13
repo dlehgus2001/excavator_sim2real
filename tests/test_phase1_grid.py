@@ -254,3 +254,35 @@ def test_continue_terrain_keeps_terrain_and_ships_bucket():
 
 def test_continue_terrain_grid():
     _continue_check(_grid_env(2))
+
+
+def _hold_resume_check(env):
+    """검증 전후 학습 지형 들고 있다 되살리기 (12-13 사용자 — 검증마다 첫 스쿱으로 돌아가 이어 파기가 끊겼다)."""
+    t = env.terrain
+    env.reset_all("low")
+    lo = torch.zeros(env.N, 4, device=env.device)
+    for _ in range(30):                                                # 흙을 조금 바꿔 둔다
+        env.step(lo + torch.tensor([0.0, 0.6, -0.6, 0.6], device=env.device))
+    env.scoop_idx[:] = torch.arange(env.N, device=env.device) + 2
+    h, E0, work = t.h.clone(), t.E0.clone(), t.work.clone()
+    load = t.load.clone()
+    led = t.ledger().clone() if env.grid else None
+    ship = t.shipped_m3.clone()
+    held = env.hold_low_state()
+    t.generate_cut(torch.arange(env.N, device=env.device))            # 검증이 지형을 덮어쓴다
+    env.reset_all("low")
+    env.resume_low_state(held)
+    assert torch.allclose(t.h, h) and torch.equal(t.E0, E0) and torch.equal(t.work, work)
+    assert env.scoop_idx.tolist() == list(range(2, env.N + 2))
+    assert torch.allclose(t.shipped_m3, ship + load) and float(t.load.abs().max()) == 0.0
+    if led is not None:
+        assert torch.allclose(t.ledger(), led, atol=1e-9)
+
+
+def test_hold_resume_training_terrain():
+    cfg = make_cfg(overrides=["sim.num_envs=2", "sim.device=cpu", "sim.backend=torch", "low_task.continue_terrain=1"])
+    _hold_resume_check(Phase1Env(cfg))
+
+
+def test_hold_resume_training_terrain_grid():
+    _hold_resume_check(_grid_env(2))

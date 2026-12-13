@@ -685,6 +685,19 @@ def test_cut_soil_keeps_clear_of_machine():
     assert bool((soil.flatten(1).max(1).values > 0.01).all())                    # 더미는 남아 있다
 
 
+def test_cut_soil_starts_beyond_undiggable_front():
+    """12-13 사용자: 가까운 더미를 파면 흙이 굴착기 바로 앞(못 파는 곳)에 떨어져 오차가 남았다 → 흙은 선회축 0.50 m 밖부터.
+    기존 절토장 원뿔(꼭대기 x 0.50)은 흙 띠 가운데로 옮겨 다 깎이지 않는다."""
+    assert Phase1Cfg().terrain.soil_clear_r_m >= 0.50
+    e = Phase1Env(small_cfg(8, "terrain.nominal_prob=1.0", "terrain.thin_layer_prob=0.0"))
+    e.reset_all("low")
+    t = e.terrain
+    R = torch.hypot(t.X, t.Y)[None].expand_as(t.h)
+    soil = torch.relu(t.h - t.design) * ~t.blocked
+    assert float(soil[R < 0.50].max()) < 1e-6
+    assert float(soil.flatten(1).max(1).values.min()) > 0.06                   # 원뿔 꼭대기가 남는다 (흙 띠 상한 ≈ 0.10 m − 목표면 굴곡)
+
+
 def test_empty_bucket_exit_skips_dump_and_continues_in_place():
     """12-11 사용자: 흙을 못 담고 정상 이탈해도 트럭까지 배토하러 갔다. 채움 < dump.min_fill 이면 hrl 은 배토 없이 그 자리에서
     사이클을 끝내 상위가 바로 다음 지시를 내고, low 모드는 지형·자세를 그대로 두고 새 지시로 다음 스쿱."""
@@ -1122,7 +1135,7 @@ def test_validation_adds_mid_dig_terrains(tmp_path):
     상위 검증 세트는 그대로, 체크포인트로 이어 가면 같은 사례."""
     from phase1_rl.trainer import Trainer
     cfg = small_cfg(4, "low_task.continue_terrain=1", "protocol.val_mid_cases=3", "terrain.validation_size=2",
-                    "protocol.val_follow_goals=1", "low_task.scoop_timeout_s=1.0")
+                    "protocol.val_follow_goals=1", "low_task.scoop_timeout_s=1.0", "protocol.val_mid_after=0")
     tr = Trainer(cfg, tmp_path / "a")
     env, t = tr.env, tr.env.terrain
     env.reset_all("low")
@@ -1141,6 +1154,63 @@ def test_validation_adds_mid_dig_terrains(tmp_path):
     tr2 = Trainer(cfg, tmp_path / "b")
     tr2.load(tmp_path / "a" / "x.pt")
     assert torch.equal(tr2._val_mid["h"], tr._val_mid["h"]) and torch.equal(tr2._val_mid["cab"], tr._val_mid["cab"])
+
+
+def test_mid_dig_validation_waits_for_trained_policy(tmp_path):
+    """12-13 사용자: 처음부터 학습하면 첫 50 반복의 정책은 거의 못 판다 → 이어 파던 지형은 val_mid_after − validate_every 부터 모으고,
+    val_mid_after 뒤 구간마다 몫이 찬 첫 검증에 고정 (못 채우면 val_mid_wait 뒤 있는 만큼)."""
+    from phase1_rl.trainer import Trainer
+    cfg = small_cfg(4, "low_task.continue_terrain=1", "protocol.val_mid_cases=3", "terrain.validation_size=2",
+                    "protocol.val_mid_after=300", "protocol.validate_every=50", "protocol.val_mid_wait=200")
+    tr = Trainer(cfg, tmp_path / "a")
+    env, t = tr.env, tr.env.terrain
+    env.reset_all("low")
+    ids = torch.arange(3, device=env.device)
+
+    def dig(ks):
+        for i, k in zip(ids.tolist(), ks):
+            t.h[i] = t.design[i] + (t.h[i] - t.design[i]) * k
+        env.E = t.error()
+        env.continue_terrain(ids[:len(ks)])
+
+    tr.iters["low"] = 100
+    dig((0.4, 0.75, 0.93))
+    assert tr._mid_pool is None                                         # 아직 안 모은다
+    tr.iters["low"] = 260
+    env.reset_all("low")                                                # 위에서 바꾼 지형을 새로
+    dig((0.4, 0.75))                                                    # 두 구간만
+    tr._freeze_mid()
+    assert tr._val_mid is None                                          # 300 전엔 고정 안 함
+    tr.iters["low"] = 300
+    tr._freeze_mid()
+    assert tr._val_mid is None                                          # 셋째 구간이 비어 기다린다
+    tr.iters["low"] = 500
+    tr._freeze_mid()
+    assert tr._val_mid["h"].shape[0] == 2                               # 기다림 끝 — 있는 만큼
+
+
+def test_pitch_over_soft_limit_penalized():
+    """12-13 사용자: 차체 피치 2° 까지는 예전 벌점(w_p) 그대로, 넘는 부분에 −w_pitch_over·(|피치| − 2°)² 를 더한다.
+    같은 궤적(붐으로 눌러 앞을 든다)에서 보상 차 = 그 항 (실패 step 은 −r_fail 로 같다). 예전 체크포인트는 0 으로 읽는다."""
+    import math
+    rs = []
+    for w in (0.0, 10.0):
+        torch.manual_seed(0)
+        e = Phase1Env(small_cfg(2, "sim.device=cpu", f"reward_low.w_pitch_over={w}", "low_task.tilt_limit_deg=40"))
+        e.valves.randomize = False
+        e.reset_all("low")
+        r, pit = [], []
+        for _ in range(60):
+            o = e.step(torch.tensor([[0.0, 1.0, 0.0, 0.0]] * 2))
+            r.append(o.low_reward.clone()); pit.append(o.info["pitch"].clone())
+        rs.append((torch.stack(r), torch.stack(pit)))
+    (r0, p0), (r1, p1) = rs
+    assert torch.allclose(p0, p1)
+    extra = -10.0 * torch.relu(p0.abs() - math.radians(2.0)) ** 2
+    ok = r0 > -1.99                                                      # 실패 step 제외
+    assert float(extra[ok].abs().max()) > 1e-4                           # 2° 를 넘는 step 이 있다
+    assert torch.allclose((r1 - r0)[ok], extra[ok], atol=1e-5)
+    assert Phase1Cfg.from_checkpoint({"reward_low": {"w_p": 0.5}}).reward_low.w_pitch_over == 0.0
 
 
 def test_low_mode_terrain_continuation_rules():

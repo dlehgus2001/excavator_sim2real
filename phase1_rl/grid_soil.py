@@ -320,6 +320,33 @@ class GridTerrain(Terrain):
             if k in self.last:
                 self.last[k][ids] = 0.0
 
+    def _wp_state(self) -> dict:
+        """hold_state 가 속성으로 못 보는 soil_grid 배열 (비행 중 흙·장부) — torch 뷰."""
+        wp = _wp()
+        s = self.batch.s
+        return {"_wp_packet": wp.to_torch(s.packet), "_wp_velocity": wp.to_torch(s.velocity),
+                "_wp_ledger": wp.to_torch(s.ledger)}
+
+    def hold_state(self) -> dict:
+        st = super().hold_state()                                    # cells·deposit·적재함·적재량 등 warp 뷰도 앞 차원이 env 수
+        st.update({k: v.detach().to("cpu", copy=True) for k, v in self._wp_state().items()})
+        return st
+
+    def resume_state(self, st: dict):
+        """soil_grid 의 env 별 내부 상태(궤도·버킷 속도 기록·변경 표시 등)를 reset_device 로 비운 뒤 저장한 흙·장부를 덮어쓴다."""
+        wp = _wp()
+        for k, v in st["_soil"].items():
+            self.soil.v[k].copy_(v.to(self.device))
+        ids = torch.arange(self.N, device=self.device)
+        ids_i = ids.to(torch.int32).contiguous()
+        with _stream(self.device):
+            self.batch.reset_device(wp.from_torch(ids_i if self.device.type == "cuda" else ids_i.cpu()),
+                                    wp.from_torch(self._material_rows(ids)))
+        super().resume_state({k: v for k, v in st.items() if not k.startswith("_wp_")})
+        for k, view in self._wp_state().items():
+            view.copy_(st[k].to(view.device))
+        self.sync()
+
     def ship_bucket(self, ids):
         """버킷 흙을 실어 보낸 것으로 센다 (배토 동작 없이 — low_task.continue_terrain). soil_grid 의 버킷 적재량만 비우고
         (reset_device 가 버킷에 하는 것과 같은 값) 속도 기록을 지워 준비 자세로 옮긴 버킷이 순간 속도를 갖지 않게 한다."""
