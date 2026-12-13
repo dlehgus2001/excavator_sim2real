@@ -5,6 +5,7 @@ import tempfile
 import numpy as np
 
 from excavator_core.guidance import png_bytes
+from sim_isaac.real_visuals import make_material
 
 
 def _noise(shape, cells, rng):
@@ -50,11 +51,15 @@ def soil_normal(stage, material):
     shader.CreateInput("normal", T.Normal3f).ConnectToSource(tex.CreateOutput("rgb", T.Float3))
 
 
+GRAIN_PERIOD = .47
+
+
 def soil_uv(mesh, xy):
     from pxr import Sdf, UsdGeom, Vt
     st = UsdGeom.PrimvarsAPI(mesh.GetPrim()).CreatePrimvar(
         "st", Sdf.ValueTypeNames.TexCoord2fArray, UsdGeom.Tokens.vertex)
-    st.Set(Vt.Vec2fArray.FromNumpy(np.ascontiguousarray(xy / .47, np.float32)))
+    st.Set(Vt.Vec2fArray.FromNumpy(np.ascontiguousarray(xy / GRAIN_PERIOD, np.float32)))
+    return st
 
 
 class EarthSurface:
@@ -73,6 +78,20 @@ class EarthSurface:
         self.texture[:, 0] = self.texture[:, -1] = 1.
         self.grain[0] = self.grain[-1] = 0.
         self.grain[:, 0] = self.grain[:, -1] = 0.
+
+    def bind_uv(self, mesh, xy):
+        self.st = soil_uv(mesh, xy)
+        self.flat_uv = xy / GRAIN_PERIOD
+        self.uv = np.empty_like(self.flat_uv)
+
+    def update_uv(self, height):
+        from pxr import Vt
+        # Fixed oblique world projection. One cell can expose a 20 cm
+        # vertical wall. Top-down UVs stretch every grain into a stripe.
+        z = height.ravel()
+        self.uv[:, 0] = self.flat_uv[:, 0] + (.65 / GRAIN_PERIOD) * z
+        self.uv[:, 1] = self.flat_uv[:, 1] + (.65 / GRAIN_PERIOD) * z
+        self.st.Set(Vt.Vec2fArray.FromNumpy(self.uv))
 
     @property
     def tint(self):
@@ -94,7 +113,6 @@ class SiteBoundary:
 
     def __init__(self, stage, outer, surface, xy):
         from pxr import Sdf, UsdGeom, UsdShade
-        from real_visuals import make_material
         self.surface = surface
         self.color = UsdGeom.PrimvarsAPI(outer).CreatePrimvar(
             "displayColor", Sdf.ValueTypeNames.Color3fArray, UsdGeom.Tokens.vertex)
@@ -134,7 +152,6 @@ class Clods:
 
     def __init__(self, stage, path, count):
         from pxr import UsdGeom, UsdShade, Vt
-        from real_visuals import make_material
         self.cloud = UsdGeom.PointInstancer.Define(stage, path)
         self.visibility = self.cloud.CreateVisibilityAttr("invisible")
         self.shown = False
@@ -258,27 +275,31 @@ class SoilDetail:
 
 
 class BucketFill:
-    """Free surface inside the curved shell. Reuse a fixed mesh, vary the fill plane."""
+    """Retained material in bucket-local coordinates. Only the free surface deforms.
 
-    def __init__(self, stage, bucket):
+    The renderer receives the rigid link's *current* transform from PhysX,
+    even on skipped frames. Released soil belongs to the world-space stream.
+    """
+
+    def __init__(self, stage, bucket, link):
         from pxr import UsdGeom, UsdShade, Vt
-        from excavator_core.real_design import bucket_visual_back
-        from real_visuals import make_material
+        from excavator_core import interface as I, real_design as design, real_shape as shape
         self.b = bucket
-        self.root = UsdGeom.Xform.Define(stage, "/World/Soil/BucketFill")
-        self.op = self.root.AddTransformOp()
+        path = link.GetPath().AppendChild("BucketFill")
+        self.root = UsdGeom.Xform.Define(stage, path)
         self.shown = False
         self.visibility = self.root.CreateVisibilityAttr("invisible")
-        self.mesh = UsdGeom.Mesh.Define(stage, "/World/Soil/BucketFill/Surface")
+        self.mesh = UsdGeom.Mesh.Define(stage, path.AppendChild("Surface"))
         self.mesh.CreateDoubleSidedAttr(True)
         self.mesh.CreateSubdivisionSchemeAttr("none")
         self.attr = self.mesh.CreatePointsAttr()
         # Sample the inner back wall at fixed longitudinal coordinates.
-        profile = bucket_visual_back()
-        limit = int(np.argmin(profile[:, 0]))
-        profile = profile[:limit + 1][::-1]
-        self.hw = bucket.inner_width / 2 - .001
-        x = np.linspace(.034, .144, 49)
+        metal = I.REAL_DESIGN_GEOM
+        outer = design.bucket_visual_back()
+        inner = shape._offset_polyline(outer, metal["bucket_wrap_t"], design.bucket_visual_side().mean(0))
+        lip = design.smooth(metal["bucket_mouth"], 16)
+        self.hw = min(bucket.inner_width / 2, bucket.width / 2 - metal["bucket_side_t"]) - .00025
+        x = np.linspace(lip[0, 0], min(lip[-1, 0], inner[0, 0]), 49)
         y = np.linspace(-self.hw, self.hw, 48)
         X, Y = np.meshgrid(x, y, indexing="ij")
         rng = np.random.default_rng(1249)
@@ -287,14 +308,26 @@ class BucketFill:
         for grid, step in ((X, x[1] - x[0]), (Y, y[1] - y[0])):
             grid[1:-1, 1:-1] += rng.uniform(-.35, .35, grid[1:-1, 1:-1].shape) * step
         self.X, self.Y = X.ravel(), Y.ravel()
-        self.back = np.interp(self.X, profile[:, 0], profile[:, 1]) - .0035
-        self.front = np.interp(self.X, (.034, .144), (-.017, .009))
-        self.front += (_noise(X.shape, 8, rng) * .0024 + _noise(X.shape, 27, rng) * .0015).ravel()
-        self.back = np.maximum(self.back, self.front + .0001)
+
+        def back_wall(profile):
+            arc = profile[:np.argmin(profile[:, 0]) + 1][::-1]
+            return np.interp(self.X, arc[:, 0], arc[:, 1])
+
+        # Unfilled columns collapse into the steel rather than painting the
+        # entire inside of a nearly empty bucket with a sheet of soil.
+        self.back = .5 * (back_wall(outer) + back_wall(inner))
+        gap = self.hw - np.abs(self.Y)
+        # The two cheek plates curve into the mouth. Meet their actual
+        # outline at the edges instead of leaving a flat vertical side wall.
+        self.edge = np.interp(self.X, lip[:, 0], lip[:, 1])
+        chord = np.interp(self.X, lip[[0, -1], 0], lip[[0, -1], 1])
+        rough = (_noise(X.shape, 8, rng) * .0024 + _noise(X.shape, 27, rng) * .0015).ravel()
+        self.front = np.maximum(chord, self.edge - .85 * gap) + .001 + rough * np.minimum(1., gap * 250.)
+        self.front = np.minimum(self.front, self.back)
         self.room = self.back - self.front
         self.capacity = self.room.sum()
         self.heap = np.minimum.reduce([self.X - x[0], x[-1] - self.X, self.hw - np.abs(self.Y)])
-        self.heap = self.heap / self.heap.mean() / (.11 * 2 * self.hw)
+        self.heap = self.heap / self.heap.mean() / ((x[-1] - x[0]) * 2 * self.hw)
         self.noise = (_noise(X.shape, 7, rng) * .0020 + _noise(X.shape, 27, rng) * .0009).ravel()
         n = X.size
         ids = np.arange(n).reshape(X.shape)
@@ -312,22 +345,21 @@ class BucketFill:
         mat = make_material(stage, "/World/Soil/Looks/BucketFill", (.42, .315, .226, 1.), .97, 0.)
         soil_normal(stage, mat)
         UsdShade.MaterialBindingAPI.Apply(self.mesh.GetPrim()).Bind(mat)
-        self.grains = Clods(stage, "/World/Soil/BucketFill/Clods", n)
+        self.grains = Clods(stage, path.pathString + "/Clods", n)
         self.sizes = rng.uniform(.6, 1.3, (n, 3)).astype("f") * rng.lognormal(
             -6.42, .52, (n, 1)).clip(.0005, .004).astype("f")
-        self.exposed = rng.random(n) < .64
+        # Clods have a maximum lateral radius of 1.22 in prototype
+        # coordinates. Keep the entire grain inside, not only its centre.
+        self.exposed = (rng.random(n) < .64) & (1.23 * self.sizes[:, 1] < gap)
 
-    def update(self, R, p, load_m3):
-        from pxr import Gf, Vt
+    def update(self, R, load_m3):
+        from pxr import Vt
         show = load_m3 > 1.e-6
         if show != self.shown:
             self.visibility.Set("inherited" if show else "invisible")
             self.shown = show
         if not show:
             return
-        transform = np.eye(4)
-        transform[:3, :3], transform[:3, 3] = R, p
-        self.op.Set(Gf.Matrix4d(*transform.T.ravel()))
         fill = min(1., load_m3 / self.b.capacity)
         # The projected world horizontal is clipped by the actual lower lip,
         # shell and side plates. Find its offset by the contained volume.
@@ -352,7 +384,6 @@ class BucketFill:
 def worksite_horizon(stage, soil_mat):
     """Distant, static earth berms and a soft horizon beyond the work plot."""
     from pxr import Gf, Sdf, UsdGeom, UsdShade, Vt
-    from real_visuals import make_material
 
     def ring(path, radius, height, colors, material):
         n, m = height.shape
@@ -418,7 +449,6 @@ class ShoePrints:
 
     def __init__(self, stage, field, crawler):
         from pxr import UsdGeom, UsdShade
-        from real_visuals import make_material
         from excavator_core import interface as I
         self.f = field
         self.pitch = crawler.along[-1] / crawler.count

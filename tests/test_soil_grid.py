@@ -163,6 +163,10 @@ def test_loose_repose_intact_cohesion_and_reset_isolation():
     assert not cells[[0, 2], ..., 0].any()
     np.testing.assert_array_equal(before[1], cells[1])
     assert s.age.numpy().tolist() == [0, 36, 0]
+    batch.reset([2, 0])
+    np.testing.assert_array_equal(before[1], cells[1])
+    assert s.params.numpy()[0, 1] == pytest.approx(SH.SoilParams.from_name("dry").cohesion_pa)
+    assert s.params.numpy()[2, 1] == pytest.approx(SH.SoilParams.from_name("moist").cohesion_pa)
     for ids in ([0, 0], [-1], [3], [.5]):
         with pytest.raises(ValueError):
             batch.reset(ids)
@@ -329,3 +333,220 @@ def test_active_slopes_match_on_cpu_and_cuda(res):
     np.testing.assert_allclose(actual, cpu.s.ground.cells.numpy(), atol=4.e-6, rtol=2.e-5)
     np.testing.assert_array_equal(actual[2, ..., 0], gpu.initial.numpy())
     assert 0. < actual[1, -1, -1, 0] < .081
+
+
+@pytest.mark.parametrize("kind", ["cut", "trench"])
+@pytest.mark.parametrize("dt", [DT, .5 * DT])
+def test_uncovering_a_deep_pocket_gives_a_finite_conservative_slump(kind, dt):
+    b = SoilBatch(3, site=kind, material=["dry", "moist", "dry"], dt=dt)
+    g = b.s.ground
+    c = g.cells.numpy()
+    # A narrow cavity in dry and moist loose fill, and in dry intact
+    # substrate that expands as it fails. All six edges can feed it.
+    c[:, 51:60, 51:60, 0] = .105
+    c[:2, 51:60, 51:60, 1] = .105
+    c[:, 55, 55, :2] = [-.17, 0.]
+    g.next_active.fill_(3)
+    b.pin.numpy()[:, 2] = 1.
+    b.rotation.numpy()[:] = np.eye(3)
+    initial = c[..., 0].sum(axis=(1, 2), dtype=float) * g.dx ** 2
+    for _ in range(24):
+        old = c[..., 0].copy()
+        b.step()
+        gain = c[..., 0] - old
+        assert np.max(gain) <= .39 * dt
+    assert np.all(c[:, 55, 55, 0] > -.16)
+    assert b.s.ledger.numpy()[2, k.SWELL] > 0.
+    final = c[..., 0].sum(axis=(1, 2), dtype=float) * g.dx ** 2
+    np.testing.assert_allclose(final - b.s.ledger.numpy()[:, k.SWELL], initial, atol=3.e-8, rtol=0.)
+
+
+@pytest.mark.parametrize("kind", ["cut", "trench"])
+def test_buried_tool_neither_mines_jitter_nor_cuts_on_vertical_extraction(kind):
+    b = _scene(kind)
+    R, p = G.link_frames(OPEN)["bucket"]
+    height = b.f.h.copy()
+    for i in range(30):
+        pt = p + [0., 0., 1.e-5 * (i % 2)]
+        b.step(R, pt, (0., 0., -.18), DT)
+    for i in range(1, 41):
+        b.step(R, p + [0., 0., .005 * i], (0., 0., .30), DT)
+    assert b.totals["cut_bank_m3"] == 0.
+    assert b.totals["cut_loose_m3"] == 0.
+    assert b.load == 0.
+    np.testing.assert_array_equal(b.f.h, height)
+
+
+def test_neutral_vertical_support_survives_small_horizontal_reversals():
+    b = _scene()
+    R, p = G.link_frames(OPEN)["bucket"]
+    support = []
+    for i in range(36):
+        # Small alternating side motion while bearing on the same patch.
+        pt = p + [0., 2.e-4 * (i % 2), 0.]
+        reaction = b.step(R, pt, np.zeros(3), DT)
+        support.append(reaction.cut_force[2])
+    assert min(support[12:]) > 1.
+    assert np.max(np.abs(np.diff(support[12:]))) < 2.
+
+
+def test_resting_bucket_keeps_shear_until_unloaded():
+    b = _scene()
+    r, p = G.link_frames(OPEN)["bucket"]
+    for _ in range(8):
+        b.step(r, p, np.zeros(3), DT)
+    # Small chassis displacement with the valves closed. The bank bears
+    # the load while the linkage is stationary, then lets go on lift-out.
+    end = p + [.001, 0., 0.]
+    first = b.step(r, end, np.zeros(3), DT).cut_force.copy()
+    assert first[0] < -1. and first[2] > 1.
+    volume = b.load
+    for _ in range(60):
+        held = b.step(r, end, np.zeros(3), DT)
+    assert held.cut_force[0] == pytest.approx(first[0], abs=.1)
+    assert held.cut_force[2] > 1.
+    assert b.load == pytest.approx(volume, abs=1.e-9)
+    for z in np.linspace(.005, .25, 50):
+        clear = b.step(r, end + [0., 0., z], np.zeros(3), DT)
+    np.testing.assert_array_equal(clear.cut_force, np.zeros(3))
+    assert not b.s.strain.numpy().any()
+
+
+def test_lift_releases_buried_shear_by_displacement_not_just_valve_direction():
+    b = _scene()
+    r, p = G.link_frames(OPEN)["bucket"]
+    for _ in range(8):
+        b.step(r, p, np.zeros(3), DT)
+    end = p + [.002, 0., 0.]
+    preload = b.step(r, end, np.zeros(3), DT).cut_force.copy()
+    assert preload[0] < -1.
+    # A lift request alone must not remove horizontal support. A small
+    # upward movement should progressively unload the same contact patch.
+    lift = (0., 0., .2)
+    start = b.step(r, end, lift, DT).cut_force.copy()
+    raised = b.step(r, end + [0., 0., .001], lift, DT).cut_force.copy()
+    assert start[0] == pytest.approx(preload[0], abs=.1)
+    assert start[0] < raised[0] < 0.
+    assert raised[2] >= 0.
+
+
+def test_slew_command_cannot_rotate_the_boom_cut_load_into_a_side_force():
+    b = _scene()
+    r, p = G.link_frames(OPEN)["bucket"]
+    for z in np.linspace(.06, 0., 14):
+        press = b.step(r, p + [0., 0., z], (0., 0., -.24), DT)
+    assert press.cut_force[2] > 1.
+    # At the moment the swing starts, the side has not moved yet.
+    side = b.step(r, p, (0., .4, 0.), DT)
+    assert abs(side.cut_force[1]) < .01 and side.cut_force[2] > 0.
+    loaded = b.step(r, p + [0., .001, 0.], (0., .4, 0.), DT)
+    assert loaded.cut_force[1] < -1.
+    assert b.s.strain.numpy()[0, 1] > 0.
+    b.teleport()
+    assert not b.s.strain.numpy().any()
+
+
+@pytest.mark.parametrize("dt", [DT, DT / 2])
+def test_deposition_and_slope_flow_share_the_same_rise_limit(dt):
+    b = SoilBatch(1, dt=dt)
+    b.pin.numpy()[:, 2] = .8
+    b.rotation.numpy()[:] = np.eye(3)
+    g = b.s.ground
+    cells = g.cells.numpy()[0]
+    cells[61:70, 61:70, :2] = .11
+    cells[65, 65, :2] = [-.12, 0.]
+    g.deposit.numpy()[0, 65, 65] = .027
+    g.next_active.fill_(3)
+    volume = cells[..., 0].sum(dtype=float) + .027
+    for _ in range(25):
+        old = cells[..., 0].copy()
+        b.step()
+        assert np.max(cells[..., 0] - old) <= I.REAL_SOIL_SPILL_MAX_RISE_M * dt / DT + 1.e-6
+    assert g.deposit.numpy().sum() == 0.
+    assert cells[..., 0].sum(dtype=float) * g.dx ** 2 == pytest.approx(volume * g.dx ** 2, abs=1.e-8)
+
+
+@pytest.mark.parametrize("material", ["dry", "default", "moist"])
+def test_landing_burst_spreads_before_it_can_build_a_spike(material):
+    # A stream briefly converges on a cell at an 8x8 tile corner as a
+    # deeply buried bucket leaves. This is 35.5 mL on a 1 cm² footprint.
+    soil = _scene(material=material)
+    g = soil.s.ground
+    g.active.zero_()
+    g.next_active.numpy()[0, 8, 8] = 3
+    g.deposit.numpy()[0, 64, 64] = .355
+    initial = soil.invariant()
+    for _ in range(60):
+        _step(soil)
+        assert soil.f.h.max() < .05
+        assert soil.invariant() == pytest.approx(initial, abs=1.e-9)
+    assert soil.settling < 1.e-9
+    assert np.min(soil.f.h[63:66, 63:66]) > 0.
+
+
+def test_small_bank_failures_still_count_after_many_bucketfuls():
+    soil = _scene(material="dry")
+    soil.s.ledger.numpy()[0, k.SWELL] = .01
+    soil.surface[45:66, 45:66, 0] = .11
+    soil.s.ground.next_active.fill_(3)
+    initial = soil.invariant()
+    for _ in range(300):
+        _step(soil)
+    assert soil.s.ledger.numpy()[0, k.SWELL] > .0101
+    assert soil.invariant() == pytest.approx(initial, abs=1.e-8)
+
+
+@pytest.mark.parametrize("sign", [-1., 1.])
+def test_planted_tracks_resist_slew_and_unload_on_lift(sign):
+    soil, tracks = _track_scene(-.0013)
+    for _ in range(7):
+        _step(soil)
+    neutral = tracks.host[6][2]
+    # Less than 0.3 degrees of chassis yaw over six steps, no belt drive.
+    tracks.host[3][2] = sign * .045
+    for _ in range(6):
+        _step(soil)
+    dynamic = tracks.host[6][2]
+    tracks.host[3][2] = 0.
+    for _ in range(12):
+        _step(soil)
+    static = tracks.host[6][2]
+    assert sign * (dynamic - neutral) < sign * (static - neutral) < -1.
+    tracks.host[0][:, 2] += .10
+    _step(soil)
+    assert not tracks.tr.shear.numpy().any()
+    assert not tracks.host[6].any()
+
+
+def test_batched_link_coordinates_wrenches_and_independent_resets():
+    from soil_grid.coupling import WorksiteContact
+    from excavator_core import real_shape as RS
+    b = SoilBatch(2, material=["default", "dry"])
+    origins = np.array([[0., 0., 0.], [12., -4., 1.]], dtype="f")
+    contact = WorksiteContact(b, wp.array(origins, dtype=wp.vec3, device=b.device))
+    # Shoulder, elbow and wrist relative to the measured swing axis.
+    p = G.link_frames(np.zeros(4))
+    base = np.array([0., 0., -.0013])
+    p["base_link"] = np.eye(3), np.zeros(3)
+    transform = np.zeros((2, 5, 7), dtype="f")
+    transform[..., :3] = origins[:, None, :] + base + [p[key][1] for key in RS.LINKS]
+    transform[..., -1] = 1.
+    tf = wp.array(transform, dtype=float, device=b.device)
+    b.s.load.numpy()[:] = [.0005, 0.]
+    contact.step(tf)
+    np.testing.assert_allclose(b.pin.numpy(), transform[:, 4, :3] - origins, atol=2.e-6)
+    np.testing.assert_allclose(contact.points.numpy(), transform[..., :3])
+    f = contact.forces.numpy()
+    assert min(f[:, 0, 2]) > 0. and f[0, 4, 2] < 0. and f[1, 4, 2] == 0.
+    assert not f[:, 2:4].any()
+    expected = np.cross(b.s.center.numpy() - b.pin.numpy(), b.s.weight.numpy())
+    np.testing.assert_allclose(contact.torques.numpy()[:, 4], expected, atol=1.e-5)
+    tf.numpy()[:, :, 0] += .001
+    contact.step(tf)
+    b.reset([1])
+    tf.numpy()[0, :, 0] += .001
+    tf.numpy()[1, :, 0] -= .2
+    contact.step(tf)
+    assert b.s.age.numpy().tolist() == [3, 1]
+    np.testing.assert_allclose(contact.tracks.tr.v.numpy()[:, 0], [.001 / DT, 0.], atol=2.e-5)
+    assert b.s.load.numpy()[0] > 0. and b.s.load.numpy()[1] == 0.

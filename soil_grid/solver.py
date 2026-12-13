@@ -41,10 +41,14 @@ def material_row(p: SH.SoilParams):
                      k.B.heap_volume(tangent)], np.float32)
 
 
-def _grid(field, floor, n, device):
+def _grid(field, floor, n, device, dt):
     g = k.Grid()
     g.nx, g.ny = field.shape
     g.dx, g.x0, g.y0 = field.res, field.x0, field.y0
+    # [SIM] Gravity-driven yield per face. Four axial and two diagonal
+    # transfers together can raise a 1 cm column by at most 6.4 mm at 60 Hz.
+    g.flux_step = .225 * dt * float(np.sqrt(k.GRAVITY * field.res))
+    g.rise_step = I.REAL_SOIL_SPILL_MAX_RISE_M * dt * I.PHYSICS_HZ
     g.cells = wp.zeros((n, g.nx, g.ny), dtype=wp.vec4, device=device)
     g.floor = wp.array(floor, dtype=float, device=device)
     g.deposit = wp.zeros((n, g.nx, g.ny), dtype=float, device=device)
@@ -77,8 +81,8 @@ class SoilBatch:
         if box is None or self.site.kind not in ("cut", "trench") or self.site.pad is not None:
             raise ValueError("use soil_grid.solver.make_site('cut' or 'trench')")
         self.s = s = k.Soil()
-        s.ground = _grid(f, np.where(self.site.blocked, k.FREE, f.floor), self.n, self.device)
-        s.truck.bed = _grid(box.field, box.field.floor, self.n, self.device)
+        s.ground = _grid(f, np.where(self.site.blocked, k.FREE, f.floor), self.n, self.device, self.dt)
+        s.truck.bed = _grid(box.field, box.field.floor, self.n, self.device, self.dt)
         s.truck.origin = wp.vec2(*box.origin)
         s.truck.axis = wp.vec2(*box.axis)
         s.truck.rim = box.rim("back")
@@ -95,11 +99,11 @@ class SoilBatch:
 
         self.pin, self.rotation, self.intent = buf(wp.vec3), buf(wp.mat33), buf(wp.vec3)
         s.params = buf(float, 7)
-        s.sums, s.ledger = buf(float, 10), buf(float, 10)
+        s.sums, s.ledger = buf(float, 10), buf(wp.float64, 10)
         s.valid, s.age = buf(int), buf(int)
         s.last_p, s.last_R = buf(wp.vec3), buf(wp.mat33)
         s.last_v, s.accel, s.resistance = buf(wp.vec3), buf(wp.vec3), buf(wp.vec3)
-        s.load, s.strain = buf(float), buf(float)
+        s.load, s.strain = buf(float), buf(wp.vec2)
         s.bounds, s.velocity_tip = buf(wp.vec4), buf(wp.vec3)
         self.window = 2 * int(np.ceil((np.hypot(I.REAL_TIP_LEN_M, k.HALF) + .08) / f.res)) + 1
         s.scratch = buf(wp.vec2, self.window, self.window)
@@ -145,6 +149,9 @@ class SoilBatch:
         if isinstance(m, SH.SoilParams):
             rows = np.tile(material_row(m), (len(ids), 1))
         else:
+            if env_ids is not None and material is None:
+                # Restore each site's original material on a partial reset.
+                m = [m[i] for i in x]
             if len(m) != len(ids):
                 raise ValueError("one material per reset environment required")
             rows = np.stack([material_row(SH.SoilParams.from_name(v)) for v in m])
@@ -160,13 +167,14 @@ class SoilBatch:
             g.size.zero_()
             self._launch(k.compact_tiles, g.active.shape, self.s, g)
             stride = min(g.active.size, max(256, self.n * 32))
-            self._launch(k.settle_queued, (stride, k.TILE ** 2), g, stride)
             kernel, dim, args = k.slump_queued, (stride, k.TILE ** 2 // 2), (stride,)
-        else:
-            self._launch(k.settle, g.cells.shape, g)
         for axis in (0, 1, 2):
             for phase in (0, 1):
                 self._launch(kernel, dim, self.s, g, axis, phase, rate if axis != 2 else rate * .70, *args)
+        if self.device.is_cuda:
+            self._launch(k.settle_queued, (stride, k.TILE ** 2), g, stride)
+        else:
+            self._launch(k.settle, g.cells.shape, g)
 
     def step(self):
         if not self.device.is_cpu:
@@ -190,7 +198,7 @@ class SoilBatch:
         args = (s, self.pin, self.rotation, self.intent)
         self._launch(k.prepare, self.n, s, self.pin, self.rotation, self.dt)
         self._launch(k.release, s.scratch.shape, s)
-        self._launch(k.inspect_cut, s.scratch.shape, *args)
+        self._launch(k.inspect_cut, s.scratch.shape, *args, self.dt)
         self._launch(k.cut_balance, self.n, *args, self.dt)
         self._launch(k.move_cut, s.scratch.shape, s, self.pin)
         self._launch(k.spill, self.n, s, self.pin, self.rotation, self.dt)

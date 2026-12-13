@@ -87,29 +87,30 @@ def _surface_normals(h, res):
 class HeightSoilScene:
     """site(core soil_height.Site) 하나를 USD 에 놓는다. **world.reset() 전에** 만든다(콜라이더·마찰)."""
 
-    def __init__(self, stage, site, friction: float = I.BASE_PAD_FRICTION, detail=False):
+    def __init__(self, stage, site, friction: float = I.BASE_PAD_FRICTION, detail=False, root=ROOT):
+        self.root = root
         from pxr import Gf, Sdf, UsdGeom, UsdShade, Vt
         self.stage, self.site, self.f = stage, site, site.field
         self.detail = self.boundary = None
         if detail:
             from soil_render import EarthSurface
             self.detail = EarthSurface(site)
-        UsdGeom.Xform.Define(stage, ROOT)
+        UsdGeom.Xform.Define(stage, self.root)
         # ── 단단한 바닥 (충돌만) ──
-        UsdGeom.Xform.Define(stage, ROOT + "/Rigid")
+        UsdGeom.Xform.Define(stage, self.root + "/Rigid")
         z0 = site.rigid_floor_z
-        _box(stage, ROOT + "/Rigid/Floor", (-10, -10, z0 - 1.0), (10, 10, z0))
+        _box(stage, self.root + "/Rigid/Floor", (-10, -10, z0 - 1.0), (10, 10, z0))
         if site.kind in ("cut", "trench") and site.pad is None:
-            add_apron(stage, ROOT + "/Rigid", site, 10.)
+            add_apron(stage, self.root + "/Rigid", site, 10.)
         if site.pad is not None and z0 < 0:
             (xa, xb), (ya, yb) = site.pad
-            _box(stage, ROOT + "/Rigid/Pad", (xa, ya, z0), (xb, yb, 0.0))
+            _box(stage, self.root + "/Rigid/Pad", (xa, ya, z0), (xb, yb, 0.0))
         from _bootstrap import set_ground_friction
-        self.n_colliders = set_ground_friction(stage, friction, ground_path=ROOT + "/Rigid",
+        self.n_colliders = set_ground_friction(stage, friction, ground_path=self.root + "/Rigid",
                                                mat_path="/World/PhysicsMaterials/SoilGround")
         # ── 흙 메시 ──
         nx, ny = self.f.shape
-        self.mesh = UsdGeom.Mesh.Define(stage, ROOT + "/Surface")
+        self.mesh = UsdGeom.Mesh.Define(stage, self.root + "/Surface")
         ii, jj = np.meshgrid(np.arange(nx - 1), np.arange(ny - 1), indexing="ij")
         v = (ii * ny + jj).ravel()
         quads = np.stack([v, v + ny, v + ny + 1, v + 1], 1)          # (x+, y) → (x+, y+) → (x, y+) : 위에서 반시계
@@ -126,13 +127,13 @@ class HeightSoilScene:
         #   재질 없이 displayColor 만 두면 RTX 가 흰 기본 재질로 그렸다(11-20 GUI 캡처).
         from real_visuals import make_material, srgb_to_linear
         self._lin = (srgb_to_linear(I.REAL_SOIL_COLOR), srgb_to_linear(I.REAL_SOIL_LOOSE_COLOR))
-        mat = make_material(stage, ROOT + "/Looks/Soil", (*I.REAL_SOIL_COLOR, 1.0), 0.95, 0.0)
-        reader = UsdShade.Shader.Define(stage, ROOT + "/Looks/Soil/ColorReader")
+        mat = make_material(stage, self.root + "/Looks/Soil", (*I.REAL_SOIL_COLOR, 1.0), 0.95, 0.0)
+        reader = UsdShade.Shader.Define(stage, self.root + "/Looks/Soil/ColorReader")
         reader.CreateIdAttr("UsdPrimvarReader_float3")
         reader.CreateInput("varname", Sdf.ValueTypeNames.Token).Set("displayColor")
         reader.CreateInput("fallback", Sdf.ValueTypeNames.Float3).Set(Gf.Vec3f(*map(float, self._lin[0])))
         reader.CreateOutput("result", Sdf.ValueTypeNames.Float3)
-        UsdShade.Shader(stage.GetPrimAtPath(ROOT + "/Looks/Soil/Shader")).CreateInput(
+        UsdShade.Shader(stage.GetPrimAtPath(self.root + "/Looks/Soil/Shader")).CreateInput(
             "diffuseColor", Sdf.ValueTypeNames.Color3f).ConnectToSource(reader.ConnectableAPI(), "result")
         UsdShade.MaterialBindingAPI.Apply(self.mesh.GetPrim()).Bind(mat)
         X, Y = self.f.centers()
@@ -140,7 +141,7 @@ class HeightSoilScene:
         if self.detail:
             from soil_render import soil_normal, soil_uv
             soil_normal(stage, mat)
-            soil_uv(self.mesh, self._xy)
+            self.detail.bind_uv(self.mesh, self._xy)
         (xa, xb), (ya, yb) = (float(X.min()), float(X.max())), (float(Y.min()), float(Y.max()))
         self.mesh.CreateExtentAttr([Gf.Vec3f(xa, ya, -1.0), Gf.Vec3f(xb, yb, 1.0)])
         self._version = None
@@ -150,7 +151,7 @@ class HeightSoilScene:
         self.update(force=True)
         # ── 높이맵 밖 평지 (같은 흙 색, 테두리 네 장) ──
         R = 8.0
-        outer = UsdGeom.Mesh.Define(stage, ROOT + "/Outer")
+        outer = UsdGeom.Mesh.Define(stage, self.root + "/Outer")
         P = [(-R, -R), (R, -R), (R, R), (-R, R), (xa, ya), (xb, ya), (xb, yb), (xa, yb)]
         outer.CreatePointsAttr([Gf.Vec3f(x, y, 0.0) for x, y in P])
         outer.CreateFaceVertexCountsAttr([4, 4, 4, 4])
@@ -169,7 +170,7 @@ class HeightSoilScene:
         # ── 터파기 목표 선 ──
         if site.target is not None:
             (txa, txb), (tya, tyb), _ = site.target
-            curve = UsdGeom.BasisCurves.Define(stage, ROOT + "/Target")
+            curve = UsdGeom.BasisCurves.Define(stage, self.root + "/Target")
             z = 0.004
             curve.CreatePointsAttr([Gf.Vec3f(x, y, z) for x, y in
                                     [(txa, tya), (txb, tya), (txb, tyb), (txa, tyb), (txa, tya)]])
@@ -189,7 +190,7 @@ class HeightSoilScene:
         from pxr import Gf, UsdGeom, Vt
         from real_visuals import make_material
         b = self.box
-        root = ROOT + "/DumpBox"
+        root = self.root + "/DumpBox"
         _place_in_box_frame(UsdGeom.Xform.Define(stage, root), b)            # 아래 치수는 모두 상자 좌표
         steel = make_material(stage, root + "/Looks/Steel", (*I.REAL_DUMP_BOX_COLOR, 1.0), 0.55, 0.5)
         dark = make_material(stage, root + "/Looks/Rib", (*(0.8 * np.asarray(I.REAL_DUMP_BOX_COLOR)), 1.0), 0.6, 0.5)
@@ -221,7 +222,7 @@ class HeightSoilScene:
         X, Y = np.meshgrid(gx, gy, indexing="ij")
         self._box_xy = np.stack([X.ravel(), Y.ravel()], 1).astype(np.float32)
         self._box_shape = (nx + 2, ny + 2)
-        mesh = UsdGeom.Mesh.Define(stage, ROOT + "/BoxSoil")
+        mesh = UsdGeom.Mesh.Define(stage, self.root + "/BoxSoil")
         _place_in_box_frame(mesh, b)
         mx, my = self._box_shape
         ii, jj = np.meshgrid(np.arange(mx - 1), np.arange(my - 1), indexing="ij")
@@ -271,6 +272,7 @@ class HeightSoilScene:
         f = self.f
         if self.detail:
             h, col = self.detail.sample()
+            self.detail.update_uv(h)
             if self.boundary is not None:
                 self.boundary.update(h)
         else:
@@ -291,9 +293,9 @@ class BucketLoadVisual:
     """버킷에 담긴 흙 (보기용): 보이는 버킷 옆모습을 버킷 등 안쪽 점(REAL_DESIGN_GEOM bucket_heap_center) 쪽으로
     √(채운 비율) × 0.9 로 줄여 안쪽 폭으로 민 덩어리 — 채움 5~90 % 에서 옆모습 밖으로 안 나온다(흙 계산용 bucket.poly·하중 중심은
     힌지를 감싸 윗판 위로·입 밖으로 삐져나왔다, 11-21).
-    그리는 step 마다 버킷 링크 자세 · 크기를 다시 놓는다. 비면 숨긴다."""
+    흙은 버킷 링크를 따라간다. 적재량에 따라 크기를 바꾸고 비면 숨긴다."""
 
-    def __init__(self, stage, bucket):
+    def __init__(self, stage, bucket, link):
         from pxr import UsdGeom, UsdShade, Vt
         from excavator_core import real_shape as RS
         self.b = bucket
@@ -301,8 +303,9 @@ class BucketLoadVisual:
         from excavator_core.real_design import bucket_visual_side
         self.c = c = np.asarray(I.REAL_DESIGN_GEOM["bucket_heap_center"], float)
         V, T = RS.extrude(bucket_visual_side() - c, -hw, hw)      # 줄이는 중심이 원점 → 크기만 바꾸면 그 쪽으로 준다
-        self.xf = UsdGeom.Xform.Define(stage, ROOT + "/BucketLoad")
-        mesh = UsdGeom.Mesh.Define(stage, ROOT + "/BucketLoad/Heap")
+        path = link.GetPath().AppendChild("BucketLoad")
+        self.xf = UsdGeom.Xform.Define(stage, path)
+        mesh = UsdGeom.Mesh.Define(stage, path.AppendChild("Heap"))
         mesh.CreatePointsAttr(Vt.Vec3fArray.FromNumpy(V.astype(np.float32)))
         mesh.CreateFaceVertexCountsAttr(Vt.IntArray.FromNumpy(np.full(len(T), 3, np.int32)))
         mesh.CreateFaceVertexIndicesAttr(Vt.IntArray.FromNumpy(T.ravel().astype(np.int32)))
@@ -321,8 +324,9 @@ class BucketLoadVisual:
         self._n = np.asarray(bucket.mouth_normal, float)
         self._hw = w / 2 - 0.002
         self._k_h = 6.0 / (w * (3 * a - w))
-        self.mxf = UsdGeom.Xform.Define(stage, ROOT + "/BucketMound")
-        self.mound = UsdGeom.Mesh.Define(stage, ROOT + "/BucketMound/Heap")
+        mound = link.GetPath().AppendChild("BucketMound")
+        self.mxf = UsdGeom.Xform.Define(stage, mound)
+        self.mound = UsdGeom.Mesh.Define(stage, mound.AppendChild("Heap"))
         #   꼭짓점: 0..3 = 입 네 모서리(lip0 −y, lip0 +y, lip1 +y, lip1 −y), 4·5 = 용마루 (lip0 쪽, lip1 쪽)
         self.mound.CreateFaceVertexCountsAttr([4, 4, 3, 3])
         self.mound.CreateFaceVertexIndicesAttr([0, 3, 5, 4, 1, 4, 5, 2, 0, 4, 1, 3, 2, 5])
@@ -331,12 +335,11 @@ class BucketLoadVisual:
         self._mpts = self.mound.CreatePointsAttr()
         if mat:
             UsdShade.MaterialBindingAPI.Apply(self.mound.GetPrim()).Bind(mat)
-        self.mop = self.mxf.AddTransformOp()
         self.mimg = UsdGeom.Imageable(self.mxf.GetPrim())
         self.mshown = None
 
-    def _update_mound(self, R, p, load_m3):
-        from pxr import Gf, Vt
+    def _update_mound(self, load_m3):
+        from pxr import Vt
         over = load_m3 - self.b.capacity
         show = over > 2e-6
         if show != self.mshown:
@@ -353,14 +356,10 @@ class BucketLoadVisual:
         ys = [-self._hw, self._hw, self._hw, -self._hw, 0.0, 0.0]
         pts = np.array([(q[0], y, q[1]) for q, y in zip(xz, ys)], np.float32)
         self._mpts.Set(Vt.Vec3fArray.FromNumpy(pts))
-        M = np.eye(4)
-        M[:3, :3] = np.asarray(R, float)
-        M[:3, 3] = np.asarray(p, float)
-        self.mop.Set(Gf.Matrix4d(*M.T.ravel()))
 
-    def update(self, R, p, load_m3):
+    def update(self, R, load_m3):
         from pxr import Gf
-        self._update_mound(R, p, load_m3)
+        self._update_mound(load_m3)
         fill = float(np.clip(load_m3 / self.b.capacity, 0.0, 1.0))
         show = fill > 0.02
         if show != self.shown:
@@ -371,8 +370,8 @@ class BucketLoadVisual:
         s = 0.9 * np.sqrt(fill)
         c = np.array([self.c[0], 0.0, self.c[1]])
         M = np.eye(4)
-        M[:3, :3] = np.asarray(R, float) * np.array([s, 1.0, s])  # 링크 x·z 만 줄인다 (폭은 그대로)
-        M[:3, 3] = np.asarray(p, float) + np.asarray(R, float) @ c
+        M[:3, :3] = np.diag([s, 1.0, s])  # 링크 x·z 만 줄인다 (폭은 그대로)
+        M[:3, 3] = c
         self.op.Set(Gf.Matrix4d(*M.T.ravel()))                    # USD 는 행 벡터 규약 → 전치
 
 

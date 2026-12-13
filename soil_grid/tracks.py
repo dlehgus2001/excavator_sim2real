@@ -28,9 +28,16 @@ HULL = QUADRANTS * 2
 # The implicit contact update is stable at the original 60 Hz physics step.
 SUPPORT = 155000.
 DAMPING = 2250.
-# Measured ground velocity is averaged over two poses. Further yaw filtering
-# must stay short to avoid phase lag in a stop or a differential turn.
-YAW_BLEND = .65
+
+# Approximate shear displacement at peak tractive effort, based on
+# the scaled grouser height at the nominal pressure under a level track.
+# The original friction coefficient still limits every contact.
+GROUSER = float(I.REAL_DESIGN["grouser"])
+SHOE_LOAD = MASS * GRAVITY / (4. * STRAIGHT)
+SHEAR_K = MU * SHOE_LOAD / (1.20 * GROUSER)
+SIDE_K = .64 * SHEAR_K
+SHEAR_DAMPING = 40.
+SIDE_DAMPING = 29.
 
 
 def _samples():
@@ -239,6 +246,13 @@ def solve_contacts(s: Soil, tr: Tracks, dt: float, passes: int):
     tr.cab_dir[e] = cab_dir
     soft = float(4 * STRAIGHT) / (dt * (DAMPING + dt * SUPPORT))
     bias = SUPPORT / (DAMPING + dt * SUPPORT)
+    # Implicit tangential spring/damper. Express as an impulse constraint
+    # with the same stiffness at different physics periods.
+    cx = SHEAR_DAMPING + dt * SHEAR_K
+    cy = SIDE_DAMPING + dt * SIDE_K
+    # At the same slip, a loaded shoe can carry more shear. Use its
+    # normal impulse so the remainder of a partially lifted track keeps
+    # its traction. The yield displacement is unchanged by contact count.
     # Implicit spring/damper normal contacts and a projected friction disk.
     # Friction is higher along the grousers' driving direction than across.
     # Warm-start resting contacts. The previous impulse is only a solver
@@ -279,10 +293,13 @@ def solve_contacts(s: Soil, tr: Tracks, dt: float, passes: int):
             # loads. The friction projection still limits total traction.
             memory = tr.shear[e, k]
             engagement = wp.smoothstep(0., .55, wp.dot(up, n))
-            df = engagement * tr.belt[e][k / COUNT] - wp.dot(vel, f) + 16. * memory[0]
-            ds = -wp.dot(vel, side) + 12. * memory[1]
-            tx = old[1] + (df - 2.4 * old[1]) / (inv_mass(r, f, inv) + 2.4)
-            ty = old[2] + (ds - 3.6 * old[2]) / (inv_mass(r, side, inv) + 3.6)
+            df = engagement * tr.belt[e][k / COUNT] - wp.dot(vel, f) + (SHEAR_K / cx) * memory[0]
+            ds = -wp.dot(vel, side) + (SIDE_K / cy) * memory[1]
+            load = wp.max(.25 * dt * SHOE_LOAD, new_n) / SHOE_LOAD
+            soft_x = 1. / (load * cx)
+            soft_y = 1. / (load * cy)
+            tx = old[1] + (df - soft_x * old[1]) / (inv_mass(r, f, inv) + soft_x)
+            ty = old[2] + (ds - soft_y * old[2]) / (inv_mass(r, side, inv) + soft_y)
             mag = wp.sqrt(tx * tx + 1.65 * ty * ty)
             cone = wp.min(1., MU * new_n / wp.max(1.e-8, mag))
             new = wp.vec3(new_n, tx * cone, ty * cone)
@@ -349,8 +366,9 @@ def solve_contacts(s: Soil, tr: Tracks, dt: float, passes: int):
         belt = tr.belt[e][k / COUNT] * wp.smoothstep(0., .55, wp.dot(up, n))
         slip = wp.vec2(belt - wp.dot(actual, f), -wp.dot(actual, wp.cross(n, f)))
         memory = tr.shear[e, k] * wp.max(0., 1. - dt * wp.abs(belt) / (2. * HALF_LENGTH)) + dt * slip
-        limit = wp.min(.015, impulse[0] * MU * 2.4 / 16.)
-        tr.shear[e, k] = memory * wp.min(1., limit / wp.max(1.e-8, wp.length(memory)))
+        elastic = wp.vec2(SHEAR_K * memory[0], SIDE_K * memory[1] * wp.sqrt(1.65))
+        limit = SHOE_LOAD * MU * wp.min(1., impulse[0] / (.25 * dt * SHOE_LOAD))
+        tr.shear[e, k] = memory * wp.min(1., limit / wp.max(1.e-8, wp.length(elastic)))
     tr.reaction[e] = total
     tr.torque[e] = torque
     tr.support[e] = support
@@ -421,8 +439,8 @@ def imprint(s: Soil, tr: Tracks, span: int, dt: float):
             wake(g, e, u, v)
         else:
             wp.atomic_add(g.deposit, e, ii, jj, .25 * (dh + swell))
-    wp.atomic_add(s.ledger, e, SWELL, swell * g.dx * g.dx)
-    wp.atomic_add(s.ledger, e, RUT, dh * g.dx * g.dx)
+    wp.atomic_add(s.ledger, e, SWELL, wp.float64(swell * g.dx * g.dx))
+    wp.atomic_add(s.ledger, e, RUT, wp.float64(dh * g.dx * g.dx))
     # This thread owns its source cell. Keep downward compaction separate
     # from the incoming loose fill queued by adjacent footprints and drops.
     g.cells[e, i, j] = wp.vec4(z[0] - dh, wp.max(0., z[1] - dh), z[2] + imprint, z[3])

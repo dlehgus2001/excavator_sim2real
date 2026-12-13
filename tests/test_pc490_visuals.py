@@ -131,3 +131,49 @@ def test_instanced_cylinder_ends_follow_the_original_pins(tmp_path):
     for prim in stage.Traverse():
         assert not prim.HasAPI(UsdPhysics.RigidBodyAPI)
         assert not prim.HasAPI(UsdPhysics.CollisionAPI)
+
+
+def test_retained_soil_does_not_lag_a_swing_or_pass_through_the_cheeks():
+    from pxr import Gf
+    from excavator_core import guidance, soil_height
+    from sim_isaac.soil_height_scene import BucketLoadVisual
+    from sim_isaac.soil_render import BucketFill
+
+    stage = Usd.Stage.CreateInMemory()
+    link = UsdGeom.Xform.Define(stage, "/World/Machine/bucket")
+    pose = link.AddTransformOp()
+    bucket = soil_height.BucketGeom.real()
+    fill = BucketFill(stage, bucket, link.GetPrim())
+    legacy = BucketLoadVisual(stage, bucket, link.GetPrim())
+    for ratio in (.12, .54, 1., 1.14):
+        R, _ = guidance.link_frames(np.array([-.62, 1.24, 2.06, 0.]))["bucket"]
+        for visual in (fill, legacy):
+            visual.update(R, ratio * bucket.capacity)
+        # Move only the physical link, including a reversal and skipped
+        # visual updates. Even a single stale frame produces a visible gap.
+        parts = (fill.root, fill.grains.cloud, legacy.xf, legacy.mxf)
+        for yaw in (.4, .6, -.7, -1.55):
+            r, p = guidance.link_frames(np.array([-.62, 1.24, 2.06, yaw]))["bucket"]
+            matrix = np.eye(4)
+            matrix[:3, :3], matrix[:3, 3] = r, p
+            pose.Set(Gf.Matrix4d(*matrix.T.ravel()))
+            cache = UsdGeom.XformCache()
+            for part in parts:
+                world = np.asarray(cache.GetLocalToWorldTransform(part.GetPrim())).T
+                local = np.asarray(UsdGeom.Xformable(part.GetPrim()).GetLocalTransformation()).T
+                np.testing.assert_allclose(world, matrix @ local, atol=1.e-9)
+        # Check the outside of each actual grain prototype, not its centre.
+        cloud = fill.grains.cloud
+        radii = [np.abs(np.asarray(UsdGeom.Mesh.Get(stage, path).GetPointsAttr().Get())[:, 1]).max()
+                 for path in cloud.GetPrototypesRel().GetTargets()]
+        y = np.asarray(cloud.GetPositionsAttr().Get())[:, 1]
+        scales = np.asarray(cloud.GetScalesAttr().Get())[:, 1]
+        extent = np.abs(y) + scales * np.array(radii)[np.asarray(cloud.GetProtoIndicesAttr().Get())]
+        assert np.max(extent) < bucket.inner_width / 2
+        assert np.max(np.abs(fill.points[:, 1])) < bucket.inner_width / 2
+    for visual in (fill, legacy):
+        visual.update(R, 0.)
+    assert not (fill.shown or legacy.shown or legacy.mshown)
+    for prim in stage.Traverse():
+        assert not prim.HasAPI(UsdPhysics.RigidBodyAPI)
+        assert not prim.HasAPI(UsdPhysics.CollisionAPI)

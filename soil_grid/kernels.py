@@ -47,6 +47,8 @@ class Grid:
     size: wp.array(dtype=int)
     deposit: wp.array3d(dtype=float)
     changed: wp.array(dtype=int)
+    flux_step: float
+    rise_step: float
     x0: float
     y0: float
     dx: float
@@ -72,7 +74,8 @@ class Soil:
     params: wp.array2d(dtype=float)
     profile: wp.array(dtype=wp.vec3)
     sums: wp.array2d(dtype=float)
-    ledger: wp.array2d(dtype=float)
+    # Long-lived totals include sub-microlitre increments on many edges.
+    ledger: wp.array2d(dtype=wp.float64)
     # Per-environment state. The last pose uses valid=0 on reset/teleport.
     valid: wp.array(dtype=int)
     age: wp.array(dtype=int)
@@ -85,7 +88,7 @@ class Soil:
     # A local patch of pending cut depth and redistribution weight.
     bounds: wp.array(dtype=wp.vec4)
     velocity_tip: wp.array(dtype=wp.vec3)
-    strain: wp.array(dtype=float)
+    strain: wp.array(dtype=wp.vec2)  # cutting plane compression and signed side shear (m)
     scratch: wp.array3d(dtype=wp.vec2)
     packet: wp.array2d(dtype=wp.vec4)
     velocity: wp.array2d(dtype=wp.vec3)
@@ -245,7 +248,7 @@ def underside(poly: wp.array(dtype=wp.vec3), rot: wp.mat33, xy: wp.vec3, ay: wp.
 
 @wp.kernel
 def inspect_cut(s: Soil, pin: wp.array(dtype=wp.vec3), basis: wp.array(dtype=wp.mat33),
-                intent: wp.array(dtype=wp.vec3)):
+                intent: wp.array(dtype=wp.vec3), dt: float):
     e, ix, iy = wp.tid()
     p = pin[e]
     g = s.ground
@@ -277,8 +280,19 @@ def inspect_cut(s: Soil, pin: wp.array(dtype=wp.vec3), basis: wp.array(dtype=wp.
         # yields. Preserve that layer under the tool for passive support.
         skin = 0.003 if wp.length(intent[e]) < .004 else 0.
         penetration = cell[0] - wp.max(z + skin, g.floor[i, j])
-        if penetration > 0.0 and limits[3] > 1.e-5:
-            a = wp.min(penetration, wp.min(0.033, 4.0 * limits[3]))
+        # Sub-millimetre jitter at an otherwise static pose is elastic,
+        # not a new excavated slice. Ramp from this low-speed threshold.
+        travel = limits[3] * wp.smoothstep(.002 * dt, .009 * dt, limits[3])
+        if penetration > 0.0 and travel > 0.:
+            # Skip the receding face. A buried heel can still be below the
+            # surrounding bank when lifting out of a partially cleared cut.
+            old = s.last_p[e]
+            orient = s.last_R[e]
+            old_xy = xy + wp.vec3(p[0] - old[0], p[1] - old[1], 0.)
+            prior = old[2] + underside(s.profile, orient, old_xy, orient * wp.vec3(0., 1., 0.))
+            if prior <= z:
+                return
+            a = wp.min(penetration, wp.min(.72 * dt, 3.0 * travel))
             loose = wp.min(a, cell[1])
             bank = a - loose
             wp.atomic_add(s.sums, e, BANK, bank)
@@ -321,7 +335,8 @@ def soil_resistance(s: Soil, e: int, p: wp.vec3, R: wp.mat33, intent: wp.vec3, d
         move = move * wp.smoothstep(.008, .045, wp.length(move))
     speed = wp.length(move)
     direction = wp.normalize(move)
-    lat = wp.dot(direction, ay)
+    side = wp.vec3(-u[1], u[0], 0.)
+    lat = wp.dot(direction, side)
     fwd = wp.dot(direction, u)
     passive = float(0.)
     depth = float(0.)
@@ -365,45 +380,90 @@ def soil_resistance(s: Soil, e: int, p: wp.vec3, R: wp.mat33, intent: wp.vec3, d
         c_off += load * y
         depth += d * t / 12.0
         touch += t
-        compression += t * wp.clamp(-gap, 0., .005) / 12.
+        compression += t * wp.clamp(-gap, 0., .009) / 12.
     if passive > 1.e-6:
         s.point[e] += ay * (c_off / passive)
     blade = R * BLADE
-    rake = wp.length(wp.cross(blade, direction))
+    frontal = direction - lat * side
+    face = wp.normalize(frontal)
+    rake = wp.length(wp.cross(blade, face))
     area = 0.65 + 0.60 * rake
-    frontal = direction - lat * ay
-    if wp.abs(lat) < .05:
-        lat = 0.0
-    sideways = lat * ((bounds[1] - bounds[0]) / WIDTH) * ay
-    scale = speed / (speed + I.REAL_SOIL_SPEED_EPS_M_S)
+    scale = speed * wp.length(frontal) / (speed + I.REAL_SOIL_SPEED_EPS_M_S)
     up = wp.vec3(0., 0., 1.)
-    normal = up - direction[2] * direction
-    raw = passive * scale * (1.0 - wp.max(0., direction[2])) * (
-        I.REAL_SOIL_NORMAL_RATIO * normal - area * frontal - sideways)
-    if neutral:
-        raw = wp.vec3(raw[0], raw[1], wp.max(raw[2], 4200. * compression))
-    # Finite mobilisation of the passive wedge. Store up to 12 mm of
-    # compressive displacement. A stalled tool can support static pressure.
-    # A retreat unloads the wedge continuously, without switching the whole
-    # force on/off on alternating PhysX steps. A direction change resets it.
+    normal = up - face[2] * face
+    raw = passive * scale * (1.0 - wp.max(0., face[2])) * (
+        I.REAL_SOIL_NORMAL_RATIO * normal - area * face)
+    # A narrow tooth initially bears on only a fraction of the projected
+    # pressure area. A curled bucket resting on its heel mobilises more.
+    tooth = p[2] + (R * s.profile[0])[2] - s.point[e][2]
+    bearing = .43 + .42 * wp.smoothstep(.002, .045, tooth)
+    raw = wp.vec3(raw[0], raw[1], wp.min(raw[2], bearing * passive))
     previous = s.resistance[e]
-    strain = s.strain[e]
-    if wp.dot(previous, raw) < 0.:
-        previous = wp.vec3()
-        strain = 0.
-    normal_load = wp.normalize(raw)
-    displacement = -dt * wp.dot(actual, normal_load)
-    strain = wp.clamp(strain + displacement, 0., .012)
-    if speed < .001:
+    previous -= side * wp.dot(previous, side)
+    strain = s.strain[e][0]
+    # The compacted surface continues to support the tool on a reversal
+    # until it lifts off. This load is independent of the commanded motion.
+    limit = bearing * passive
+    spring = 5200. * compression
+    rate = actual[2] * (touch / 12.)
+    support = wp.clamp(spring - 85. * rate, 0., .70 * limit)
+    # On extraction, relax stored cutting pressure by actual motion.
+    # Switching directly from a stalled cut to lift must not release the
+    # entire wedge in one frame while the bucket is still buried.
+    lift = wp.smoothstep(.35, .78, face[2])
+    hold_weight = 1. if neutral else lift
+    hold = float(0.)
+    if hold_weight > 0.:
+        # Static bearing and rate-dependent resistance have separate
+        # limits. Do not carry transient overpressure into the static load.
+        spring = wp.clamp(previous[2], wp.min(spring, .70 * limit), 1.25 * limit)
+        bearing_force = wp.clamp(spring - 140. * rate, 0., (1.25 + .65 * lift) * limit)
+        support = wp.lerp(support, bearing_force, hold_weight)
+        prior = wp.dot(previous, u)
+        hold = wp.clamp(prior - 2800. * wp.dot(actual, u) * dt, -.75 * passive, .75 * passive)
+        if not neutral:
+            # A new opposing load cannot exceed the current cutting yield.
+            bound = wp.dot(raw, u)
+            hold = wp.clamp(hold, wp.min(0., wp.min(prior, bound)), wp.max(0., wp.max(prior, bound)))
+            # Release over 10 mm of upward travel, regardless of step rate.
+            hold *= wp.exp(-wp.max(actual[2], 0.) * dt / .010)
+    supported = wp.lerp(wp.max(previous[2], 0.), support, 1. - wp.exp(-dt / .021))
+    F = hold * u + supported * up
+    if hold_weight == 1.:
         strain *= wp.exp(-dt / .075)
-    target = raw * (1. - wp.exp(-strain / .003))
-    if neutral:
-        target = raw
-    F = wp.lerp(previous, target, 1.0 - wp.exp(-dt / .052))
-    if touch < 1.e-4 or (depth <= 1.e-6 and compression <= 1.e-6) or wp.dot(F, move) > 0.:
+    else:
+        # The passive wedge is elasto-plastic. Its force increases with
+        # actual compression while intent supplies the cutting direction.
+        # A velocity-dependent term opposes closure immediately to avoid
+        # feeding a delayed peak pressure back into a reversing tool.
+        axis = wp.normalize(raw)
+        close = -wp.dot(actual, axis)
+        yield_force = wp.length(raw)
+        if wp.dot(previous, axis) < 0.:
+            strain = 0.
+        stiffness = 3500.
+        strain = wp.clamp(strain + dt * close, 0., yield_force / stiffness)
+        pressure = wp.clamp(stiffness * strain + 55. * close, 0., yield_force)
+        active = wp.lerp(previous, axis * pressure, 1. - wp.exp(-dt / .014))
+        # Discard residual pressure that would drive a reversed command.
+        if wp.dot(active, face) > 0.:
+            active = wp.vec3()
+        active = wp.vec3(active[0], active[1], wp.max(supported, active[2]))
+        F = wp.lerp(active, F, hold_weight)
+    # A slew must not rotate stored digging pressure onto a cheek plate.
+    # Only actual sideways displacement loads that face. Its elastic return
+    # and damping are limited by the projected side area and local yield.
+    slip_rate = wp.dot(actual, side)
+    side_limit = passive * (bounds[1] - bounds[0]) / WIDTH
+    k_side = 1750.
+    travel = wp.min(.035, side_limit / k_side)
+    shear = wp.clamp(s.strain[e][1] + dt * slip_rate, -travel, travel)
+    F -= side * wp.clamp(k_side * shear + 45. * slip_rate, -side_limit, side_limit)
+    if touch < 1.e-4 or (depth <= 1.e-6 and compression <= 1.e-6):
         F = wp.vec3()
         strain = 0.
-    s.strain[e] = strain
+        shear = 0.
+    s.strain[e] = wp.vec2(strain, shear)
     s.resistance[e] = F
     s.force[e] = F
     s.sums[e, DEPTH] = depth
@@ -424,20 +484,24 @@ def cut_balance(s: Soil, pin: wp.array(dtype=wp.vec3), basis: wp.array(dtype=wp.
     moved = bank * swell + loose
     vel = s.velocity_tip[e] + s.last_v[e]
     into = wp.dot(wp.normalize(vel), R * MOUTH)
-    capture = wp.smoothstep(0.01, 0.38, into)
+    # Side plates displace their share of a cut even when the open mouth
+    # faces directly into the bank. Only the clear width can admit soil.
+    capture = (INNER / HALF) * wp.smoothstep(0.01, 0.38, into)
     room = wp.max(0.0, CAPACITY + s.params[e, 6] - s.load[e])
     take = wp.min(moved * capture, room)
-    max_push = 0.48 * dt * area * s.sums[e, FAN] / wp.max(1.e-9, s.sums[e, PEAK])
+    # Windrow growth shares the vertical motion budget with downslope
+    # flux. Material that cannot move remains at the cut face.
+    max_push = .19 * dt * area * s.sums[e, FAN] / wp.max(1.e-9, s.sums[e, PEAK])
     push = wp.min(moved - take, max_push)
     fraction = (take + push) / wp.max(1.e-15, moved)
     bank *= fraction
     loose *= fraction
     s.load[e] += take
-    s.ledger[e, CUT_BANK] += bank
-    s.ledger[e, CUT_LOOSE] += loose
-    s.ledger[e, SWELL] += bank * (swell - 1.)
-    s.ledger[e, TAKEN] += take
-    s.ledger[e, PUSHED] += push
+    s.ledger[e, CUT_BANK] += wp.float64(bank)
+    s.ledger[e, CUT_LOOSE] += wp.float64(loose)
+    s.ledger[e, SWELL] += wp.float64(bank * (swell - 1.))
+    s.ledger[e, TAKEN] += wp.float64(take)
+    s.ledger[e, PUSHED] += wp.float64(push)
     s.sums[e, NORM] = fraction
     s.sums[e, GATHER] = push / (area * wp.max(1.e-9, s.sums[e, FAN]))
     s.result[e] = wp.vec4(s.sums[e, DEPTH], take, push, 0.)
@@ -452,10 +516,16 @@ def move_cut(s: Soil, pin: wp.array(dtype=wp.vec3)):
         return
     g = s.ground
     i, j = window(g, pin[e], ix, iy, s.scratch.shape[1])
+    # Share the receiving column with loose material already falling or
+    # squeezed out by a track. No volume is clipped at the destination.
+    if dh > 0.:
+        g.deposit[e, i, j] += dh
+        wake(g, e, i, j)
+        return
     z = g.cells[e, i, j]
     # Partial cuts are partial *area* of the sampled slice. Remove the
     # same fraction of loose and intact volume as recorded in cut_balance.
-    loose = z[1] - s.sums[e, NORM] * wp.min(z[1], a[0]) + a[1] * s.sums[e, GATHER]
+    loose = z[1] - s.sums[e, NORM] * wp.min(z[1], a[0])
     g.cells[e, i, j] = wp.vec4(z[0] + dh, wp.max(0., loose), z[2] * wp.max(0., 1. - 140. * wp.abs(dh)), z[3])
     wake(g, e, i, j)
 
@@ -517,7 +587,7 @@ def spill(s: Soil, pin: wp.array(dtype=wp.vec3), basis: wp.array(dtype=wp.mat33)
                         s.velocity[e, slot] = v
                         out += vol
             s.load[e] = wp.max(0., s.load[e] - out)
-            s.ledger[e, SPILLED] += out
+            s.ledger[e, SPILLED] += wp.float64(out)
             a0 = s.result[e]
             s.result[e] = wp.vec4(a0[0], a0[1], a0[2], out)
     s.weight[e] = wp.vec3(0., 0., -GRAVITY * s.load[e] * s.params[e, 0] / s.params[e, 4])
@@ -527,12 +597,17 @@ def spill(s: Soil, pin: wp.array(dtype=wp.vec3), basis: wp.array(dtype=wp.mat33)
 
 
 @wp.func
-def land(g: Grid, e: int, x: float, y: float, volume: float):
+def land(g: Grid, e: int, x: float, y: float, volume: float, speed: float):
     # Spread each packet in proportion to its linear size. A fixed cell
     # count would change the physical impact radius at a coarser resolution.
     # Renormalise the footprint against walls and the boundary.
     i, j = at(g, x, y)
     radius = wp.min(I.REAL_SOIL_SPILL_R_M, .009 + 1.6 * wp.pow(volume, 1. / 3.))
+    # [SIM] Faster impacts spread further. Favour the downhill part of
+    # the footprint to keep a stream hitting a cut edge from stacking on
+    # the high rim. Read only the pre-impact surface throughout both passes.
+    radius += .016 * wp.clamp(speed, 0., 2.5)
+    level = height(g, e, x, y)
     cells = wp.max(1.5, radius / g.dx)
     r = int(wp.ceil(cells))
     width = 2 * r + 1
@@ -547,6 +622,7 @@ def land(g: Grid, e: int, x: float, y: float, volume: float):
                     dx = (x - g.x0) / g.dx - float(a) - .5
                     dy = (y - g.y0) / g.dx - float(b) - .5
                     w = wp.max(0., 1. - (dx * dx + dy * dy) / (cells * cells))
+                    w *= wp.clamp(1. + (level - c[0]) / .012, .025, 8.)
                     if pass_id == 0:
                         wsum += w
                     elif w > 0.0 and wsum > 0.0:
@@ -592,15 +668,15 @@ def fly(s: Soil, dt: float):
             in_bed = was_in
         if in_bed:
             if p[2] <= bed.cells[e, i, j][0] + .004:
-                if land(bed, e, uv[0], uv[1], vol):
-                    wp.atomic_add(s.ledger, e, BOXED, vol)
+                if land(bed, e, uv[0], uv[1], vol, -v[2]):
+                    wp.atomic_add(s.ledger, e, BOXED, wp.float64(vol))
                     vol = 0.
                     break
         else:
             gx, gy = at(g, p[0], p[1])
             if not inside(g, gx, gy):
                 if p[2] <= 0.:
-                    wp.atomic_add(s.ledger, e, LOST, vol)
+                    wp.atomic_add(s.ledger, e, LOST, wp.float64(vol))
                     vol = 0.
                     break
             elif (uv[0] >= -bed.x0 and uv[0] < -bed.x0 + t.wall + t.canopy
@@ -618,7 +694,7 @@ def fly(s: Soil, dt: float):
                     v = wp.vec3(.22 * d[0], .22 * d[1], -.02)
                     p = wp.vec3(p[0], p[1], wp.min(rim, old[2]))
             elif p[2] <= g.cells[e, gx, gy][0] + .003:
-                if land(g, e, p[0], p[1], vol):
+                if land(g, e, p[0], p[1], vol, -v[2]):
                     vol = 0.
                     break
                 # A blocked landing waits at the surface until the tool moves.
@@ -659,8 +735,8 @@ def overflow(s: Soil):
     v = b.y0 + (float(j) + .5) * b.dx + float(dj) * (t.wall + .022)
     x = world(t, u, v)
     vol = dh * b.dx * b.dx
-    if land(s.ground, e, x[0], x[1], vol):
-        wp.atomic_add(s.ledger, e, OVERFLOW, vol)
+    if land(s.ground, e, x[0], x[1], vol, 0.):
+        wp.atomic_add(s.ledger, e, OVERFLOW, wp.float64(vol))
         b.cells[e, i, j] = wp.vec4(a[0] - dh, wp.max(0., a[1] - dh), 0., FREE)
         wake(b, e, i, j)
 
@@ -674,14 +750,12 @@ def activate(g: Grid):
 
 @wp.func
 def settle_cell(g: Grid, e: int, i: int, j: int):
-    if g.active[e, i / TILE, j / TILE] <= 0:
-        return
     pending = g.deposit[e, i, j]
     if pending != 0.:
         c = g.cells[e, i, j]
         # Short settling queue prevents multiple simultaneous impacts from
         # creating a one-frame column. Residue stays in the volume ledger.
-        dh = wp.min(pending, wp.min(I.REAL_SOIL_SPILL_MAX_RISE_M, wp.max(c[3] - c[0], 0.)))
+        dh = wp.min(pending, wp.min(g.rise_step, wp.max(c[3] - c[0], 0.)))
         g.cells[e, i, j] = wp.vec4(c[0] + dh, wp.max(c[1] + dh, 0.), c[2] * wp.max(0., 1. - 100. * wp.max(dh, 0.)), c[3])
         g.deposit[e, i, j] = pending - dh
         if pending > dh:
@@ -714,11 +788,27 @@ def settle_queued(g: Grid, stride: int):
 def transfer(s: Soil, g: Grid, e: int, i: int, j: int, a: int, b: int, run: float, blend: float):
     hi = g.cells[e, i, j]
     lo = g.cells[e, a, b]
-    excess = hi[0] - lo[0] - run * s.params[e, 3]
-    if excess < 2.e-6:
-        return
     floor = g.floor[i, j]
     if floor >= FREE or g.floor[a, b] >= FREE:
+        return
+    pending = g.deposit[e, a, b]
+    incoming = g.deposit[e, i, j]
+    excess = hi[0] - lo[0] - pending - run * s.params[e, 3]
+    # A short burst of impacts can overfill one small pocket. Material
+    # still in motion follows the slope of the combined loose surface,
+    # before it can harden into an isolated vertical column. The paired
+    # cells already own this volume, so it must not swell a second time.
+    if incoming > 0.:
+        slip = wp.min(incoming, blend * (incoming + excess))
+        slip = wp.min(slip, lo[3] - lo[0] - pending)
+        if slip > 1.e-7:
+            g.deposit[e, i, j] = incoming - slip
+            pending += slip
+            g.deposit[e, a, b] = pending
+            wake(g, e, i, j)
+            wake(g, e, a, b)
+            excess -= slip
+    if excess < 2.e-6:
         return
     # An intact cohesive bank supports a steeper wall. Loose fill on top
     # can flow without breaking the bank. Once failed, soil is loose.
@@ -729,16 +819,22 @@ def transfer(s: Soil, g: Grid, e: int, i: int, j: int, a: int, b: int, run: floa
     avail = wp.min(excess, loose + fail)
     dh = wp.min(movable, blend * avail)
     swell = s.params[e, 4]
-    room = wp.max(0., lo[3] - lo[0])
+    # A high loose bank moves faster than a shallow slope. The six
+    # incoming edges share one cap per column, including queued impacts.
+    # Debit sources now and settle the loose layer after the last pass.
+    limit = wp.min(g.rise_step, 5.41421356 * g.flux_step)
+    budget = wp.max(0., wp.min(limit, lo[3] - lo[0]) - pending)
+    speed = g.flux_step * wp.sqrt(1. + avail / g.dx) * g.dx / run
+    room = wp.min(budget, speed)
     dh = wp.min(dh, wp.min(loose, room) + wp.max(0., room - loose) / swell)
     if dh <= 1.e-7:
         return
     extra = wp.max(0., dh - loose) * (swell - 1.0)
     if extra > 0.:
-        wp.atomic_add(s.ledger, e, SWELL, extra * g.dx * g.dx)
+        wp.atomic_add(s.ledger, e, SWELL, wp.float64(extra * g.dx * g.dx))
     gain = dh + extra
     g.cells[e, i, j] = wp.vec4(hi[0] - dh, wp.max(0., hi[1] - dh), hi[2] * wp.max(0., 1. - dh * 100.), hi[3])
-    g.cells[e, a, b] = wp.vec4(lo[0] + gain, lo[1] + gain, lo[2] * wp.max(0., 1. - gain * 100.), lo[3])
+    g.deposit[e, a, b] = pending + gain
     wake(g, e, i, j)
     wake(g, e, a, b)
 
@@ -767,7 +863,7 @@ def flux_edge(s: Soil, g: Grid, axis: int, phase: int, rate: float, e: int, m: i
         return
     if g.active[e, i / TILE, j / TILE] <= 0 and g.active[e, a / TILE, b / TILE] <= 0:
         return
-    d = g.cells[e, i, j][0] - g.cells[e, a, b][0]
+    d = (g.cells[e, i, j][0] + g.deposit[e, i, j]) - (g.cells[e, a, b][0] + g.deposit[e, a, b])
     if wp.abs(d) > run * s.params[e, 3]:
         if d > 0.:
             transfer(s, g, e, i, j, a, b, run, rate)
@@ -777,17 +873,19 @@ def flux_edge(s: Soil, g: Grid, axis: int, phase: int, rate: float, e: int, m: i
 
 @wp.kernel
 def compact_tiles(s: Soil, g: Grid):
-    # Look up the neighbours that a positive-x, positive-y, or alternating
-    # diagonal pass can reach. The fixed list is valid throughout all six
-    # passes. Transfers wake the next step, never mutate the active mask.
+    # Include both ends of every active edge. Either endpoint can be the
+    # receiving tile, which must settle incoming flux in this same step.
     e, i, j = wp.tid()
-    tx = wp.min(i + 1, g.active.shape[1] - 1)
-    ty = wp.min(j + 1, g.active.shape[2] - 1)
-    dy = ty
-    if s.age[e] % 2 != 0:
-        dy = wp.max(j - 1, 0)
-    if (g.active[e, i, j] | g.active[e, tx, j] | g.active[e, i, ty] |
-            g.active[e, i, dy] | g.active[e, tx, dy]) > 0:
+    nx = g.active.shape[1] - 1
+    ny = g.active.shape[2] - 1
+    xp = wp.min(i + 1, nx)
+    xm = wp.max(i - 1, 0)
+    yp = wp.min(j + 1, ny)
+    ym = wp.max(j - 1, 0)
+    dy = 1 - 2 * (s.age[e] % 2)
+    if (g.active[e, i, j] | g.active[e, xp, j] | g.active[e, xm, j] |
+            g.active[e, i, yp] | g.active[e, i, ym] |
+            g.active[e, xp, wp.clamp(j + dy, 0, ny)] | g.active[e, xm, wp.clamp(j - dy, 0, ny)]) > 0:
         row = wp.atomic_add(g.size, 0, 1)
         g.work[row] = wp.vec3i(e, i, j)
 
@@ -868,7 +966,7 @@ def reset_soil(s: Soil, env_ids: wp.array(dtype=int), initial: wp.array2d(dtype=
         s.packet[e, k] = wp.vec4()
         s.velocity[e, k] = wp.vec3()
     if k < 10:
-        s.ledger[e, k] = 0.
+        s.ledger[e, k] = wp.float64(0.)
         s.sums[e, k] = 0.
     if k < 7:
         s.params[e, k] = material[idx, k]
@@ -880,7 +978,7 @@ def reset_soil(s: Soil, env_ids: wp.array(dtype=int), initial: wp.array2d(dtype=
         s.last_v[e] = wp.vec3()
         s.accel[e] = wp.vec3()
         s.resistance[e] = wp.vec3()
-        s.strain[e] = 0.
+        s.strain[e] = wp.vec2()
         s.load[e] = 0.
         s.weight[e] = wp.vec3()
         s.center[e] = wp.vec3()

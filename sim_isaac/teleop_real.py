@@ -2,16 +2,16 @@
 teleop_real.py — **실기 모형(Fumotec PC-490 1:14.5)을 키보드로 조종** (Isaac Sim GUI). 기본은 흙 없음,
 `--site cut|trench` 면 높이맵 흙(절토·터파기 작업장, 아래).
 
-실기 URDF(`assets/urdf_real`)의 관절 위치, 구동 설정, 링크 질량과 관성은 공통이다.
+실기 URDF(`assets/urdf_real`)의 관절 위치, 링크 질량과 관성은 공통이다.
   - **지면 접촉** (`--stance ground`, 기본). 절토·터파기는 지금 흙의 높이와 경사에서 양쪽 궤도 반력을
     계산한다. 나머지 씬은 PhysX 접지면을 쓴다. 버킷으로 땅을 누르면 차체가 기울고 들릴 수 있다.
     `--stance pinned`로 하부를 고정하면 주행할 수 없다.
-  - **유압 밸브 = Jetson 실측 모델** (excavator_core.hydraulics.MeasuredValves, 11-19): 키 → 송신기 스틱 끝까지 민 명령 u
+  - **유압 밸브 = Jetson 실측 모델** (excavator_core.hydraulics, 11-19): 키 → 송신기 스틱 끝까지 민 명령 u
     (붐 −0.60 ~ +0.55 · 암·버킷 ±0.60) → 지연(붐 40 · 암 35 ms) · 1 차 지연 · 데드존 · 방향별 이득 · 붐+암 동시 조작 시 암
-    × 0.82, 버킷은 엔코더(링크) 공간에서 보정식으로 관절 속도. 그 뒤는 예전 TeleopValves 그대로 — 목표 앞섬 제한 · 실린더
-    끝 쿠션 · 릴리프(드라이브가 한계에 닿으면 목표가 물러남) · 키를 놓으면 그 자리 유지. 정지 토크 = 실기 토크 한계 ×
-    TELEOP_STALL_FRACTION. 흙과의 접촉은 버킷에 외력을 주고 밸브의 부하 입력으로 전달된다.
-  - **선회 기본 허용**. U/O 로 예전 스풀 선회, `--no-swing` 이면 선회 잠금.
+    × 0.82, 버킷은 엔코더(링크) 공간에서 보정식으로 관절 속도. 흙과의 접촉은 버킷에 외력을 주고 밸브 부하로 전달된다.
+  - 절토·터파기에서는 WorksiteValves 가 한 스텝 동안의 유량을 적분한다. 토압과 적재 하중을 반영하고
+    실린더 끝에서 감속한다. 관절별 감쇠와 선회 모터의 가속·제동 토크는 모형용 시뮬레이션 추정값이다.
+  - **선회 기본 허용**. U/O 로 선회, `--no-swing` 이면 선회 잠금.
   - 버킷 한계 −32 ~ 119° · 관절 속도 한계 = 실측. 붐·암 한계와 토크·드라이브는 예전 시뮬 기반(보정 전).
   - **이동 모드(Tab)**. 앞뒤는 하부(궤도) 기준이다. 모드를 바꾸면 밸브 유량을 비우고 팔·선회를 정지한다.
     누르고 있던 작업·주행 키는 놓은 뒤 다시 눌러야 한다. 카메라는 차체를 따라간다.
@@ -25,9 +25,9 @@ teleop_real.py — **실기 모형(Fumotec PC-490 1:14.5)을 키보드로 조종
   원지반·흐트러진 흙·궤도 자국을 구분하는 격자와 쏟아지는 흙의 비행을 함께 계산한다.
   절삭 저항과 담긴 흙 무게를 버킷 링크에 걸고, 그 관절 토크를
   유압 밸브의 압력-유량 특성(tau_soil)에 넣는다 — 깊게 파면 느려지고 정지 토크를 넘으면 멈춘다.
-    cut     절토: 원지반 z = 0(목표면, 그 아래 0.20 m 까지 흙 — 터파기와 같은 땅) 위, 굴착기 앞 0.28 m 부터 높이 0.14 m 원뿔 흙 더미 7.4 L(I.REAL_CUT_SITE —
-            버킷 10 번 안에 다 뜬다). 터파기와 같은 덤프 상자가 왼쪽 45°(긴 변 반경 방향)에 있다. 부푼 더미(8.8 L)가
-            상자(9.7 L) 하나에 들어간다. T = 트럭 교대(비우고 대수·부피를 센다).
+    cut     절토는 높이 0인 목표면 아래 0.20 m까지 파낼 수 있다. 굴착기 앞 0.28 m부터 높이 0.14 m,
+            부피 7.4 L의 원뿔형 흙더미가 있다(I.REAL_CUT_SITE). 터파기와 같은 덤프 상자(9.7 L)가
+            왼쪽 45°에 있다. T를 누르면 상자를 비우고 운반한 대수와 부피를 센다.
     trench  터파기: 평지를 0.20 m 까지 팔 수 있다(그 아래는 단단). 노란 선 = 목표(폭 16 × 길이 37 cm × 깊이 12 cm,
             I.REAL_TRENCH_SITE). **덤프 상자**(덤프트럭 적재함 모양, 안치수 44 × 20 × 11 cm = 9.7 L — 목표 흙이 다
             들어간다)가 터파기 방향에서 왼쪽 45°(U 로 선회)에 있다: 붐을 올려 벽 위로 가져가 버킷을 펴면(A) 상자에 쌓이고,
@@ -410,12 +410,24 @@ class Keys:
                 self.pending.extend(key for key in k.split('+') if key in CMD)
 
 
+def set_worksite_drives(stage):
+    """Apply the same measured arm limits and per-axis gains to each imported model."""
+    from _bootstrap import set_arm_drive_gains
+    from excavator_core import hydraulics as H
+    for j, name in enumerate(I.JOINT_NAMES):
+        count = set_arm_drive_gains(stage, H.WORKSITE_STIFFNESS[j], H.WORKSITE_DAMPING[j],
+                                    H.WORKSITE_TORQUE[j], I.REAL_JOINT_MAX_VELOCITY[name],
+                                    joint_suffixes=(name + '_joint',), joint_limits=False, verbose=False)
+        if count != 1:
+            raise RuntimeError(f"expected one {name} drive on the source machine, found {count}")
+
+
 def run(args, app, report):
     from contextlib import nullcontext
     from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics
     from _bootstrap import (_try, add_dome_light, import_urdf_stage, load_api, set_arm_drive_gains,
                             set_arm_joint_limits, set_ground_friction)
-    from excavator_core import real_shape as RS
+    from excavator_core import hydraulics as H, real_shape as RS
     from excavator_core.base_state import LiftTracker, track_state
     free = args.stance == 'ground'
     stage, usd = import_urdf_stage(app, ROOT / 'assets/urdf_real/excavator_real.urdf', report['_tmp'], 'real_teleop',
@@ -435,7 +447,11 @@ def run(args, app, report):
     tracks = TrackPads(stage) if flat_drive else None   # 궤도 접지판 + 표면 속도 (이동 모드)
     tau_max = np.array([I.REAL_JOINT_MAX_TORQUE[n] for n in I.JOINT_NAMES])
     vel_max = np.array([I.REAL_JOINT_MAX_VELOCITY[n] for n in I.JOINT_NAMES])
-    set_arm_drive_gains(stage, I.REAL_DRIVE_STIFFNESS, I.REAL_DRIVE_DAMPING, tau_max, vel_max, joint_limits=False)
+    if earthwork:
+        tau_max = H.WORKSITE_TORQUE.copy()
+        set_worksite_drives(stage)
+    else:
+        set_arm_drive_gains(stage, I.REAL_DRIVE_STIFFNESS, I.REAL_DRIVE_DAMPING, tau_max, vel_max, joint_limits=False)
     set_arm_joint_limits(stage, I.REAL_JOINT_LIMITS)
     api = load_api(verbose=False)
     world = api['World'](stage_units_in_meters=1.0, physics_dt=1 / I.PHYSICS_HZ, rendering_dt=1 / I.PHYSICS_HZ)
@@ -449,7 +465,13 @@ def run(args, app, report):
         from excavator_core import soil_height as SH
         from soil_height_scene import HeightSoilScene
         if earthwork:
+            from pxr import PhysxSchema
             from soil_grid.solver import WorksiteSoil, make_site
+            # At 60 Hz TGS spent part of the boom velocity limit on a
+            # gravity bias even at rest. PGS tracks the measured rates with
+            # the original joint limits and the same single physics step.
+            scene = next(p for p in stage.Traverse() if p.IsA(UsdPhysics.Scene))
+            PhysxSchema.PhysxSceneAPI.Apply(scene).CreateSolverTypeAttr('PGS')
             site = make_site(args.site)
         else:
             site = SH.load_heightmap_site(args.heightmap)
@@ -494,6 +516,14 @@ def run(args, app, report):
     hi = np.array([I.REAL_JOINT_LIMITS[n][1] for n in I.JOINT_NAMES])
     full = np.zeros(len(names))
 
+    def apply_target(rates=None):
+        speed_target = None
+        if earthwork:
+            speed_target = np.zeros_like(full)
+            if rates is not None:
+                speed_target[arm] = rates
+        robot.apply_action(Action(joint_positions=full.copy(), joint_velocities=speed_target))
+
     def set_pose(q):
         full[arm] = q
         if free:
@@ -502,7 +532,7 @@ def run(args, app, report):
             robot.set_angular_velocity(np.zeros(3))
         robot.set_joint_positions(full)
         robot.set_joint_velocities(np.zeros_like(full))
-        robot.apply_action(Action(joint_positions=full.copy()))
+        apply_target()
 
     def base_pose():
         tf = np.asarray(pv.get_link_transforms()).reshape(-1, pv.max_links, 7)[0]
@@ -518,7 +548,7 @@ def run(args, app, report):
         load_vis = None
         if detailed:
             from soil_render import BucketFill, ShoePrints, SoilDetail
-            load_vis = BucketFill(stage, soil.b)
+            load_vis = BucketFill(stage, soil.b, find_link_prim(stage, "bucket"))
             soil_detail = SoilDetail(stage, site, soil.packets)
             if crawler is not None:
                 prints = ShoePrints(stage, site.field, crawler)
@@ -526,9 +556,9 @@ def run(args, app, report):
             soil_scene.update(force=True)
             soil_detail.update()
         elif not args.headless:
-            load_vis = BucketLoadVisual(stage, soil.b)
+            load_vis = BucketLoadVisual(stage, soil.b, find_link_prim(stage, "bucket"))
         if earthwork and free:
-            from soil_grid.tracks import TrackContact, YAW_BLEND
+            from soil_grid.tracks import TrackContact
             terrain_tracks = TrackContact(soil.batch)
 
     previous_base = None
@@ -548,10 +578,10 @@ def run(args, app, report):
             D = R @ old_R.T
             vel[3:] = (D[[2, 0, 1], [1, 2, 0]] - D[[1, 2, 0], [2, 0, 1]]) * (.5 * I.PHYSICS_HZ)
         measured = 0.5 * (vel + prior)
+        # With the damped slew drive, feeding a lagged yaw rate back
+        # into track shear can excite a turn when the bucket is wedged.
+        measured[5] = vel[5]
         previous_base = (com, R, vel)
-        # The yaw drive has a high-frequency compliant mode. Use the
-        # low-frequency yaw rate for soil shear, not motor oscillations.
-        measured[5] = YAW_BLEND * measured[5] + (1. - YAW_BLEND) * terrain_tracks.host[3][2]
         terrain_tracks.update(base, poses, measured, belts)
         return base[0], *terrain_tracks.host[5:7], poses['cab'][1], *terrain_tracks.host[8:10]
 
@@ -563,14 +593,17 @@ def run(args, app, report):
             rb, pb = poses['bucket']
             load = soil.step(rb, pb, np.zeros(3), 1 / I.PHYSICS_HZ)
             wrench.apply(pb, load.wrenches(), support)
-        world.step(render=not args.headless)
+        world.step(render=False)
         if not args.headless:
             cylinders.update(read_links())
+            world.render()
     p0 = base_pose()[0] if free else None
-    from excavator_core.hydraulics import MeasuredValves
     swing = args.swing
-    valves = MeasuredValves(Q0, swing=swing, stall_torque=I.TELEOP_STALL_FRACTION * tau_max, lo=lo, hi=hi,
-                            stiffness=I.REAL_DRIVE_STIFFNESS)       # 실측 유압 모델 (지연·1차 지연·데드존·방향별 이득)
+    if earthwork:
+        valves = H.WorksiteValves(Q0, swing=swing)
+    else:
+        valves = H.MeasuredValves(Q0, swing=swing, stall_torque=I.TELEOP_STALL_FRACTION * tau_max, lo=lo, hi=hi,
+                                  stiffness=I.REAL_DRIVE_STIFFNESS)
     if soil is not None:
         geom0 = K.geom_real()
         soil_hud = dict(max_force_n=0., max_depth_m=0., max_load_kg=0., max_tau_frac=np.zeros(4), dumped_m3=0.)
@@ -747,7 +780,7 @@ def run(args, app, report):
                 tracks.set(np.zeros((2, 3)))
             anchor = was_moving and not drive.moving    # 궤도가 선 그 step — 밀림 기준점을 여기서 다시 잡는다
         full[arm] = tgt
-        robot.apply_action(Action(joint_positions=full.copy()))
+        apply_target(valves.velocity if earthwork else None)
         links = read_links()
         if soil is not None:                            # 흙: 실측 버킷 자세로 깎고, 명령한 날끝 속도로 저항 방향
             g = soil_geom()
@@ -789,16 +822,18 @@ def run(args, app, report):
                 rt['base'] += lag
             rt['skipped'] = 0 if render else rt['skipped'] + 1
             rt['renders'] += render
-        if render:                                      # 실린더 그림·흙 메시는 그리는 step 에만 (USD 쓰기 줄이기)
-            # Publish one change set per frame. Keep camera queries outside
-            # the block so they see a fully updated USD stage.
+        # Integrate once also on a display frame. Read back the same pose
+        # that the renderer will use for the bucket, cylinders and hoses.
+        world.step(render=False)
+        if render:
+            visible = read_links()
             with visual_changes():
-                cylinders.update(links)
+                cylinders.update(visible)
                 if crawler is not None:
                     crawler.update()
                 if soil_scene is not None:
                     soil_scene.update()
-                    load_vis.update(*links['bucket'], soil.load)
+                    load_vis.update(visible['bucket'][0], soil.load)
                     if soil_detail is not None:
                         soil_detail.update()
                     if prints is not None:
@@ -807,7 +842,7 @@ def run(args, app, report):
                 pb_now = base_pose()[0]
                 follow.shift(pb_now - cam_ref)
                 cam_ref = pb_now
-        world.step(render=render)
+            world.render()
         step += 1
         if anchor:
             p0 = np.r_[base_pose()[0][:2], p0[2]]
