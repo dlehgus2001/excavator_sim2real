@@ -190,6 +190,7 @@ class Phase1Env:
         self.terrain_source = self._default_source       # (ids) → 지형을 놓는다 (trainer 가 replay 혼합으로 바꾼다)
         self.goal_source = None                           # low 모드 θ_goal (None = 남은 흙 방향 샘플)
         self.entry_weight = 1.0                           # 진입 방위 벌점 배율 (Trainer 커리큘럼이 0 → 1 로, 검증은 1)
+        self.pitch_over_weight = 1.0                      # 2° 넘는 피치 벌점 배율 (Trainer 커리큘럼 200 → 300 반복, 검증은 1)
         self.start_cab_source = None                      # (ids) → 시작 선회각 (None = 랜덤)
         self.tip_force = z(N, 3)
         self._last_wrench = (z(N, 3), z(N, 3), z(N, 3))
@@ -850,8 +851,8 @@ class Phase1Env:
         da = (a - self.prev_action).pow(2).sum(-1)
         vb = mch.base_v.pow(2).sum(-1)
         r_stab = -rw.w_p * (pitch ** 2 + roll ** 2 + vb)
-        if rw.w_pitch_over > 0:                                       # 2° 넘는 피치만 세게 (12-13 사용자)
-            r_stab = r_stab - rw.w_pitch_over * torch.relu(pitch.abs() - math.radians(rw.pitch_soft_deg)) ** 2
+        if rw.w_pitch_over > 0 and self.pitch_over_weight > 0:      # 2° 넘는 피치만 세게 (12-13 사용자, 12-14 커리큘럼)
+            r_stab = r_stab - rw.w_pitch_over * self.pitch_over_weight * torch.relu(pitch.abs() - math.radians(rw.pitch_soft_deg)) ** 2
         # 진입 방위 벌점 (12-10 사용자): 흙에 처음 들어가는 순간 한 번, 허용 각 밖만
         entry_err = dgoal.abs()
         over = torch.relu(entry_err - math.radians(rw.entry_tol_deg)) / math.radians(rw.entry_scale_deg)

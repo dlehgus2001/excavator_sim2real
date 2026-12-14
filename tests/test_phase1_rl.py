@@ -1034,6 +1034,7 @@ def test_entry_penalty_capped_and_ramped_in(tmp_path):
     # 학습: 반복마다 배율을 env 에 걸고, 검증은 1 로 잰 뒤 되돌린다. 전환은 다 켜진 뒤에만.
     cfg = small_cfg(2, "low_ppo.rollout_steps=4", "protocol.validate_every=1", "terrain.validation_size=2",
                     "reward_low.entry_warmup_iters=2", "reward_low.entry_ramp_iters=2",
+                    "reward_low.pitch_over_warmup_iters=0", "reward_low.pitch_over_ramp_iters=0",   # (피치 커리큘럼은 따로)
                     "protocol.low_success_rate=0.0", "protocol.plateau_window=1", "protocol.plateau_rel=1e9",
                     "protocol.low_follow_slope=0", "protocol.val_follow_goals=0")   # (지시 추종 시험은 따로 — 여기선 느려지기만)
     tr = Trainer(cfg, tmp_path / "r")
@@ -1211,6 +1212,36 @@ def test_pitch_over_soft_limit_penalized():
     assert float(extra[ok].abs().max()) > 1e-4                           # 2° 를 넘는 step 이 있다
     assert torch.allclose((r1 - r0)[ok], extra[ok], atol=1e-5)
     assert Phase1Cfg.from_checkpoint({"reward_low": {"w_p": 0.5}}).reward_low.w_pitch_over == 0.0
+
+
+def test_pitch_over_penalty_ramped_in():
+    """12-14 사용자: 2° 넘는 피치 벌점은 처음부터 세면 학습이 안 된다 → 하위 반복 200 까지 0, 300 까지 0 → 1 선형.
+    배율 0 이면 그 항이 없고, 0.5 면 절반이다."""
+    import math
+    from phase1_rl.trainer import pitch_over_weight
+    rw = Phase1Cfg().reward_low
+    assert (rw.pitch_over_warmup_iters, rw.pitch_over_ramp_iters) == (200, 100)
+    assert pitch_over_weight(0, rw) == 0.0 and pitch_over_weight(199, rw) == 0.0
+    assert pitch_over_weight(250, rw) == pytest.approx(0.5) and pitch_over_weight(300, rw) == 1.0
+    assert pitch_over_weight(10 ** 6, rw) == 1.0
+    rs = []
+    for k in (0.0, 0.5, 1.0):
+        torch.manual_seed(0)
+        e = Phase1Env(small_cfg(2, "sim.device=cpu", "reward_low.w_pitch_over=10", "low_task.tilt_limit_deg=40"))
+        e.pitch_over_weight = k
+        e.valves.randomize = False
+        e.reset_all("low")
+        r, pit = [], []
+        for _ in range(60):
+            o = e.step(torch.tensor([[0.0, 1.0, 0.0, 0.0]] * 2))
+            r.append(o.low_reward.clone()); pit.append(o.info["pitch"].clone())
+        rs.append((torch.stack(r), torch.stack(pit)))
+    (r0, p0), (rh, _), (r1, _) = rs
+    extra = -10.0 * torch.relu(p0.abs() - math.radians(2.0)) ** 2
+    ok = r0 > -1.99
+    assert float(extra[ok].abs().max()) > 1e-4
+    assert torch.allclose((rh - r0)[ok], 0.5 * extra[ok], atol=1e-5)
+    assert torch.allclose((r1 - r0)[ok], extra[ok], atol=1e-5)
 
 
 def test_low_mode_terrain_continuation_rules():

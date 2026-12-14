@@ -119,12 +119,20 @@ def _snap_cat(its: list) -> dict:
     return out
 
 
-def entry_weight(it: int, rw) -> float:
-    """진입 방위 벌점 커리큘럼 (12-10): 하위 반복 it 까지 warmup 동안 0, 그 뒤 ramp 동안 0 → 1 선형, 이후 1."""
-    w0, wr = int(rw.entry_warmup_iters), int(rw.entry_ramp_iters)
+def _ramp(it: int, w0: int, wr: int) -> float:
     if it < w0:
         return 0.0
     return 1.0 if wr <= 0 else min(1.0, (it - w0) / wr)
+
+
+def entry_weight(it: int, rw) -> float:
+    """진입 방위 벌점 커리큘럼 (12-10): 하위 반복 it 까지 warmup 동안 0, 그 뒤 ramp 동안 0 → 1 선형, 이후 1."""
+    return _ramp(it, int(rw.entry_warmup_iters), int(rw.entry_ramp_iters))
+
+
+def pitch_over_weight(it: int, rw) -> float:
+    """2° 넘는 피치 벌점 커리큘럼 (12-14 사용자): 기본 200 반복까지 0, 300 반복까지 0 → 1 선형, 이후 1."""
+    return _ramp(it, int(rw.pitch_over_warmup_iters), int(rw.pitch_over_ramp_iters))
 
 
 class Trainer:
@@ -375,6 +383,7 @@ class Trainer:
         for it in range(max_iters):
             t0 = time.time()
             env.entry_weight = entry_weight(self.iters["low"], cfg.reward_low)
+            env.pitch_over_weight = pitch_over_weight(self.iters["low"], cfg.reward_low)
             stats = {"ret": [], "exit": 0, "done": 0, "fill": [], "fail": 0, "gerr": []}
             for _ in range(buf.T):
                 a, logp, v = self.low.act(obs)
@@ -406,7 +415,7 @@ class Trainer:
                                       "exit_rate": stats["exit"] / n, "fail_rate": stats["fail"] / n,
                                       "fill": np.mean(stats["fill"]) if stats["fill"] else 0.0,
                                       "goal_err_deg": math.degrees(float(np.median(stats["gerr"]))) if stats["gerr"] else None,
-                                      "entry_w": env.entry_weight,
+                                      "entry_w": env.entry_weight, "pitch_w": env.pitch_over_weight,
                                       "episodes": stats["done"], "sec": time.time() - t0, **u})
             if self.iters["low"] % cfg.protocol.checkpoint_every == 0:
                 self.save(f"low_{self.iters['low']}")
@@ -430,7 +439,9 @@ class Trainer:
                     env.reset_all("low")
                 obs = env.low_obs()
                 ep["r"].zero_()
-                ramped = cfg.reward_low.w_entry <= 0 or entry_weight(self.iters["low"], cfg.reward_low) >= 1.0
+                ramped = ((cfg.reward_low.w_entry <= 0 or entry_weight(self.iters["low"], cfg.reward_low) >= 1.0)
+                          and (cfg.reward_low.w_pitch_over <= 0
+                               or pitch_over_weight(self.iters["low"], cfg.reward_low) >= 1.0))   # 피치 벌점도 다 켜진 뒤
                 mid_ready = (cfg.protocol.val_mid_cases <= 0 or cfg.low_task.continue_terrain <= 0
                              or self._val_mid is not None or self._mid_gave_up)     # 이어 파던 지형 검증 세트가 고정된 뒤에만 전환
                 if (self._low_passed(v) and self._plateau("low") and ramped and mid_ready
@@ -726,6 +737,7 @@ class Trainer:
         fol = {"grel": [], "erel": [], "aerr": [], "exit": [], "fill": [], "valid": [], "off": []}
         offs = list(range(int(self._validation_set()["u"].shape[1]) + 1))   # 사본 0 = 무게중심 지시, 1.. = 무작위 지시
         w_saved, env.entry_weight = env.entry_weight, 1.0   # 검증 점수 = 진입 벌점을 다 켠 최종 목표 (커리큘럼과 무관)
+        p_saved, env.pitch_over_weight = env.pitch_over_weight, 1.0   # 피치 벌점도 다 켠 값
         for off, m in self._val_chunks():
             copies = max(1, env.N // m)
             for p0 in range(0, len(offs), copies):
@@ -774,6 +786,7 @@ class Trainer:
                     fol["exit"].append(res["exit"][sl]); fol["fill"].append(res["fill"][sl])
                     fol["valid"].append(ok[sl]); fol["off"].append(torch.full((m,), o != 0, device=self.dev))
         env.entry_weight = w_saved
+        env.pitch_over_weight = p_saved
         gerr = torch.cat(gerr_all)
         res = {k: torch.cat(v) for k, v in allres.items()}
         n = len(res["exit"])

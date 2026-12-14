@@ -180,6 +180,8 @@ class LowRewardCfg:
     pitch_soft_deg: float = 2.0     # 차체 |피치| 가 이 각을 넘는 부분에 w_pitch_over 벌점을 더한다 (12-13 사용자 "2° 까지는 지금처럼,
     w_pitch_over: float = 10.0      # 넘으면 세게"). step 마다 −w_pitch_over·(|피치| − 2°)² (rad²). 초당(× 20): 3° 0.06 · 5° 0.55 ·
                                     # 8° 2.2 · 14° 8.8 — w_p 몫(5° 0.08/s)·시간 벌점(0.02/s)보다 훨씬 크다. 0 = 끔
+    pitch_over_warmup_iters: int = 200   # 커리큘럼 (12-14 사용자 "처음부터 세니 학습이 잘 안 된다"): 하위 반복 이 수까지 0,
+    pitch_over_ramp_iters: int = 100     #   그 뒤 이 반복 동안 0 → 1 선형 (200 → 300). 검증 점수는 늘 전부 켠 값
     w_t: float = 0.02               # [SPEC w_t] 시간 (× Δt)
     w_s: float = 0.002              # [SPEC w_s] ‖a_t − a_{t−1}‖²
     r_fail: float = 2.0             # [SPEC r_fail] 전복·밀림 실패 벌점
