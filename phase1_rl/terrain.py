@@ -834,8 +834,9 @@ class Terrain:
         self.box_m3 = torch.where(ids_mask, torch.zeros_like(self.box_m3), self.box_m3)
         self.trucks = self.trucks + ids_mask.long()
 
-    def bucket_clearance(self, fr: dict) -> torch.Tensor:
-        """버킷과 그 밑 땅 사이 최소 거리 [N] (m). 버킷 옆모습 꼭짓점을 양 옆판(± 폭/2)에서 재고, 밑 땅 = 흙 높이,
+    def bucket_clearance(self, fr: dict, ids=None) -> torch.Tensor:
+        """버킷과 그 밑 땅 사이 최소 거리 (m). ids를 주면 fr과 같은 순서로 그 환경만 검사한다.
+        버킷 옆모습을 양 옆판(± 폭/2)과 그 사이에서 재고, 밑 땅 = 흙 높이,
         덤프 상자 바깥 발자국 안이면 상자 벽 위끝(box_wall_top)."""
         arm = self.arm
         if getattr(self, "_clr_pts", None) is None:                        # 옆모습 둘레를 ≤ 2 cm 로 나눈 점 (버킷 링크 x, z)
@@ -849,9 +850,10 @@ class Terrain:
         P = arm.bucket_to_world(fr, self._clr_pts)                         # [N,K,3]
         ys = torch.linspace(-arm.width / 2, arm.width / 2, 7, device=self.device)
         pts = (P[:, None] + ys[None, :, None, None] * fr["R_bucket"][:, None, None, :, 1]).flatten(1, 2)
-        hmax = F.max_pool2d(self.h.unsqueeze(1), 3, 1, 1)[:, 0]          # 표본 사이 봉우리를 놓치지 않게 (± 한 칸)
+        h = self.h if ids is None else self.h[ids]
+        hmax = F.max_pool2d(h.unsqueeze(1), 3, 1, 1)[:, 0]               # 표본 사이 봉우리를 놓치지 않게 (± 한 칸)
         g = self.sample(hmax, pts[..., :2])
-        u, v = self.box_frame(pts[..., :2])
+        u, v = self.box_frame(pts[..., :2], ids)
         over_box = (u.abs() <= self.box_half_out[0]) & (v.abs() <= self.box_half_out[1])
         g = torch.where(over_box, torch.maximum(g, torch.full_like(g, self.box_wall_top)), g)
         return (pts[..., 2] - g).amin(1)

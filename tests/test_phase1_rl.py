@@ -698,6 +698,54 @@ def test_cut_soil_starts_beyond_undiggable_front():
     assert float(soil.flatten(1).max(1).values.min()) > 0.06                   # 원뿔 꼭대기가 남는다 (흙 띠 상한 ≈ 0.10 m − 목표면 굴곡)
 
 
+def test_work_start_follows_soil_edge_and_preserves_truck_pose():
+    """트럭 방향과 예전 35 cm 지형의 자세·난수 순서는 그대로, 작업 방향만 흙 경계 밖에서 시작한다."""
+    e = Phase1Env(small_cfg(32))
+    t, ids = e.terrain, torch.arange(e.N)
+    truck = ids % 2 == 0
+    cab = torch.where(truck, wrap(t.box_az - t.yaw0), torch.zeros(e.N))
+    rng = e.gen.get_state()
+    t.cfg.soil_clear_r_m = 0.35
+    old = e.ready_pose(ids, cab)
+    after = e.gen.get_state()
+    e.gen.set_state(rng)
+    t.cfg.soil_clear_r_m = 0.50
+    q = e.ready_pose(ids, cab)
+    assert torch.equal(e.gen.get_state(), after)
+    assert torch.equal(q[truck], old[truck]) and torch.equal(q[:, 3], cab)
+    fr = e.arm.fk(q)
+    r = fr["bucket_pin"][~truck, :2].norm(dim=1)
+    assert bool(((r >= 0.50 - 1e-5) & (r <= 0.60 + 1e-5)).all())
+    assert float(t.bucket_clearance(fr)[~truck].min()) >= 0.005 - 1e-5
+    for edge, expected in ((0.35, 0.40), (0.45, 0.50), (0.50, 0.55)):
+        t.cfg.soil_clear_r_m = edge
+        fixed = e.arm.fk(e.ready_pose(ids, cab, jitter=False))
+        pin = fixed["bucket_pin"][:, :2].norm(dim=1)
+        assert torch.allclose(pin, torch.where(truck, 0.40, expected), atol=1e-5)
+    e.close()
+
+
+def test_work_start_checks_bucket_width_in_reset_world_frame():
+    """검증에서 지정한 선회각과 리셋할 지형의 yaw를 사용한다. 버킷 한쪽 아래만 높은 경우도 피한다."""
+    e = Phase1Env(small_cfg(4, "low_task.start_near_dump_prob=1", "terrain.grid_n=192", "terrain.extent_m=1.92"))
+    t = e.terrain
+    t.h.zero_()
+    t.yaw0[:] = torch.tensor([0., 0., math.pi / 2, -math.pi / 2])
+    t.place_box(torch.arange(e.N), torch.full((e.N,), -math.pi / 2))
+    t.h[2, (t.X - 0.05).square() + (t.Y - 0.595).square() < 0.015 ** 2] = 0.12
+    e.start_cab_source = lambda ids: torch.zeros(len(ids))
+    e.valves.randomize = False
+    untouched = e.machine.q[1].clone()
+    e.reset_envs(torch.tensor([2, 0, 3]), new_terrain=False)
+    assert torch.equal(e.machine.q[1], untouched)
+    fr = e.frames()
+    assert torch.allclose(fr["bucket_pin"][0], torch.tensor([0.55, 0., 0.25]), atol=1e-5)
+    assert torch.allclose(fr["bucket_pin"][3], torch.tensor([0., -0.40, 0.25]), atol=1e-5)
+    assert float(fr["bucket_pin"][2, 2]) > 0.25
+    assert float(t.bucket_clearance(fr)[2]) == pytest.approx(0.005, abs=1e-5)
+    e.close()
+
+
 def test_empty_bucket_exit_skips_dump_and_continues_in_place():
     """12-11 사용자: 흙을 못 담고 정상 이탈해도 트럭까지 배토하러 갔다. 채움 < dump.min_fill 이면 hrl 은 배토 없이 그 자리에서
     사이클을 끝내 상위가 바로 다음 지시를 내고, low 모드는 지형·자세를 그대로 두고 새 지시로 다음 스쿱."""

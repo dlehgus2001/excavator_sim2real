@@ -23,7 +23,7 @@ import torch.nn.functional as F
 
 from excavator_core import interface as I
 from .config import E_UNIT, Phase1Cfg, apply_soil_model
-from .geometry import BOOM, BUCKET, CAB, STICK, RealArm, roll_pitch, wrap
+from .geometry import BOOM, BUCKET, CAB, STICK, RealArm, roll_pitch, rot_z, wrap
 from .machine import MachineBackend, make_backend
 from .terrain import Terrain
 from .valves import ValveBank
@@ -220,12 +220,25 @@ class Phase1Env:
         return (lo + (hi - lo) * torch.rand(*shape, generator=self.gen)).to(self.device)
 
     def ready_pose(self, ids, cab: torch.Tensor, jitter: bool = True) -> torch.Tensor:
-        """배토 직후처럼 팔을 든 시작 자세 (버킷 피벗 r 0.40 · z 0.25 · 피치 1.3 ± 지터)."""
+        """작업 방향은 흙 시작 거리에 맞춰 팔을 뻗고, 트럭 방향은 기존 준비 자세를 유지한다."""
         m = len(ids)
         j = 1.0 if jitter else 0.0
-        r = 0.40 + j * self._rand(m, lo=-0.06, hi=0.06)
+        dr = j * self._rand(m, lo=-0.06, hi=0.06)
+        r = 0.40 + dr
         zz = 0.25 + j * self._rand(m, lo=-0.04, hi=0.04)
         pitch = 1.3 + j * self._rand(m, lo=-0.25, hi=0.25)
+        t = self.terrain
+        if t.cfg.soil_clear_r_m > 0.35:
+            # 고정 검증·이어 파기도 실제 시작 선회각으로 구분한다. grid에서는 차체 yaw가 바뀐다.
+            yaw = t.yaw0[ids]
+            work = wrap(cab + yaw - t.box_az[ids]).abs() > 1e-5
+            # 예전 흙 경계 35 cm → 피벗 40 cm의 간격을 유지한다. 지터를 줘도 경계 안으로는 가지 않는다.
+            r = torch.where(work, t.cfg.soil_clear_r_m + 0.05 + dr * (0.05 / 0.06), r)
+            # 더미나 트럭 벽에 겹치지 않게 버킷 폭 전체에 최소 5 mm의 여유를 둔다.
+            q = torch.cat([self.arm.ik_pivot(r, zz, pitch), cab[:, None]], -1)
+            fr = self.arm.fk(q, base_R=rot_z(yaw))
+            lift = torch.relu(0.005 - t.bucket_clearance(fr, ids))
+            zz = torch.where(work, zz + lift, zz)
         q3 = self.arm.ik_pivot(r, zz, pitch)
         return torch.cat([q3, cab[:, None]], -1)
 
