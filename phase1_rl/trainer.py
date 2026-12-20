@@ -6,18 +6,21 @@ trainer.py — 명세서 5 장의 3 단계 학습 절차와 전환 기준. 알�
           커리큘럼 끝 (또는 최대 반복). 지시 추종 기울기(follow_slope)는 기록만.
   Step 2  상위 단독: mode "hrl" — 하위 얼림(평균 행동), 비동기 상위 버퍼(transitions_per_update), 중간 지형을
           Terrain Replay Buffer 에 저장 (ΔE_k > replay_min_gain).
-          → 전환: 검증 제거율 (E0 − E_final)/E0 정체 또는 ≥ high_removal_target.
+          → 전환: 검증 제거율 (E0 − E_final)/E0 ≥ high_removal_target 그리고 생산성 정체.
   Step 3  교대 공진화 (step3_rounds 회): 하위 재적응(지형 replay_mix 는 버퍼, θ_goal 은 얼린 상위가) ↔ 상위 재적응.
+          Step 2·3 전체에서 완수율 → 낮은 RMSE → 생산성 순으로 고른 상·하위 조합을 보관한다.
 
 검증 = 고정 시드 절토 지형 validation_size 개 (학습 env 를 잠시 빌려 타일로 깐다 → Isaac Lab 백엔드에서도 같은 길).
 """
 from __future__ import annotations
 
+import copy
 import json
 import math
 import os
 import sys
 import time
+import uuid
 from pathlib import Path
 
 import numpy as np
@@ -101,13 +104,22 @@ def _snap_rows(snap: dict, k) -> dict:
 
 
 def _snap_cat(its: list) -> dict:
-    """스냅샷 여러 개 → 하나. 키가 다른 스냅샷(예전 버퍼 — design 없음)이 섞이면 공통 키만."""
+    """스냅샷 여러 개 → 하나. 키가 다른 스냅샷(예전 버퍼 — design 없음)이 섞이면 공통 키만.
+    처음 작업 구역 work 는 예외 (12-15): 없는 행(예전 스냅샷)이 섞여도 있는 행 것을 버리지 않는다 — 없는 행은 0 으로 채우고
+    work_valid 로 표시해 되살릴 때 그 행만 지금 흙으로 다시 정한다."""
     keys = set(its[0])
     for x in its[1:]:
         keys &= set(x)
     out = {}
+    if any(x.get("work") is not None for x in its):
+        ref = next(x["work"] for x in its if x.get("work") is not None)
+        out["work"] = torch.cat([x["work"] if x.get("work") is not None else
+                                 torch.zeros((len(x["h"]),) + tuple(ref.shape[1:]), dtype=ref.dtype) for x in its])
+        out["work_valid"] = torch.cat([
+            x["work_valid"].bool() if x.get("work_valid") is not None else
+            torch.full((len(x["h"]),), x.get("work") is not None, dtype=torch.bool) for x in its])
     for n in its[0]:
-        if n not in keys:
+        if n not in keys or n in ("work", "work_valid"):
             continue
         v = its[0][n]
         if isinstance(v, dict):
@@ -135,6 +147,23 @@ def pitch_over_weight(it: int, rw) -> float:
     return _ramp(it, int(rw.pitch_over_warmup_iters), int(rw.pitch_over_ramp_iters))
 
 
+def _full_high(v: dict) -> bool:
+    """제한 시간에 잘린 검증, 수치 실패, 빈 세트는 순위·전환·수렴 판정에서 제외한다."""
+    return (v["finished"] == 1.0 and v["invalid"] == 0 and v.get("n", 1) > 0
+            and all(v[k] is not None and math.isfinite(v[k]) for k in ("done_ok", "rmse", "prod", "removal")))
+
+
+def _high_rank(v: dict) -> tuple:
+    return v["done_ok"], -v["rmse"], v["prod"]
+
+
+def _changes(ref: dict, cur: dict) -> tuple:
+    """완수율 차이(절대), RMSE·생산성 개선율(상대). 모두 양수일 때 개선."""
+    return (cur["done_ok"] - ref["done_ok"],
+            (ref["rmse"] - cur["rmse"]) / max(ref["rmse"], 1e-9),
+            (cur["prod"] - ref["prod"]) / max(abs(ref["prod"]), 1e-9))
+
+
 class Trainer:
     def __init__(self, cfg: Phase1Cfg, run_dir, env: Phase1Env | None = None, app=None, lock=None):
         self.cfg = cfg
@@ -154,6 +183,9 @@ class Trainer:
         self.log_f = open(self.dir / "log.jsonl", "a", encoding="utf-8")
         self.iters = {"low": 0, "high": 0}
         self.history = {"low": [], "high": []}
+        self.best_low_score = None
+        self.best_high = None                           # 같은 시점의 두 망·두 PPO와 완주 검증값. 라운드를 넘어 유지
+        self._best_id = uuid.uuid4().hex                # 같은 검증 조건으로 이어 온 학습의 최고 기록만 비교
         self._val = None
         self._val_mid = None                             # 이어 파던 지형 검증 사례 (고정, 체크포인트에 저장)
         self._mid_gave_up = False                        # val_mid_wait 까지 기다려도 모인 지형이 없었다
@@ -189,20 +221,42 @@ class Trainer:
             except Exception:
                 pass
 
+    def _train_state(self):
+        return {"low": self.low.state_dict(), "high": self.high.state_dict(),
+                "low_opt": self.low_algo.state_dict(), "high_opt": self.high_algo.state_dict(),
+                "iters": self.iters, "history": self.history}
+
+    def _consider_high(self, v: dict):
+        if not _full_high(v) or (self.best_high is not None and _high_rank(v) <= _high_rank(self.best_high["val"])):
+            return
+        # state_dict 텐서는 다음 PPO 갱신 때 함께 변한다. CPU에 독립된 사본을 둔다.
+        self.best_high = {"val": dict(v), "state": copy.deepcopy(_cpu(self._train_state()))}
+        self.save("high_best")
+        self.log("high_best", {**self.iters, "done_ok": v["done_ok"], "rmse": v["rmse"], "prod": v["prod"]})
+
+    def _restore_best(self):
+        """두 정책과 Adam·학습률을 함께 복구한다. 누적 기록 번호와 수집한 Terrain Replay는 계속 이어 간다."""
+        state = self.best_high["state"]
+        for kind in ("low", "high"):
+            getattr(self, kind).load_state_dict(state[kind])
+            # CPU에서는 Adam이 전달받은 텐서를 그대로 쓸 수 있다. 복구 후에도 최고 기록은 고정한다.
+            getattr(self, kind + "_algo").load_state_dict(copy.deepcopy(state[kind + "_opt"]))
+            self.history[kind].clear()
+
     def save(self, tag: str):
         # [SPEC 5.2] Step 3 재개용 중간 지형 버퍼는 **단계 체크포인트**(step2 · step3_roundK · final) **안에** 함께 쓴다 —
         # 한 파일이라 짝이 어긋날 수 없고, 임시 파일 → 원자적 교체로 저장이 끊겨도 예전 체크포인트가 온전하다.
         # 나머지 체크포인트(low_best·high_best·low_N·high_N)는 Replay 없이 (재개하면 경고).
-        import uuid
         stage = tag in ("step2", "final") or tag.startswith("step3_round")
         ck_f = self.dir / f"{tag}.pt"
         tmp = self.dir / f".{tag}.{uuid.uuid4().hex[:12]}.pt.tmp"   # 저장별 임시 파일
         replay = ({"items": self.replay.items, "k": self.replay.k, "version": self.replay.version}
                   if stage and len(self.replay) else None)
+        # 별도 폴더에서 재개해도 최고 조합을 복구할 수 있게 함께 저장한다. high_best 자체는 텐서를 공유해 한 번만 쓴다.
+        state = self.best_high["state"] if tag == "high_best" and self.best_high is not None else self._train_state()
         try:
-            torch.save({"low": self.low.state_dict(), "high": self.high.state_dict(),
-                        "low_opt": self.low_algo.state_dict(), "high_opt": self.high_algo.state_dict(),
-                        "iters": self.iters, "history": self.history, "cfg": self.cfg.to_dict(),
+            torch.save({**state, "best_id": self._best_id, "best_high": self.best_high,
+                        "best_low_score": self.best_low_score, "cfg": self.cfg.to_dict(),
                         "replay": replay, "val_mid": self._val_mid, "format": 4}, tmp)
             os.replace(tmp, ck_f)                        # 원자적 교체
         except BaseException:
@@ -222,6 +276,28 @@ class Trainer:
                 except OSError:
                     pass
 
+    def _resume_high_best(self, path, ck, lr_override):
+        best = ck.get("best_high")
+        # 같은 폴더의 예전 회차에서 재개해도 이후에 얻은 더 좋은 high_best를 덮어쓰지 않는다.
+        saved = self.dir / "high_best.pt"
+        if ck.get("best_id"):
+            self._best_id = ck["best_id"]
+            if Path(path).resolve().parent == self.dir.resolve() and saved.is_file() and Path(path).resolve() != saved.resolve():
+                latest = torch.load(saved, map_location="cpu", weights_only=True)
+                other = latest.get("best_high")
+                if (latest.get("best_id") == self._best_id and other and _full_high(other["val"])
+                        and (best is None or _high_rank(other["val"]) > _high_rank(best["val"]))):
+                    best = other
+        if best is None or not _full_high(best["val"]):
+            return
+        self.best_high = copy.deepcopy(_cpu(best))
+        for kind, lr in (lr_override or {}).items():
+            if lr is not None:
+                opt = self.best_high["state"][kind + "_opt"]
+                opt["lr"] = float(lr)
+                for group in opt["opt"]["param_groups"]:
+                    group["lr"] = float(lr)
+
     def load(self, path, lr_override: dict | None = None, ck: dict | None = None):
         """체크포인트 재개. lr_override = {"low": lr, "high": lr} — 명시한 학습률을 옵티마이저 복원 뒤 적용."""
         # CPU 로 한 번 읽는다 — 망·옵티마이저는 load_state_dict 가 학습 장치로 옮기고, Replay 는 스냅샷 규약대로 CPU 에 둔다
@@ -229,8 +305,11 @@ class Trainer:
         if ck is None:
             ck = torch.load(path, map_location="cpu", weights_only=False)
         fresh_high = False
-        from .networks import split_height_adam, split_height_channels
+        from .networks import add_global_encoder, split_height_adam, split_height_channels
         low_sd, ch_low = split_height_channels(ck["low"], self.low.actor.enc.conv[0].in_channels)
+        low_sd, low_adam, expanded = add_global_encoder(low_sd, self.low, ck.get("low_opt", {}).get("opt"))
+        if expanded:
+            _say("[resume] 하위 Actor·Critic 전체 맵 CNN 추가. 기존 정책의 출력을 유지한 채 새 입력 연결을 학습한다")
         high_sd, ch_high = split_height_channels(ck["high"], self.high.actor.enc.conv[0].in_channels)
         if ch_low or ch_high:
             _say("[resume] 예전 맵 관측(ΔH 한 장) 체크포인트 → 흙 높이·목표면 높이 채널로 옮겼다 (같은 출력, 12-11)")
@@ -249,23 +328,40 @@ class Trainer:
             fresh_high = True
             _say("[resume] 상위 망 형식이 달라 새로 만든다 (이 체크포인트는 상위를 학습한 적이 없다 - 하위 망·옵티마이저만 이어 쓴다)")
         if "low_opt" in ck:
-            self.low_algo.load_state_dict({**ck["low_opt"], "opt": split_height_adam(ck["low_opt"]["opt"], self.low, ch_low)})
+            self.low_algo.load_state_dict({**ck["low_opt"], "opt": split_height_adam(low_adam, self.low, ch_low)})
             if not fresh_high:
                 self.high_algo.load_state_dict({**ck["high_opt"],
                                                 "opt": split_height_adam(ck["high_opt"]["opt"], self.high, ch_high)})
         for name, algo in (("low", self.low_algo), ("high", self.high_algo)):
             if lr_override and lr_override.get(name) is not None:
                 algo._set_lr(float(lr_override[name]))
-        self.iters = ck.get("iters", self.iters)
-        self.history = ck.get("history", self.history)
+        self.iters = dict(ck.get("iters", self.iters))
+        self.history = copy.deepcopy(ck.get("history", self.history))
+        self.best_high, self.best_low_score = None, None
+        self._best_id = uuid.uuid4().hex
         # 정체 판정은 검증 점수(= 보상)를 예전 최고와 비교한다 — 보상 설정이 바뀌었으면 예전 점수는 다른 잣대라 비운다
         # (12-11 lab5: lab4 의 지시 묶음 없는 최고 2.25 와 묶음 뒤 2.13 을 비교해 하위가 아직 오르는 290 반복에 Step 2 로 넘어갔다)
         if "cfg" in ck:
             old = Phase1Cfg.from_checkpoint(ck["cfg"])
+            # 바뀐 검증 문제나 다른 물리 모델에서 측정한 최고점은 이어 쓰지 않는다.
+            same_task = all(getattr(old, k) == getattr(self.cfg, k) for k in
+                            ("terrain", "error", "low_task", "high_task", "dump", "low_net", "high_net"))
+            same_sim = all(getattr(self.cfg.sim, k) == x for k, x in vars(old.sim).items()
+                           if k not in ("device", "num_envs", "headless", "seed"))
+            if same_task and same_sim and not fresh_high and not (ch_low or ch_high or expanded):
+                self._resume_high_best(path, ck, lr_override)
+                if old.reward_low == self.cfg.reward_low and old.protocol.val_mid_cases == self.cfg.protocol.val_mid_cases:
+                    self.best_low_score = ck.get("best_low_score", max(self.history["low"], default=None))
+            elif ck.get("best_high") is not None:
+                _say("[resume] 검증 조건이 바뀌어 최고 조합을 이번 검증부터 다시 선정한다")
             for kind, sec in (("low", "reward_low"), ("high", "reward_high")):
                 if self.history.get(kind) and getattr(old, sec) != getattr(self.cfg, sec):
                     _say(f"[resume] {sec} 가 체크포인트와 달라 {kind} 검증 기록 {len(self.history[kind])} 개(정체 판정용)를 비운다")
                     self.history[kind] = []
+        if expanded or "stroke_m" not in ck.get("cfg", {}).get("reward_low", {}):
+            # 이전 점수는 부채꼴 보상이고, 이전 최고 조합에는 새 CNN이 없다. 같은 조건에서 재검증한다.
+            self.history = {"low": [], "high": []}
+            self.best_low_score, self.best_high = None, None
         # 지형 분포(terrain)가 바뀌었으면 검증 지형(첫 스쿱 세트는 설정으로 다시 뽑힌다)·이어 파던 검증 사례·Terrain Replay 가 예전
         # 분포 것이다 → 기록을 비우고 버린다 (12-13 흙 시작 거리 0.35 → 0.50: 예전 지형은 못 파는 가까운 흙을 품는다)
         terrain_changed = "cfg" in ck and Phase1Cfg.from_checkpoint(ck["cfg"]).terrain != self.cfg.terrain
@@ -277,6 +373,7 @@ class Trainer:
             ck = {k: v for k, v in ck.items() if k not in ("replay", "replay_file", "val_mid")}
             _say("[resume] terrain 설정이 달라 체크포인트의 Terrain Replay·이어 파던 지형 검증 사례를 버린다 (새 분포로 다시 모은다)")
         rp = ck.get("replay_file")
+        has_replay = ck.get("replay") is not None or bool(rp)
         if ck.get("replay") is not None:                 # format 4: 체크포인트 안에
             r = ck.pop("replay")                         # 호출자 dict 에 사본이 남지 않게
             self.replay.items, self.replay.k = _cpu(r["items"][: self.replay.cap]), r["k"] % max(self.replay.cap, 1)
@@ -319,7 +416,7 @@ class Trainer:
             if dropped:
                 _say(f"[resume] Terrain Replay {dropped} 개는 지금 흙({key[0]} {key[1][0]}²)과 형식이 달라 버린다 "
                      f"(흙 모델을 바꿔 이어 가는 경우) - 남은 {len(self.replay)} 개")
-        if not (ck.get("replay") is not None or rp):
+        if not has_replay:
             _say("[resume] 경고: 이 체크포인트엔 Terrain Replay 가 없다 (Replay 는 step2·step3_roundK·final 에만) - "
                  "Step 3 첫 하위 학습은 새 절토 지형 100 % (상위 학습이 다시 채운다)")
 
@@ -378,7 +475,6 @@ class Trainer:
         buf = RolloutBuffer(cfg.low_ppo.rollout_steps, cfg.low_ppo)
         obs = env.low_obs()
         ep = {"r": torch.zeros(env.N, device=self.dev)}
-        best = None
         passed = False
         for it in range(max_iters):
             t0 = time.time()
@@ -417,8 +513,6 @@ class Trainer:
                                       "goal_err_deg": math.degrees(float(np.median(stats["gerr"]))) if stats["gerr"] else None,
                                       "entry_w": env.entry_weight, "pitch_w": env.pitch_over_weight,
                                       "episodes": stats["done"], "sec": time.time() - t0, **u})
-            if self.iters["low"] % cfg.protocol.checkpoint_every == 0:
-                self.save(f"low_{self.iters['low']}")
             if (it + 1) % cfg.protocol.validate_every == 0:
                 # 이어 파기면 학습 지형을 들고 있다가 검증 뒤 되살린다 (검증마다 첫 스쿱으로 돌아가지 않게)
                 held = env.hold_low_state() if cfg.low_task.continue_terrain > 0 else None
@@ -426,8 +520,8 @@ class Trainer:
                 if v["invalid"] == 0:
                     self.history["low"].append(v["score"])
                 self.log(f"{phase}/low_val", v)
-                if v.get("invalid", 0) == 0 and (best is None or v["score"] > best):
-                    best = v["score"]
+                if v["invalid"] == 0 and (self.best_low_score is None or v["score"] > self.best_low_score):
+                    self.best_low_score = v["score"]
                     self.save("low_best")
                 env.terrain_source = terrain_source or self._cut_source
                 env.goal_source = goal_source
@@ -448,7 +542,10 @@ class Trainer:
                         and (phase != "step1" or it + 1 >= cfg.protocol.step1_min_iters)):                    # 진입 벌점이 다 켜지기 전엔 전환 안 함 (지시 추종을 다 배우기 전)
                     self.log(f"{phase}/switch", {"reason": "success+plateau", "iter": self.iters["low"]})
                     passed = True
-                    break
+            if self.iters["low"] % cfg.protocol.checkpoint_every == 0:
+                self.save(f"low_{self.iters['low']}")
+            if passed:
+                break
         return {"iters": self.iters["low"], "passed": passed}
 
     # ─────────────────────────── 상위 학습 ───────────────────────────
@@ -498,6 +595,7 @@ class Trainer:
         env.reset_all("hrl")
         buf = HighBuffer(env.N, cfg.high_ppo)
         stats = {"r": [], "dE": [], "done": 0, "cycles": 0}
+        stroke_stats = []
 
         def on_cycle(out, ids):
             self._store_replay(out, ids)
@@ -505,29 +603,34 @@ class Trainer:
             stats["dE"] += out.delta_E[ids].tolist()
             stats["cycles"] += len(ids)
             stats["done"] += int(out.high_done[ids].sum())
+            if "bulk_bonus" in out.info:
+                stroke_stats.append(torch.stack([out.info[k][ids] for k in
+                                                 ("stroke_m3", "best_stroke_m3", "bulk_bonus")], 1))
 
-        best = None
+        last_val = None
         passed = False
         for it in range(max_iters):
             t0 = time.time()
             u = self._hrl_loop(lambda: False, True, False, on_cycle, buf)
             self.iters["high"] += 1
+            stroke_log = {}
+            if stroke_stats:
+                chosen, best, bonus = torch.cat(stroke_stats).mean(0).tolist()
+                stroke_log = {"stroke_l": 1e3 * chosen, "best_stroke_l": 1e3 * best, "bulk_bonus": bonus}
+                stroke_stats.clear()
             self.log(f"{phase}/high", {"iter": self.iters["high"], "r": np.mean(stats["r"]) if stats["r"] else 0.0,
                                        "dE": np.mean(stats["dE"]) if stats["dE"] else 0.0, "cycles": stats["cycles"],
                                        "episodes": stats["done"], "replay": len(self.replay), "sec": time.time() - t0,
-                                       **(u or {})})
+                                       **stroke_log, **(u or {})})
             stats = {"r": [], "dE": [], "done": 0, "cycles": 0}
-            if self.iters["high"] % cfg.protocol.checkpoint_every == 0:
-                self.save(f"high_{self.iters['high']}")
-            if (it + 1) % cfg.protocol.validate_every == 0:
+            if (it + 1) % cfg.protocol.validate_every == 0 or it + 1 == max_iters:
                 v = self.validate_high(cfg.protocol.high_val_max_steps or None)
+                last_val = v
                 self.log(f"{phase}/high_val", v)
-                full = v["finished"] >= 1.0 and v["invalid"] == 0      # 고정 세트 전부 끝까지 + 수치 실패 없음
+                full = _full_high(v)
                 if full:                                               # 정체 판정 기록도 완주 검증만
                     self.history["high"].append(v["prod"])
-                if full and (best is None or v["removal"] > best):
-                    best = v["removal"]
-                    self.save("high_best")
+                    self._consider_high(v)
                 env.terrain_source = self._cut_source
                 env.reset_all("hrl")
                 buf.drop_pending()
@@ -535,8 +638,11 @@ class Trainer:
                 if full and v["removal"] >= cfg.protocol.high_removal_target and self._plateau("high"):
                     self.log(f"{phase}/switch", {"reason": "removal+plateau", "iter": self.iters["high"]})
                     passed = True
-                    break
-        return {"iters": self.iters["high"], "passed": passed}
+            if self.iters["high"] % cfg.protocol.checkpoint_every == 0:
+                self.save(f"high_{self.iters['high']}")
+            if passed:
+                break
+        return {"iters": self.iters["high"], "passed": passed, "val": last_val}
 
     def _plateau(self, kind: str) -> bool:
         h, w = self.history[kind], self.cfg.protocol.plateau_window
@@ -654,6 +760,7 @@ class Trainer:
         self._val_mid = snap | {"cab": torch.cat([r["cab"] for r in rows]), "u": torch.rand(len(rows), G, generator=g)}
         self._val_low = None
         self._mid_pool = None
+        self.best_low_score = None                       # 첫 스쿱만으로 잰 점수와 새 세트의 점수는 비교하지 않는다
         if self.history["low"]:
             _say(f"[val_mid] 검증 세트가 바뀌어 하위 검증 기록 {len(self.history['low'])} 개(정체 판정용)를 비운다")
             self.history["low"] = []
@@ -898,8 +1005,41 @@ class Trainer:
         return r
 
     # ─────────────────────────── 전체 절차 ───────────────────────────
+    def _check_round(self, k: int, prev: dict | None, cur: dict) -> tuple:
+        """라운드 종료 후 (다음 비교 기준, 수렴 여부). 중간 검증의 최고 조합도 복구 후보에 포함한다."""
+        self.log("step3/val", {"round": k, **cur})
+        self._consider_high(cur)
+        if self.best_high is None:
+            return None, False
+        best = self.best_high["val"]
+        if not _full_high(cur):
+            if cur["invalid"] > 0:
+                self._restore_best()
+                self.log("step3/rollback", {"round": k, "reason": "invalid", **self.best_high["state"]["iters"]})
+                return best, False
+            return None, False                         # 시간 상한으로 잘린 검증은 기록만
+        done, rmse, prod = _changes(best, cur)
+        drop = self.cfg.protocol.step3_rollback_drop * (1 - 1e-7)  # 경계 부근 float32 반올림 허용
+        if done <= -drop or (rmse <= -drop and prod <= -drop):
+            self._restore_best()
+            self.log("step3/rollback", {"round": k, "reason": "regression", "d_done": done, "d_rmse": rmse,
+                                        "d_prod": prod, **self.best_high["state"]["iters"]})
+            return best, False
+        if prev is not None:
+            d_done, d_rmse, d_prod = _changes(prev, cur)
+            limit = self.cfg.protocol.plateau_rel
+            # 하락·완수 건수 증가·최고점 미달은 정체에서 제외한다. 전부 실패한 채 정체해도 수렴으로 보지 않는다.
+            if (cur["done_ok"] > 0 and _high_rank(cur) == _high_rank(best) and d_done == 0
+                    and 0 <= d_rmse < limit and 0 <= d_prod < limit):
+                self.log("step3/stop", {"round": k, "d_done": d_done, "d_rmse": d_rmse, "d_prod": d_prod})
+                return cur, True
+        return cur, False
+
     def run(self, steps=("1", "2", "3")):
         p = self.cfg.protocol
+        prev = None
+        if self.best_high is not None and ("2" in steps or "3" in steps):
+            self.save("high_best")                     # 다른 출력 폴더에서 재개해도 최고 조합을 바로 평가할 수 있게
         if "1" in steps:
             r = self.train_low(p.step1_max_iters, phase="step1",
                                goal_source=self._step1_goal if p.step1_high_goal_frac > 0 else None)
@@ -908,7 +1048,13 @@ class Trainer:
                 self.log("step1/stop", {"reason": "전환 기준 미달 (성공률·정체) — 최대 반복 소진", "iter": self.iters["low"]})
                 return {"completed": False, "converged": None, "stopped_at": "step1"}
         if "2" in steps:
+            if self.iters["high"] and self.best_high is None:
+                # 예전 체크포인트에는 최고 조합이 없다. 재개한 정책도 갱신 전에 같은 기준으로 평가한다.
+                initial = self.validate_high(p.high_val_max_steps or None)
+                self.log("step2/resume_val", initial)
+                self._consider_high(initial)
             r = self.train_high(p.step2_max_iters, phase="step2")
+            prev = r["val"]
             self.save("step2")
             if not r["passed"] and p.require_pass:
                 self.log("step2/stop", {"reason": "전환 기준 미달 (제거율·정체) — 최대 반복 소진", "iter": self.iters["high"]})
@@ -916,8 +1062,10 @@ class Trainer:
         converged = None                              # Step 3 를 돌리지 않으면 판정 없음
         if "3" in steps:
             converged = False
-            prev = self.validate_high(p.high_val_max_steps or None)
-            self.log("step3/val", {"round": -1, **prev})
+            # 바로 직전 상위 갱신의 완주 검증을 중복 실행하지 않는다.
+            if prev is None:
+                prev = self.validate_high(p.high_val_max_steps or None)
+            prev, _ = self._check_round(-1, None, prev)
             for k in range(p.step3_rounds):
                 self.history["low"].clear()
                 rl = self.train_low(p.step3_low_iters, terrain_source=self._mixed_source, goal_source=self._high_goal,
@@ -926,19 +1074,15 @@ class Trainer:
                 rh = self.train_high(p.step3_high_iters, phase=f"step3.{k}")
                 # Step 3 교대는 정해진 예산(라운드마다 step3_low/high_iters)으로 돈다 — 전환 기준 충족 여부는 기록만
                 self.log("step3/round", {"round": k, "low_passed": rl["passed"], "high_passed": rh["passed"]})
-                self.save(f"step3_round{k}")
-                # [SPEC 5.3] 최종 종료: 직전 라운드 대비 RMSE·생산성 개선이 plateau_rel 미만
-                cur = self.validate_high(p.high_val_max_steps or None)
-                self.log("step3/val", {"round": k, **cur})
-                full = all(x["finished"] >= 1.0 and x["invalid"] == 0 for x in (prev, cur))   # 끝난 고정 세트끼리만
-                d_rmse = (prev["rmse"] - cur["rmse"]) / max(prev["rmse"], 1e-9) if full else float("nan")
-                d_prod = (cur["prod"] - prev["prod"]) / max(abs(prev["prod"]), 1e-9) if full else float("nan")
-                if full and d_rmse < p.plateau_rel and d_prod < p.plateau_rel:
-                    self.log("step3/stop", {"round": k, "d_rmse": d_rmse, "d_prod": d_prod})
-                    converged = True
+                cur = rh["val"] or self.validate_high(p.high_val_max_steps or None)
+                prev, converged = self._check_round(k, prev, cur)
+                self.save(f"step3_round{k}")           # 복구한 경우 다음 라운드가 실제로 이어 갈 상태
+                if converged:
                     break
-                prev = cur
             if not converged:                         # 라운드 예산 소진 — 검증된 수렴과 구별
                 self.log("step3/budget", {"rounds": p.step3_rounds, "note": "최종 종료 기준(RMSE·생산성 정체, 완주 검증) 미충족"})
+            if self.best_high is not None:
+                self._restore_best()
+                self.log("step3/final_best", {**self.best_high["state"]["iters"], **self.best_high["val"]})
         self.save("final")
         return {"completed": True, "converged": converged}

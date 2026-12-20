@@ -4,7 +4,7 @@
     ... --policy rule                 # 규칙 기반 상·하위 (비교 기준)
     ... --policy learned_low_rule_high # 학습 하위 + 규칙 상위 (상위 기여 분리)
     ... --site trench                 # 시험: 학습한 정책을 목표면만 바꿔 (제로샷)
-    ... --site cut_nominal            # 기존 절토장 원뿔 7.4 L 하나
+    ... --site cut_nominal            # 학습용 기본 더미 하나, 평지 목표면
 
 결과는 --out 의 eval_<site>_<policy>.json. 보상 비교(공통 보상 vs 작업별 보상)는 학습을 reward_low.mode=fill_time 으로
 따로 돌린 체크포인트를 같은 명령으로 평가한다.

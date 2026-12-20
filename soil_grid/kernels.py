@@ -90,6 +90,7 @@ class Soil:
     accel: wp.array(dtype=wp.vec3)
     resistance: wp.array(dtype=wp.vec3)
     load: wp.array(dtype=float)
+    load_locked: wp.array(dtype=wp.bool)  # IK transport only. Keep the payload and its weight until unloading.
     # A local patch of pending cut depth and redistribution weight.
     bounds: wp.array(dtype=wp.vec4)
     velocity_tip: wp.array(dtype=wp.vec3)
@@ -962,7 +963,7 @@ def cut_balance(s: Soil, pin: wp.array(dtype=wp.vec3), basis: wp.array(dtype=wp.
     # Side plates displace their share of a cut even when the open mouth
     # faces directly into the bank. Only the clear width can admit soil.
     capture = (INNER / HALF) * wp.smoothstep(0.01, 0.38, into)
-    room = wp.max(0.0, CAPACITY + s.params[e, 6] - s.load[e])
+    room = 0.0 if s.load_locked[e] else wp.max(0.0, CAPACITY + s.params[e, 6] - s.load[e])
     # First spread the material that cannot enter the mouth into low
     # spots within the sweep. Excess and side flow form a windrow.
     accessible = wp.min(moved, s.sums[e, ADMIT] * area)
@@ -1029,7 +1030,7 @@ def spill(s: Soil, pin: wp.array(dtype=wp.vec3), basis: wp.array(dtype=wp.mat33)
     # A stalled, buried mouth can be above its freshly cleared cell while
     # the rest of the blade is still embedded. It cannot drain into itself.
     clear = s.sums[e, DEPTH] < .004 and s.sums[e, BANK] + s.sums[e, LOOSE] < 1.e-5
-    if s.load[e] > 0.0 and clear:
+    if s.load[e] > 0.0 and clear and not s.load_locked[e]:
         up = wp.normalize(wp.vec3(0., 0., GRAVITY) + s.accel[e])
         mouth = R * MOUTH
         tilt = wp.acos(wp.clamp(wp.dot(up, mouth), -1., 1.))
@@ -1464,6 +1465,7 @@ def reset_soil(s: Soil, env_ids: wp.array(dtype=int), initial: wp.array2d(dtype=
     if k == 0:
         s.valid[e] = 0
         s.age[e] = 0
+        s.load_locked[e] = False
         s.last_p[e] = wp.vec3()
         s.last_R[e] = wp.mat33()
         s.last_v[e] = wp.vec3()

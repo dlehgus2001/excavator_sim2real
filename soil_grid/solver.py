@@ -144,6 +144,7 @@ class SoilBatch:
         s.last_p, s.last_R = buf(wp.vec3), buf(wp.mat33)
         s.last_v, s.accel, s.resistance = buf(wp.vec3), buf(wp.vec3), buf(wp.vec3)
         s.load, s.strain = buf(float), buf(wp.vec2)
+        s.load_locked = buf(wp.bool)
         s.bounds, s.velocity_tip = buf(wp.vec4), buf(wp.vec3)
         self.window = 2 * int(np.ceil((np.hypot(I.REAL_TIP_LEN_M, k.HALF) + .08) / f.res)) + 1
         s.scratch = buf(wp.vec3, self.window, self.window)

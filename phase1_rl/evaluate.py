@@ -27,12 +27,13 @@ from .task import LOW, Phase1Env
 def load_actors(env: Phase1Env, ck: dict):
     """체크포인트의 하위·상위 망 (평가·보기용). actor·log_std 만 엄격히 읽는다 — critic 입력이 바뀐 체크포인트(예: 상위
     Critic 정답 11 → 5 개, 12-10)도 읽히게."""
-    from .networks import ActorCritic, split_height_channels
+    from .networks import ActorCritic, add_global_encoder, split_height_channels
     cfg, dims = env.cfg, env.obs_dims()
     low = ActorCritic(dims["low"], 4, cfg.low_net).to(env.device)
     high = ActorCritic(dims["high"], 1, cfg.high_net).to(env.device)
     for mdl, sd in ((low, ck["low"]), (high, ck["high"])):
         sd, _ = split_height_channels(sd, mdl.actor.enc.conv[0].in_channels)     # 예전 ΔH 한 장 체크포인트 (12-11)
+        sd, _, _ = add_global_encoder(sd, mdl)
         part = {k: v for k, v in sd.items() if not k.startswith("critic.")}
         missing, unexpected = mdl.load_state_dict(part, strict=False)
         bad = [k for k in missing if not k.startswith("critic.")] + list(unexpected)
@@ -156,7 +157,7 @@ def run_episodes(env: Phase1Env, high_fn, low_fn, terrain_source, max_steps: int
 
 
 def site_source(env: Phase1Env, site: str, seed: int = 12345, material: str = "default"):
-    """'cut' = 고정 시드 랜덤 절토 (검증 세트와 같은 방식), 'cut_nominal' = 기존 절토장 원뿔, 'trench' = 터파기(시험)."""
+    """'cut' = 고정 시드 랜덤 절토, 'cut_nominal' = 학습용 기본 더미와 평지 목표면, 'trench' = 터파기(시험)."""
     t = env.terrain
     if site == "cut":
         def src(ids):

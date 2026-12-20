@@ -90,7 +90,7 @@ class TerrainCfg:
     reach_r_m: float = 0.85                 # 이보다 먼 흙은 경사로 깎아 낸다 (날끝 지면 도달 0.90 m 안)
     thin_layer_prob: float = 0.25           # [SPEC] 1~2 cm 마무리 박층 지형 확률
     thin_layer_m: tuple = (0.01, 0.02)
-    nominal_prob: float = 0.10              # 기존 절토장(I.REAL_CUT_SITE 원뿔 7.4 L) 그대로 나올 확률
+    nominal_prob: float = 0.10              # cut_nominal 과 같은 형상의 더미가 나올 확률 (목표면·물성·트럭 방위는 학습 분포)
     soil_materials: tuple = ("dry", "default", "moist")   # [SPEC 5.1.3] 흙 프리셋 (I.REAL_SOIL_MATERIALS) 사이를 보간
     soil_jitter: float = 0.15               # 프리셋 값에 곱하는 ±비율 (밀도·점착력·마찰각·안식각 각각)
     # ── 배토 상자(덤프트럭 적재함) 방위 랜덤화 [SPEC 5.1.2] ──
@@ -137,6 +137,7 @@ class LowTaskCfg:
                                     # 넣으면 더미가 늘 정면 ±40° 라 "정면으로 돌다 흙이 보이면 멈춤" 으로 지시를 무시했다.
                                     # 예전 체크포인트는 True (Phase1Cfg.from_checkpoint)
     start_near_dump_prob: float = 0.5   # Step 1·3: 시작 선회각을 배토 방위로 (배토 직후 상황) 둘 확률
+    global_obs_n: int = 64          # 하위 전용 전체 맵 한 변. 캐빈 정면 정렬, 현재·설계 높이 두 장. 0이면 전방 맵만 사용
     goal_max_deg: float = 60.0      # [SPEC θ_max] 상위 출력 범위 ±θ_max
     goal_soil_only: bool = True     # Step 1·3 학습 θ_goal 을 흙이 있는 방위에서만 (12-11 사용자): 지시 ±goal_soil_half_deg 부채꼴
                                     # (선회축 low_r_min_m ~ low_r_max_m) 안 흙 ≥ goal_soil_min_l. 예전엔 ±θ_max 고르게 뽑은 30 % 의
@@ -159,6 +160,9 @@ class LowTaskCfg:
 @dataclass
 class LowRewardCfg:
     mode: str = "common"            # "common" = 명세서 공통 보상 | "fill_time" = 비교용 작업별 보상(충전량·사이클 시간)
+    stroke_m: float = 0.20         # 상·하위 공통. 버킷 폭으로 이 길이만큼 긁을 때의 유효 잔토를 방향별로 추정
+    finish_layer_m: float = 0.01   # 설계면 위 이 두께는 정밀 평탄화 대상으로 남긴다
+    bulk_fraction: float = 0.5     # 한 구간의 유효 잔토가 버킷 평적의 이 비율에 도달하면 대량 굴착을 우선
     w_g: float = 0.10               # [SPEC w_g] 지형 오차 감소 (E 단위 1 L·cm 당)
     w_f: float = 1.0                # [SPEC w_f] 정상 이탈 시 V_fill (버킷 평적 용량으로 나눈 값) — 가득 = 1
     w_d: float = 0.0                # [SPEC w_d] 매 step (Δθ_goal)² rad². 12-10 사용자: 0 — 아래 진입 벌점으로 바꿨다
@@ -200,7 +204,7 @@ class HighTaskCfg:
     max_scoops: int = 40            # 최대 스쿱 → time_out ([SPEC] 20~25, 12-13 사용자 40 — 마무리 평탄화까지. Step 1·3 이어 파기의 지형당
                                     # 최대 스쿱도 이 값). 예전 체크포인트를 --resume 하면 그 설정(25)이라 --set high_task.max_scoops=40
     stall_scoops: int = 3           # [SPEC] 연속 무진전 스쿱 → 종료
-    stall_eps: float = 0.5          # ΔE ≤ 이 값 (E 단위)이면 무진전
+    stall_eps: float = 0.5          # ΔE ≤ 이 값 (E 단위)이면 무진전. 평탄화 성공 이탈(순개선 ≥ 5 mL × 1 cm, 배토 뒤에도 남음)은 진전 (12-15)
     done_rmse_m: float = 0.01       # [SPEC ε] 작업 구역 RMSE ≤ 이 값이면 완수
     done_outside_m3: float = 0.15e-3   # 그리고 작업 구역 밖에서 목표면을 벗어난 흙 ≤ 이 부피 (버킷 평적 1.47 L 의 ≈ 10 %)
     deterministic_low: bool = True  # Step 2: 얼린 하위 정책을 평균 행동으로 돌린다
@@ -209,6 +213,7 @@ class HighTaskCfg:
 @dataclass
 class HighRewardCfg:
     w_e: float = 0.10               # [SPEC w_e] (E_before − E_after)
+    w_bulk: float = 1.0             # 공통 보상. 지시 방향에서 실제로 제거·출하한 유효 물량의 추가 보상 상한
     w_c: float = 0.01               # [SPEC w_c] T_cycle (s)
     r_done: float = 5.0             # [SPEC r_done] 완수 보너스
     r_fail: float = 2.0
@@ -269,6 +274,7 @@ class PPOCfg:
     transitions_per_update: int = 4096   # [SPEC] 상위: 4,000~8,000 스쿱 모이면 갱신
     num_epochs: int = 5
     num_minibatches: int = 8
+    global_microbatch: int = 2048   # 전체 맵 사용 시 이 수만큼 나눠 기울기를 누적한다. PPO 미니배치당 갱신은 한 번. 0은 분할 안 함
     learning_rate: float = 3e-4
     lr_schedule: str = "adaptive"   # "adaptive" (KL 맞춤) | "fixed"
     desired_kl: float = 0.01
@@ -304,6 +310,7 @@ class ProtocolCfg:
     step3_rounds: int = 3           # [SPEC] 교대 라운드 (통상 2~3)
     step3_low_iters: int = 500
     step3_high_iters: int = 100
+    step3_rollback_drop: float = 0.10    # 최고 조합 대비 완수율 10%p 하락 또는 RMSE·생산성 모두 10% 이상 악화 시 복구
     validate_every: int = 50        # 반복마다 고정 검증 세트 평가
     high_val_max_steps: int = 0     # 상위 검증 한 번의 제어 step 상한 (0 = 최대 스쿱이 다 끝날 만큼)
     low_success_rate: float = 0.90  # [SPEC] 하위→상위: 정상 이탈 성공률 ≥ 90~95 %
@@ -441,6 +448,13 @@ def make_cfg(config_path=None, overrides=(), base: Phase1Cfg | None = None) -> P
         raise ValueError("physics_dt > 0, decimation ≥ 1")
     if cfg.error.w_over <= cfg.error.w_under:
         raise ValueError("명세서: w_o > w_u")
+    if cfg.low_task.global_obs_n < 0 or cfg.low_ppo.global_microbatch < 0:
+        raise ValueError("low_task.global_obs_n·low_ppo.global_microbatch 는 0 이상")
+    rw = cfg.reward_low
+    if not (rw.stroke_m > 0 and rw.finish_layer_m >= 0 and 0 < rw.bulk_fraction <= 1 and cfg.reward_high.w_bulk >= 0):
+        raise ValueError("stroke_m > 0, 0 < bulk_fraction ≤ 1, finish_layer_m·w_bulk 는 0 이상")
+    if not 0 < cfg.protocol.step3_rollback_drop <= 1:
+        raise ValueError("protocol.step3_rollback_drop 은 0 초과 1 이하")
     if not math.isclose(cfg.terrain.grid_n % cfg.terrain.high_obs_n, 0):
         raise ValueError("grid_n 은 high_obs_n 의 배수여야 한다 (평균 풀링)")
     return cfg

@@ -117,6 +117,62 @@ def _grid_env(n=2):
     return Phase1Env(cfg)
 
 
+@pytest.mark.parametrize("soil_model", ["height", "grid"])
+def test_cut_nominal_matches_training_mound(soil_model):
+    """같은 물성·트럭 방위면 평가 기본 더미가 학습의 nominal 더미와 일치한다."""
+    if soil_model == "grid":
+        pytest.importorskip("warp")
+    cfg = make_cfg(overrides=["sim.num_envs=2", "sim.device=cpu", "sim.backend=torch",
+                              f"sim.soil_model={soil_model}", "terrain.nominal_prob=1", "terrain.soil_jitter=0"])
+    cfg.terrain.soil_materials = ("default",)
+    env = Phase1Env(cfg)
+    t = env.terrain
+    ids = torch.arange(2)
+    t.generate_cut(ids, dump_az=torch.full((2,), math.pi / 4))
+    h = t.h.clone()
+    t.make_nominal_cut(ids)
+    assert torch.allclose(t.h, h, atol=1e-6)
+    assert not t.design.any()
+    assert float(t.h.max()) == pytest.approx(0.10, abs=0.005)
+    assert not t.h[:, torch.hypot(t.X, t.Y) < cfg.terrain.soil_clear_r_m - t.res].any()
+    env.close()
+
+
+@pytest.mark.parametrize("soil_model", ["height", "grid"])
+def test_ik_carry_locks_only_until_open_over_bed(soil_model):
+    """담긴 흙의 무게는 계속 작용하고 트럭 위에서 펴는 환경과 일반 조작만 쏟을 수 있다."""
+    from phase1_rl.task import D_LIFT, D_OPEN, D_REACH, D_SWING, DUMP
+    if soil_model == "grid":
+        pytest.importorskip("warp")
+    cfg = make_cfg(overrides=["sim.num_envs=7", "sim.device=cpu", "sim.backend=torch", f"sim.soil_model={soil_model}"])
+    env = Phase1Env(cfg)
+    ids, t = torch.arange(env.N), env.terrain
+    env.valves.randomize = False
+    env.mode = "hrl"
+    t.make_nominal_cut(ids)
+    env.reset_envs(ids, new_terrain=False)
+    env.set_goal(ids, torch.zeros(env.N))
+    q3, az, alpha = env._dump_pose(ids)
+    q = torch.cat([q3, az[:, None]], dim=1)
+    q[:, 2] = cfg.dump.open_pitch_rad + alpha - q[:, 0] - q[:, 1]
+    q[3, 3] += math.pi / 2                # D_OPEN 이지만 실제 입구는 트럭 밖
+    q[4, 2] += 0.5                        # 트럭 위지만 아직 펴는 중
+    env.machine.reset(ids, q, t.yaw0)
+    env.valves.reset(ids, q)
+    env.phase[:6] = DUMP
+    env.dphase[:6] = torch.tensor([D_LIFT, D_SWING, D_REACH, D_OPEN, D_OPEN, D_OPEN])
+    t.load[:] = 1.10 * t.cap_struck
+    start, ledger = t.load.clone(), t.ledger().clone()
+    env.step(torch.zeros(env.N, 4))
+    assert torch.equal(t.load[:5], start[:5])
+    assert (t.load[5:] < start[5:]).all()
+    assert (t.last["load_force"][:5, 2] < 0).all()
+    assert torch.allclose(t.ledger(), ledger, atol=1e-7, rtol=0)
+    env.reset_envs(ids[:1])
+    assert not t.load_locked[0] and t.load_locked[1]
+    env.close()
+
+
 def test_grid_terrain_truck_bearing_by_yaw():
     """트럭은 soil_grid 에 고정(왼쪽 45°) — 무작위 트럭 방위 β(굴착기 좌표)는 차체 시작 yaw ψ = 트럭 방위 − β 로 낸다.
     더미는 선회축 0.35 m 밖, 트럭 자리(막힌 칸)는 흙 0, 장부는 깎기 전후 같다."""
@@ -138,7 +194,11 @@ def test_grid_scripted_dig_and_dump():
     env = _grid_env(2)
     t, mch = env.terrain, env.machine
     ids = torch.arange(2, device=env.device)
-    t.make_nominal_cut(ids, dump_az=45.0)
+    # 이 조작열은 teleop_real 원본 작업장의 7.4 L 더미 기준이다. 학습용 cut_nominal 과 구분한다.
+    t.soil.set(ids, I.REAL_SOIL_MATERIALS["default"])
+    h = t.h0_full[t.crop].expand(2, -1, -1)
+    t._write(ids, h, torch.zeros_like(h), torch.zeros_like(h), "cut", torch.zeros(2, device=env.device),
+             t._material_rows(ids))
     assert float(t.yaw0.abs().max()) < 1e-6
     q0 = torch.tensor([-0.75, 1.6, 0.9, 0.0], device=env.device).expand(2, 4).clone()
     mch.reset(ids, q0, t.yaw0)
@@ -286,3 +346,42 @@ def test_hold_resume_training_terrain():
 
 def test_hold_resume_training_terrain_grid():
     _hold_resume_check(_grid_env(2))
+
+
+def _snapshot_work_check(env):
+    """12-15 검토: 스냅샷에 처음 작업 구역(work)이 없어 되살릴 때 남은 흙으로 다시 정했다 — 구역 밖으로 밀어낸 흙이 새 구역에
+    들어가 구역 밖 흙·RMSE·평탄화 보상(같은 상태·같은 행동에 부호가 뒤집힘)이 바뀌었다 → work 를 저장해 그대로 되살린다.
+    work 가 없는 예전 스냅샷이 섞이면 그 행만 지금 흙으로 다시 정한다."""
+    from phase1_rl.trainer import _snap_cat
+    t = env.terrain
+    env.reset_all("low")
+    r = torch.hypot(t.X, t.Y)
+    out = (~t.work[0]) & (~t.blocked[0]) & (r > 0.40) & (r < 0.85)
+    assert int(out.sum()) > 50
+    h = t.h.clone()
+    h[0] = torch.where(out, h[0] + 0.03, h[0])                       # 구역 밖으로 밀어낸 흙 (3 cm)
+    snap0 = t.snapshot(torch.tensor([0]))
+    snap0["h"] = h[0:1].half().cpu()
+    t.restore(torch.tensor([0]), snap0)                                # 0 번 = 흙을 밀어낸 상태 (구역은 처음 것)
+    work0, out0, rmse0 = t.work[0].clone(), float(t.outside_m3()[0]), float(t.rmse()[0])
+    assert out0 > 1e-4
+    snap = t.snapshot(torch.tensor([0]))
+    old = {k: v for k, v in snap.items() if k != "work"}             # 예전 스냅샷 (work 없음)
+    mixed = _snap_cat([snap, old])
+    assert mixed["work_valid"].tolist() == [True, False]
+    t.restore(torch.tensor([1, 0]), mixed)
+    assert torch.equal(t.work[1], work0) and torch.equal(t.work[0], t.work[0])
+    assert float(t.outside_m3()[1]) == pytest.approx(out0, rel=1e-3)
+    assert float(t.rmse()[1]) == pytest.approx(rmse0, rel=1e-3)
+    assert not torch.equal(t.work[0], work0)                         # 예전 행: 남은 흙으로 다시 정함 (밀어낸 흙이 구역 안)
+    assert float(t.outside_m3()[0]) < 0.5 * out0
+    env.close()
+
+
+def test_snapshot_keeps_initial_work_zone():
+    cfg = make_cfg(overrides=["sim.num_envs=2", "sim.device=cpu", "sim.backend=torch"])
+    _snapshot_work_check(Phase1Env(cfg))
+
+
+def test_snapshot_keeps_initial_work_zone_grid():
+    _snapshot_work_check(_grid_env(2))

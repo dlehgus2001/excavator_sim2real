@@ -52,9 +52,12 @@ C:\isaacsim\python.bat learning\train_phase1.py --backend isaaclab --num-envs 10
 |---|---|---|---|
 | **Step 1** 하위 단독 | 스쿱 한 번(진입 → 담기 → 정상 이탈)을 배운다. 상위 대신 "남은 흙 방향 + 잡음" 목표 | 검증 성공률 ≥ `low_success_rate`(0.90) **그리고** 점수 정체(최근 3 회 개선 < 2 %). 못 채우면 `step1_max_iters`(3000) 뒤 멈춤 | `low_100.pt`, `low_200.pt` …, `low_best.pt`, `step1.pt` |
 | **Step 2** 상위 단독 | 하위를 얼리고, 어느 방향을 팔지 고르는 상위를 배운다 | 검증 제거율 ≥ `high_removal_target`(0.80) 그리고 생산성 정체. 못 채우면 `step2_max_iters`(300) 뒤 멈춤 | `high_N.pt`, `high_best.pt`, `step2.pt` |
-| **Step 3** 교대 | 하위 `step3_low_iters`(500) ↔ 상위 `step3_high_iters`(100)를 `step3_rounds`(3) 라운드 | 라운드 사이 RMSE·생산성 개선 < 2 % 면 수렴 | `step3_round0..2.pt`, `final.pt` |
+| **Step 3** 교대 | 하위 `step3_low_iters`(500) ↔ 상위 `step3_high_iters`(100)를 `step3_rounds`(3) 라운드 | 최고 조합과 동률 이상이고 직전 대비 완수율이 0보다 큰 채 동일하며 RMSE·생산성 개선율이 각각 0 % 이상 2 % 미만이면 수렴 | `step3_round0..2.pt`, `final.pt` |
 
-- 검증은 `validate_every`(50) 반복마다, 고정 절토 지형 32 개(`terrain.validation_size`)로 평균 행동을 돌린다.
+- 검증은 `validate_every`(50) 반복마다, 고정 절토 지형 32 개(`terrain.validation_size`)로 평균 행동을 돌린다. 상위 갱신은 마지막 반복도 검증한다.
+- `high_best.pt`에는 Step 2·3을 통틀어 함께 검증한 상·하위 정책과 두 옵티마이저를 저장한다. 완수율이 높은 순, 동률이면 RMSE가 낮은 순, 다시 동률이면 생산성이 높은 순으로 고른다. 검증을 모두 마치고 수치 오류가 없는 결과만 후보가 된다.
+- Step 3 시작과 매 라운드 끝에는 최고 조합보다 완수율이 10%p 이상 낮거나, 완수율이 늘지 않으면서 RMSE·생산성이 모두 10% 이상 악화되면 최고 조합으로 복구한다. `--set protocol.step3_rollback_drop=0.10`으로 두 기준을 함께 조정한다. 수치 오류가 나도 최고 조합이 있으면 복구한다. 시간 상한에 걸린 검증은 순위와 수렴 판정에서 제외한다.
+- 복구 시 `step3/rollback`에 사유와 복구 회차를 기록하고 남은 라운드를 이어 간다. 누적 반복 수와 Terrain Replay는 유지한다. Step 3 종료 시 최고 조합이 있으면 `final.pt`에 그 조합과 최신 Replay를 저장한다. `step3/final_best`에 선택한 원래 회차와 성적이 남는다.
 - 기준을 못 채우고 멈추면 **종료 코드 3**, `run_status.json` 의 `state: stopped_at_gate`. 그래도 다음 단계로 가려면
   `--set protocol.require_pass=false`.
 
@@ -74,7 +77,7 @@ C:\isaacsim\python.bat learning\train_phase1.py --backend isaaclab --num-envs 10
 | `log.jsonl` | 반복·검증마다 한 줄(JSON). 현황판이 읽는다 |
 | `run_status.json` | `running` / `finished` / `stopped_at_gate` / `error` + 시작 시각·오류 메시지 |
 | `low_<N>.pt`, `high_<N>.pt` | `checkpoint_every`(100) 반복마다 |
-| `low_best.pt`, `high_best.pt` | 검증 점수(하위 = 스쿱당 보상, 상위 = 제거율)가 가장 좋았던 때 |
+| `low_best.pt`, `high_best.pt` | 각각 같은 하위 검증 세트의 최고 스쿱당 보상과 Step 2·3 전체의 최고 작업 성적을 기록한 모델 |
 | `step1.pt`, `step2.pt`, `step3_roundK.pt`, `final.pt` | 단계 끝. step2 부터는 Terrain Replay(Step 3 용 중간 지형)를 파일 안에 담는다 |
 | `.trainer.lock` | 같은 폴더에 두 학습이 동시에 쓰지 못하게 하는 잠금 |
 
@@ -97,6 +100,7 @@ C:\isaacsim\python.bat learning\train_phase1.py --backend isaaclab --num-envs 10
   - 설정은 **체크포인트에 저장된 값**이 기본이고 `--config`·`--set` 으로 덮어쓴다. 학습률을 `--set` 으로 주면 옵티마이저 복원 뒤 적용된다.
   - 이어 간 단계는 최대 반복 예산을 **다시 처음부터** 받는다(예: Step 1 을 400 에서 이으면 최대 400 + 3000).
   - `low_N`·`low_best`·`high_N`·`high_best` 엔 Terrain Replay 가 없다 — Step 3 를 이을 땐 `step2.pt`·`step3_roundK.pt` 를 쓴다(아니면 경고).
+  - 최고 조합을 포함한 체크포인트는 새 출력 폴더에서도 같은 검증 조건이면 그 기록을 이어 간다. 이 정보가 없는 예전 상위 체크포인트는 재개한 모델부터 다시 평가한다.
 - **처음부터 다시**: 새 `--out` 폴더를 쓴다(예전 폴더는 비교용으로 남겨 두거나 지운다).
 - 같은 `--out` 으로 학습이 이미 돌고 있으면 두 번째 실행은 잠금 때문에 바로 거절된다(코드 1, 돌고 있는 학습은 영향 없음).
 
@@ -151,10 +155,13 @@ python tools\phase1_dashboard.py --root runs\phase1 --port 8766
 |---|---|
 | `r` | 사이클(스쿱 + 배토) 평균 보상 |
 | `dE` | 사이클당 줄인 지형 오차 |
+| `stroke_l` | 지시 방향에서 한 번에 긁을 범위에 들어오는 유효 잔토 추정량(L) |
+| `best_stroke_l` | 모든 후보 중 가장 큰 유효 잔토 추정량(L). 직전 무진전 방향은 가중치를 낮춰 계산 |
+| `bulk_bonus` | 지시 방향에서 실제 제거와 출하가 확인돼 받은 대량 굴착 추가점 |
 | `cycles`, `episodes` | 이번 갱신에 모은 사이클·끝난 지형 수 |
 | `replay` | Terrain Replay 에 쌓인 중간 지형 수(Step 3 에서 하위가 섞어 씀) |
 
-검증(`stepX/high_val`): `removal`(처음 오차 대비 제거율, 전환 기준 0.80, `high_best.pt` 기준) · `rmse`(작업 구역 목표면 오차, 완수
+검증(`stepX/high_val`): `removal`(처음 오차 대비 제거율, Step 2 전환 기준 0.80) · `rmse`(작업 구역 목표면 오차, 완수
 ≤ 1 cm) · `prod`(생산성 L/min) · `scoops` · `over`(과굴착 부피) · `done_ok`(완수 비율) · `finished`(고정 세트가 끝까지 돌았나 — 1 이어야
 전환 판정에 씀).
 
@@ -200,6 +207,9 @@ python tools\phase1_dashboard.py --root runs\phase1 --port 8766
 |---|---|---|
 | `w_g` | 0.10 | 지형 오차 E 감소(1 L·cm 당) — "목표면에 가깝게 파라" |
 | `w_f` | 1.0 | 정상 이탈 시 채움 비율(가득 = 1) — "많이 담아 나와라" |
+| `stroke_m` | 0.20 | 한 스쿱으로 긁는 길이 추정값(m). 폭은 모델의 실제 버킷 폭을 쓴다 |
+| `finish_layer_m` | 0.01 | 설계면 위에서 마무리 평탄화 대상으로 남길 두께(m) |
+| `bulk_fraction` | 0.50 | 유효 잔토가 평적 용량의 이 비율 이상이면 채움을 최대로 반영 |
 | `w_d` | 0.0 | 매 step 지시 방향(θ_goal)과의 각² — 12-10 부터 끔(아래 진입 벌점으로 바꿈, 예전 0.002) |
 | `w_entry` | 1.0 | **흙에 처음 들어가는 순간 한 번** 지시와 어긋난 만큼 벌점 — 하위가 상위 지시를 따르게 |
 | `entry_tol_deg` | 10 | 이 각 안으로 들어가면 벌점 0 |
@@ -214,7 +224,11 @@ python tools\phase1_dashboard.py --root runs\phase1 --port 8766
 | `r_timeout` | 1.0 | 스쿱 시간 초과(15 s) 벌점. > 0 이면 시간 초과 = 종료(bootstrap 안 함). 0 이면 공중에서 버티기가 스쿱당 −0.3 뿐이라 "흙에 안 들어가기" 로 굳기 쉽다(12-10, 4 번 중 3 번). `r_fail` 보다 작게 둘 것(같거나 크면 일부러 넘어지는 게 낫다) |
 | `mode` | `common` | `fill_time` = 비교용 작업별 보상(상위 `reward_high.mode` 와 함께 바꾼다) |
 
-**상위 보상 `reward_high`** (사이클 한 번): `w_e` 0.10(오차 감소) · `w_c` 0.01(사이클 시간 s 벌점) · `r_done` 5.0(완수 보너스) · `r_fail` 2.0.
+**상위 보상 `reward_high`**은 사이클당 `w_e` 0.10(오차 감소) · `w_c` 0.01(사이클 시간 s 벌점) · `r_done` 5.0(완수 보너스) · `r_fail` 2.0 · `w_bulk` 1.0(유효 출하 추가점 상한)을 쓴다.
+
+기본 공통 보상(`common`, `squared`)에서는 스쿱 직전에 선회축에서 30~90 cm 범위를 조사한다. 하위는 지시 방향에서 버킷 폭 × 20 cm 구간을 옮겨 가며 설계면보다 1 cm 넘게 쌓인 부분의 최대 부피를 구한다. 이 값이 작으면 채움 비중이 줄고 평탄화 비중이 커진다.
+
+상위는 ±60°를 1° 간격으로 비교한다. 다른 방향에 큰 더미가 남은 동안에는 얇은 곳을 조금 다듬어서 받는 양의 평탄화 추가점을 줄인다. 지시 구역과 전체 지형이 함께 개선된 경우에만 실제 출하량과 두 영역의 제거량으로 대량 굴착 추가점을 제한한다. 새 과굴착분과 이전 스쿱의 잔량은 출하 실적에서 뺀다. 연속 무진전 동안 직전 지시 주변의 후보 가중치를 매번 절반으로 줄이고, 진전이나 새 지형에서 초기화한다.
 
 **지형 오차 `error`**: `w_under` 1.0(덜 판 흙) · `w_over` **4.0**(과굴착, 반드시 w_under 보다 커야 함) ·
 `norm` `squared`(명세서) | `abs`(흙을 펴기만 해서 E 를 줄이는 해킹이 보이면).
@@ -230,6 +244,7 @@ python tools\phase1_dashboard.py --root runs\phase1 --port 8766
 | `desired_kl` | 0.01 | 0.01 | 적응 학습률이 맞추는 KL |
 | `lr_min` / `lr_max` | 1e-5 / 1e-3 | 같음 | 적응 학습률 범위(상한 1e-3 은 12-10 pilot 붕괴 뒤 사용자 결정) |
 | `num_epochs` / `num_minibatches` | 5 / 8 | 5 / 4 | 갱신당 반복·미니배치 |
+| `global_microbatch` | 2048 | — | 전체 맵 사용 시 한 번에 역전파할 표본 수. 미니배치 내 기울기를 누적하고 Adam·학습률은 한 번 갱신. 0이면 분할 해제 |
 | `gamma` / `gae_lambda` | 0.99 / 0.95 | 0.95 / 0.95 | 할인율 / GAE |
 | `clip_param` | 0.2 | 0.2 | PPO 클립 |
 | `entropy_coef` | 0.005 | 0.002 | 탐색 장려 |
@@ -258,14 +273,18 @@ python tools\phase1_dashboard.py --root runs\phase1 --port 8766
 
 **신경망 `low_net` / `high_net`**: CNN (32, 64, 64) → 지형 요약 64 · Actor MLP (256, 256, 128) · Critic MLP (512, 256, 128) · ELU ·
 `squash_mean` true(행동 평균 tanh) · `init_log_std` −0.5(상위 −0.7) · `log_std_min` −1.5(행동 표준편차 하한 0.22 — 엔트로피가 일찍 무너져 행동이 ±1 끝에 붙는 걸 막는다, 평가는 평균 행동이라 무관) · `critic_privileged` true(Critic 에만 흙 물성·흙 반력·적재량·밀림).
-⚠️ 망 구조를 바꾸면 예전 체크포인트로 `--resume` 할 수 없다. 예외: 12-11 맵 관측 변경(ΔH 한 장 → 흙 높이·목표면 높이 두 장)은
-예전 체크포인트의 첫 conv·Adam 상태를 같은 함수로 옮겨 읽는다(`networks.split_height_channels` — lab6 `low_400` 으로 출력 차 0 확인).
+
+하위는 전방 4×32×32와 전체 2×64×64를 별도 CNN으로 처리한다. 전체 맵은 현재 높이와 설계 높이 두 채널이고 캐빈 정면이 위, 캐빈 왼쪽이 왼쪽이다. `low_task.global_obs_n=0`으로 새 학습에서 전방 맵만 사용하는 비교 실험도 가능하다.
+
+기존 전방 맵 전용 체크포인트는 평가와 `--resume` 때 자동 변환한다. 이전 가중치와 Adam 상태를 유지하고 전체 맵 특징에 연결되는 가중치를 0으로 시작한다. 새 입력이 행동에 영향을 주려면 하위를 학습하는 Step 1 또는 Step 3이 필요하다. Step 2에서는 하위가 고정된다. 관측·보상이 바뀐 이전 모델의 점수와 최고 기록은 재개 후 다시 측정한다. 예전 ΔH 한 장 체크포인트의 첫 합성곱 변환도 유지된다.
 
 **시뮬 `sim`**: `physics_dt` 0.01(100 Hz) · `decimation` 5(정책 20 Hz) · `soil_relax_iters` 2 · `soil_relax_window` 24 · `seed` 0.
 ⚠️ 흙 관련 값(`soil_*`, `relax_*`)은 텔레옵 흙과 맞춰 둔 것이다(`test_terrain_bucket_sweep_matches_core_soil`) — 바꾸면 그 테스트를 다시 돌린다.
 
 **배토 `dump`**(규칙, 학습 대상 아님): `clearance_m` 0.10(버킷–밑 땅 간격) · `carry_pitch_rad` 2.9 · `open_pitch_rad` 0.75 · `open_hold_s` 1.2 ·
 `min_fill` 0.10(하위가 끝났을 때 채움이 이보다 적으면 배토하지 않고 그 자리에서 사이클을 끝내 상위가 바로 다음 지시 — 12-11. 0 = 늘 배토).
+IK 운반 중에는 굴착 종료 시 담긴 흙의 양을 고정하고 그 무게는 계속 반영한다. 적재함 위에서 버킷 입구 네 모서리가 안쪽에 들어오고
+버킷이 펴기 목표각에 도달하면 흙이 물리적으로 쏟아진다. 하위 정책의 굴착 중이나 수동 조작에서는 원래의 흘림 모델을 쓴다.
 Step 1·3(low 모드)은 `low_task.empty_exit_continue` true 면 빈 버킷 정상 이탈 뒤 지형·자세를 그대로 두고 새 지시로 다음 스쿱(같은 시작 상태를 배우게).
 
 ### 4.4 실험 비교 요령
@@ -287,7 +306,7 @@ C:\isaacsim\python.bat learning\view_phase1.py --ckpt runs\phase1\lab2\low_best.
 ... --case 3            # 지형 번호
 ... --speed 0.5         # 느리게
 ... --policy learned    # 상위도 학습한 체크포인트(step2·step3·final). step1·low_* 는 기본이 '학습 하위 + 규칙 상위'
-... --site cut_nominal | trench
+... --site cut_nominal | trench    # cut_nominal은 학습용 기본 더미 형상에 목표면 z=0, 기본 트럭 방위 왼쪽 45°
 ... --mound-height 0.03 0.16 --thin-prob 0.25   # 학습·평가와 같은 더미 (보기 기본은 0.12 0.16 · 박층 없음)
 ... --no-monitor        # 작업 모니터 끄기
 ```

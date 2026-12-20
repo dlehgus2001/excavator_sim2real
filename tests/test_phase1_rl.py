@@ -195,6 +195,151 @@ def test_observations_actor_vs_critic(env):
     assert torch.equal(hi["priv"], env.terrain.soil.privileged())
 
 
+def test_cab_global_map_turns_and_preserves_local_channels():
+    from phase1_rl.networks import ActorCritic
+    env = Phase1Env(small_cfg(2))
+    t = env.terrain
+    ids = torch.arange(2)
+    q = env.machine.q.clone()
+    q[:, 3] = torch.tensor([0.0, -math.pi / 2])
+    env.machine.reset(ids, q, torch.zeros(2))
+    t.h.zero_()
+    t.design.zero_()
+    t.blocked.zero_()
+    obs0 = env.low_obs()
+    front = (t.X.abs() < .06) & ((t.Y + .60).abs() < .06)
+    t.h[:, front] = .08
+    t.design[:, front] = .02
+    obs = env.low_obs()
+    assert obs["global_map"].shape == (2, 2, 64, 64)
+    assert "global_map" not in env.high_obs()
+    assert torch.equal(obs["map"][0], obs0["map"][0])  # 오른쪽 60 cm라 전방에 안 보인다
+    assert not torch.equal(obs["map"][1], obs0["map"][1])
+    full = obs["global_map"] * env.cfg.low_net.map_scale_m
+    assert torch.allclose(full[0, :, 32, 51], torch.tensor([.08, .02]), atol=1e-5)
+    assert torch.allclose(full[1, :, 12, 32], torch.tensor([.08, .02]), atol=1e-5)
+    assert torch.allclose(full[1], torch.rot90(full[0], 1, (-2, -1)), atol=1e-5)
+    t.work.logical_not_()
+    assert torch.equal(env.low_obs()["global_map"], obs["global_map"])
+    net = ActorCritic(env.obs_dims()["low"], 4, env.cfg.low_net)
+    for branch, output in [(net.actor, net.dist(obs).mean), (net.critic, net.value(obs))]:
+        output.sum().backward()
+        assert branch.global_enc.conv[0].weight.grad.abs().sum() > 0
+    env.close()
+
+
+def test_global_map_resume_and_eval_keep_old_outputs(tmp_path):
+    from phase1_rl.evaluate import load_actors
+    from phase1_rl.trainer import Trainer
+    old = Trainer(small_cfg(3, "low_task.global_obs_n=0"), tmp_path / "old")
+    old_obs = old.env.low_obs()
+    (old.low.dist(old_obs).mean.sum() + old.low.value(old_obs).sum()).backward()
+    old.low_algo.opt.step()
+    old.save("step1")
+    old.close()
+    new = Trainer(small_cfg(3), tmp_path / "new")
+    path = old.dir / "step1.pt"
+    new.load(path)
+    actor, _ = load_actors(new.env, torch.load(path, weights_only=True))
+    obs = new.env.low_obs()
+    assert torch.allclose(new.low.dist(obs).mean, old.low.dist(obs).mean, atol=1e-6)
+    assert torch.allclose(actor.dist(obs).mean, old.low.dist(obs).mean, atol=1e-6)
+    assert torch.allclose(new.low.value(obs), old.low.value(obs), atol=1e-6)
+    for _ in range(2):
+        new.low_algo.opt.zero_grad()
+        (new.low.dist(obs).mean.sum() + new.low.value(obs).sum()).backward()
+        new.low_algo.opt.step()
+    for branch in (new.low.actor, new.low.critic):
+        assert branch.global_enc.conv[0].weight.grad.abs().sum() > 0
+    new.close()
+
+
+def test_global_microbatch_matches_full_minibatch():
+    import copy
+    from phase1_rl.networks import ActorCritic
+    cfg = small_cfg(5, "low_ppo.num_epochs=1", "low_ppo.num_minibatches=1")
+    env = Phase1Env(cfg)
+    a = ActorCritic(env.obs_dims()["low"], 4, cfg.low_net)
+    b = copy.deepcopy(a)
+    obs = env.low_obs()
+    actions, lp, v = a.act(obs)
+    batch = dict(obs=obs, actions=actions, logp=lp, values=v, returns=v + .1, advantages=torch.arange(5.).float())
+    algos = [PPO(a, copy.deepcopy(cfg.low_ppo)), PPO(b, copy.deepcopy(cfg.low_ppo))]
+    algos[0].cfg.global_microbatch = 0
+    algos[1].cfg.global_microbatch = 2  # 마지막 조각은 한 개
+    for algo in algos:
+        torch.manual_seed(31)
+        algo.update(batch)
+        assert int(algo.opt.state[algo.model.log_std]["step"]) == 1
+    for x, y in zip(a.parameters(), b.parameters()):
+        assert torch.allclose(x.grad, y.grad, atol=2e-6, rtol=2e-5)
+    env.close()
+
+
+def test_stroke_uses_one_pass_not_total_or_thin_layer():
+    env = Phase1Env(small_cfg(4, "terrain.grid_n=192", "terrain.extent_m=1.92"))
+    t, g, ids = env.terrain, env._grading, torch.arange(4)
+    env.mode = "hrl"
+    env.set_goal(ids, torch.zeros(4))
+    t.h.zero_()
+    t.design.zero_()
+    t.blocked.zero_()
+    t.work.fill_(True)
+    lane = ((t.X - .6).abs() < .10) & (t.Y.abs() < .06)
+    side = ((t.X - .48).abs() < .12) & ((t.Y + .36).abs() < .12)
+    t.h[:, lane] = .008
+    t.h[1, side] = .08                         # 정면은 동일하지만 옆에 큰 더미가 있다
+    t.h[2, lane] = .07                         # 버킷 폭 × 20 cm × 유효 두께 6 cm
+    t.h[3, (t.X > .3) & (t.X < .9)] = .008    # 총량은 많아도 얇은 층
+    g.start(env, ids)
+    assert g.selected[2].item() == pytest.approx(.00144, rel=.04)
+    assert torch.equal(g.bulk, torch.tensor([0., 0., 1., 0.]))
+    assert g.available[1] > .001 and g.available[3] == 0
+    assert t.remaining_m3()[3] > t.remaining_m3()[2]
+    before = t.error()
+    t.h[:, lane] *= .5
+    adj, _, _ = g.score(t, before - t.error(), t.outside_m3())
+    assert 0 < adj[0] and torch.allclose(adj[0], adj[1], atol=.002)
+    assert g.high_adjustment[0] > 0 and abs(float(g.high_adjustment[1])) < 1e-5
+    # 실제 출하와 구역 안팎 순개선이 함께 있을 때만 추가점
+    shipped = torch.zeros_like(t.load)
+    bonus = lambda: g.useful_fill(t, ids, shipped, t.remaining_m3(), t.over_m3())
+    assert not bool(bonus().any())
+    shipped.fill_(.001)
+    assert bonus()[2] > 0 and bonus()[0] == 0
+    g.load0[2] = .001
+    assert bonus()[2] == 0
+    g.load0[2] = 0
+    t.h[2, side] = .08
+    assert bonus()[2] == 0
+    env.close()
+
+
+def test_stroke_rotates_with_base_and_forgets_misses():
+    env = Phase1Env(small_cfg(2, "terrain.grid_n=192", "terrain.extent_m=1.92"))
+    ids = torch.arange(2)
+    env.mode = "hrl"
+    env.machine.reset(ids, env.machine.q.clone(), torch.tensor([0., math.pi / 2]))
+    env.set_goal(ids, torch.zeros(2))
+    t, g = env.terrain, env._grading
+    t.blocked.zero_()
+    t.h.zero_()
+    t.design.zero_()
+    strip = ((t.X - .6).abs() < .10) & (t.Y.abs() < .055)
+    t.h[0, strip], t.h[1, strip.T] = .05, .05
+    g.start(env, ids)
+    assert torch.allclose(g.selected, g.selected[0].expand(2)) and g.selected[0] > .0008
+    ref = g.priority.clone()
+    env.stall[1] = 1
+    g.stroke.record(ids, env.goal, env.stall > 0)
+    g.start(env, ids)
+    assert g.priority[1] < ref[1] and g.priority[0] == ref[0]
+    env.stall[1] = 0
+    g.start(env, ids)
+    assert torch.allclose(g.priority, ref)
+    env.close()
+
+
 def test_default_mlp_widths():
     """사용자 12-10: 상·하위 모두 Actor MLP 256-256-128, Critic MLP 512-256-128."""
     from phase1_rl.config import Phase1Cfg
@@ -553,6 +698,114 @@ def test_old_checkpoint_cfg_keeps_unsquashed_actor():
     assert Phase1Cfg.from_checkpoint(Phase1Cfg().to_dict()).low_net.squash_mean
 
 
+def _val_high(done, rmse=0.012, prod=2.0, removal=0.8, **extras):
+    return dict(done_ok=done, rmse=rmse, prod=prod, removal=removal, n=32, finished=1.0, invalid=0) | extras
+
+
+def test_joint_best_ranking_and_resume(tmp_path):
+    from phase1_rl.trainer import Trainer
+    tr = Trainer(small_cfg(2), tmp_path / "a")
+    # lab22: 100 회보다 제거율이 약간 낮지만 200 회가 더 많은 지형을 완수했다.
+    tr._consider_high(_val_high(7 / 32, .01357, 2.24, .74849))
+    tr.save("high_100")
+    tr._consider_high(_val_high(11 / 32, .01326, 2.28, .74827))
+    assert tr.best_high["val"]["done_ok"] == 11 / 32
+    tr._consider_high(_val_high(11 / 32, .013, 1.9))
+    assert tr.best_high["val"]["rmse"] == .013
+    tr.iters["high"] = 200
+    tr._consider_high(_val_high(11 / 32, .013, 2.1))
+    for v in (_val_high(1, finished=.9), _val_high(1, invalid=1), _val_high(1, prod=float("nan")),
+              _val_high(10 / 32, .001, 8), _val_high(11 / 32, .014, 8), _val_high(11 / 32, .013, 1.8)):
+        tr._consider_high(v)
+    best = torch.load(tr.dir / "high_best.pt", weights_only=True)
+    assert best["best_high"]["val"] == _val_high(11 / 32, .013, 2.1)
+    with torch.no_grad():
+        tr.low.log_std.add_(1)
+        tr.high.log_std.add_(1)
+    tr.iters["high"] += 1
+    tr.best_low_score = 3.7
+    tr.save("step2")
+    tr.close()
+    earlier = Trainer(small_cfg(2), tr.dir)
+    earlier.load(tr.dir / "high_100.pt")
+    assert earlier.best_high["val"] == best["best_high"]["val"]
+    earlier.close()
+    resumed = Trainer(small_cfg(2), tmp_path / "b")
+    resumed.load(tr.dir / "step2.pt", lr_override={"high": 1e-5})
+    assert resumed.best_low_score == 3.7
+    resumed._restore_best()
+    assert resumed.iters["high"] == 201 and resumed.best_high["state"]["iters"]["high"] == 200
+    assert resumed.high_algo.lr == 1e-5
+    for name in ("low", "high"):
+        assert torch.equal(getattr(resumed, name).log_std, best[name]["log_std"])
+    resumed.close()
+    different = Trainer(small_cfg(2, "terrain.validation_seed=9876"), tmp_path / "c")
+    different.load(tr.dir / "step2.pt")
+    assert different.best_high is None and different.best_low_score is None
+    different.close()
+
+
+def test_step3_rollback_restores_both_policies_and_optimizers(tmp_path, monkeypatch):
+    from phase1_rl.trainer import Trainer
+    cfg = small_cfg(2, "protocol.step2_max_iters=1", "protocol.step3_high_iters=1", "protocol.step3_rounds=2",
+                    "protocol.require_pass=false", "protocol.checkpoint_every=1")
+    tr = Trainer(cfg, tmp_path)
+    vals = iter([_val_high(.75), _val_high(.25, .025, 1.0), _val_high(.75, .0125, 1.95)])
+    monkeypatch.setattr(tr, "validate_high", lambda cap: next(vals))
+
+    def update(kind):
+        algo = getattr(tr, kind + "_algo")
+        algo._set_lr(algo.lr / 2)
+        algo.opt.zero_grad()
+        getattr(tr, kind).log_std.sum().backward()
+        algo.opt.step()
+
+    def train_low(*args, **kwargs):
+        # 첫 라운드가 무너진 뒤 두 번째도 Step 2의 조합에서 시작해야 한다.
+        assert len(tr.low_algo.opt.state) == 0
+        assert int(tr.high_algo.opt.state[tr.high.log_std]["step"]) == 1
+        update("low")
+        tr.iters["low"] += 1
+        return {"passed": False}
+
+    monkeypatch.setattr(tr, "_hrl_loop", lambda *args: update("high"))
+    monkeypatch.setattr(tr, "train_low", train_low)
+    tr.replay.add(tr.env.terrain.snapshot(torch.arange(2)))
+    result = tr.run("23")
+    assert result["converged"] is False and tr.iters == {"low": 2, "high": 3}
+    tr.close()
+    log = (tmp_path / "log.jsonl").read_text(encoding="utf-8")
+    assert log.count('"step3/rollback"') == 1 and '"step3/stop"' not in log
+    best = torch.load(tmp_path / "high_best.pt", weights_only=True)
+    assert best["iters"] == {"low": 0, "high": 1}
+    for name in ("step3_round0", "final"):
+        ck = torch.load(tmp_path / f"{name}.pt", weights_only=True)
+        assert len(ck["replay"]["items"]) == 2
+        for kind in ("low", "high"):
+            assert torch.equal(ck[kind]["log_std"], best[kind]["log_std"])
+            assert ck[kind + "_opt"]["lr"] == best[kind + "_opt"]["lr"]
+        assert len(ck["low_opt"]["opt"]["state"]) == 0
+        assert int(ck["high_opt"]["opt"]["state"][0]["step"]) == 1
+
+
+def test_step3_only_converges_without_degradation(tmp_path):
+    from phase1_rl.trainer import Trainer
+    tr = Trainer(small_cfg(2), tmp_path)
+    assert tr._check_round(0, _val_high(0), _val_high(0))[1] is False
+    best = _val_high(.5)
+    tr._consider_high(best)
+    assert tr._check_round(0, best, _val_high(.5, .015, 1.6)) == (best, False)
+    assert tr._check_round(1, best, _val_high(.5, .0121, 1.99))[1] is False
+    assert tr._check_round(2, best, _val_high(.5, finished=.75)) == (None, False)
+    assert tr._check_round(3, best, _val_high(.5, invalid=1)) == (best, False)
+    assert tr._check_round(4, None, best)[1] is False
+    improved = _val_high(.5, .0119, 2.01)
+    assert tr._check_round(5, best, improved) == (improved, True)
+    assert tr._check_round(6, improved, _val_high(.6, .0119, 2.01))[1] is False
+    assert tr._check_round(7, None, _val_high(.5, .0119, 2.01))[0]["done_ok"] == .6  # 정확히 10%p 하락
+    tr.close()
+
+
 def test_replay_saved_inside_stage_checkpoint(tmp_path):
     """Terrain Replay 는 단계 체크포인트 안에 — 옆 파일이 없어 다른 실행·다른 저장과 짝이 어긋날 수 없다.
     예전 형식(옆 파일 + id)은 읽기만 하고, id 가 다르면 재개를 멈춘다 (검토 지적)."""
@@ -699,7 +952,8 @@ def test_cut_soil_starts_beyond_undiggable_front():
 
 
 def test_work_start_follows_soil_edge_and_preserves_truck_pose():
-    """트럭 방향과 예전 35 cm 지형의 자세·난수 순서는 그대로, 작업 방향만 흙 경계 밖에서 시작한다."""
+    """예전 35 cm 지형의 자세·난수 순서는 그대로, 작업 방향만 흙 경계 밖에서 시작한다. 트럭 방향은 흙 경계와 무관하게
+    배토 끝 자세 (12-15 — test_truck_start_is_dump_end_pose)."""
     e = Phase1Env(small_cfg(32))
     t, ids = e.terrain, torch.arange(e.N)
     truck = ids % 2 == 0
@@ -712,7 +966,7 @@ def test_work_start_follows_soil_edge_and_preserves_truck_pose():
     t.cfg.soil_clear_r_m = 0.50
     q = e.ready_pose(ids, cab)
     assert torch.equal(e.gen.get_state(), after)
-    assert torch.equal(q[truck], old[truck]) and torch.equal(q[:, 3], cab)
+    assert torch.allclose(q[truck], old[truck], atol=1e-6) and torch.equal(q[:, 3], cab)
     fr = e.arm.fk(q)
     r = fr["bucket_pin"][~truck, :2].norm(dim=1)
     assert bool(((r >= 0.50 - 1e-5) & (r <= 0.60 + 1e-5)).all())
@@ -721,7 +975,7 @@ def test_work_start_follows_soil_edge_and_preserves_truck_pose():
         t.cfg.soil_clear_r_m = edge
         fixed = e.arm.fk(e.ready_pose(ids, cab, jitter=False))
         pin = fixed["bucket_pin"][:, :2].norm(dim=1)
-        assert torch.allclose(pin, torch.where(truck, 0.40, expected), atol=1e-5)
+        assert torch.allclose(pin[~truck], torch.full_like(pin[~truck], expected), atol=1e-5)
     e.close()
 
 
@@ -740,9 +994,28 @@ def test_work_start_checks_bucket_width_in_reset_world_frame():
     assert torch.equal(e.machine.q[1], untouched)
     fr = e.frames()
     assert torch.allclose(fr["bucket_pin"][0], torch.tensor([0.55, 0., 0.25]), atol=1e-5)
-    assert torch.allclose(fr["bucket_pin"][3], torch.tensor([0., -0.40, 0.25]), atol=1e-5)
+    assert float(t.bucket_clearance(fr)[3]) >= e.cfg.dump.clearance_m - 2e-3      # 트럭 방향 = 배토 끝 자세 (12-15)
+    assert float(fr["bucket_pin"][3, 2]) > 0.25
     assert float(fr["bucket_pin"][2, 2]) > 0.25
     assert float(t.bucket_clearance(fr)[2]) == pytest.approx(0.005, abs=1e-5)
+    e.close()
+
+
+def test_truck_start_is_dump_end_pose():
+    """12-15 검토: 트럭 방향 시작 자세(예전 준비 자세)는 날끝 ≈ 93 mm 로 트럭 테두리보다 낮아 관측엔 없는 트럭 벽에 걸려
+    선회가 뒤처졌다 → 규칙 배토가 끝나는 자세(D_CLOSE 목표 = _dump_pose, 실을 때 피치)에서 시작한다. 버킷은 트럭 벽 위끝 +
+    clearance_m 위, 입술은 트럭 위, 선회각은 트럭 방위. 작업 방향 시작은 그대로."""
+    e = Phase1Env(small_cfg(8, "low_task.start_near_dump_prob=1"))
+    e.valves.randomize = False
+    e.reset_all("low")
+    t, d = e.terrain, e.cfg.dump
+    fr = e.frames()
+    assert torch.allclose(wrap(e.machine.q[:, 3] + t.yaw0 - t.box_az), torch.zeros(e.N), atol=1e-5)
+    assert float(t.bucket_clearance(fr).min()) >= d.clearance_m - 2e-3
+    assert float(fr["tip"][:, 2].min()) > float(t.box_wall_top) + 0.05
+    # 규칙 배토의 끝 목표(D_CLOSE = reach 자세)와 같은 관절
+    q3, az, _ = e._dump_pose(torch.arange(e.N))
+    assert torch.allclose(e.machine.q[:, :3], q3, atol=1e-4)
     e.close()
 
 
@@ -1157,6 +1430,7 @@ def test_goal_gate_ties_dig_reward_to_instruction():
     runs = []
     for on in ("true", "false"):
         e = Phase1Env(small_cfg(4, *sets, f"reward_low.goal_gate={on}"))
+        e._grading = None          # 평탄화 보정(dE0·bulk 채움)은 따로 — 여기선 묶음만 (아래 lost 식 = 묶음 전 파는 보상)
         e.valves.randomize = False
         e.reset_all("low")
         rl = RuleLow(e)
@@ -1314,3 +1588,30 @@ def test_low_mode_terrain_continuation_rules():
     assert keep.tolist() == [True, False, False, False, False]
     assert cont.tolist() == [False, False, False, False, True]
     assert env.scoop_idx.tolist() == [1, 1, 1, 40, 1] and env.stall.tolist() == [0, 0, 3, 0, 0]
+
+
+def test_grading_success_counts_as_progress():
+    """12-15 검토: 평탄화 성공 기준(순개선 ≥ 5 mL × 1 cm)과 무진전 기준(ΔE ≤ stall_eps 0.5)이 100 배 달라, 평탄화에 성공해도
+    세 번 연속이면 지형이 강제 종료됐다 → 평탄화 성공으로 이탈한 스쿱은 진전으로 센다 (low 모드 이어 파기 계수기 ·
+    hrl 사이클 끝 — 배토 뒤에도 순개선이 남아야). 성공 표시는 다음 스쿱 시작에 지운다."""
+    from phase1_rl.task import GRADE_MIN_GAIN
+    cfg = small_cfg(2, "low_task.continue_terrain=1")
+    env = Phase1Env(cfg)
+    env.reset_all("low")
+    N, dev = env.N, env.device
+    done = torch.ones(N, dtype=torch.bool, device=dev)
+    out = {"low_exit": torch.ones(N, dtype=torch.bool, device=dev)}
+    info = {"fill": torch.full((N,), 0.0, device=dev), "rmse": torch.full((N,), 0.05, device=dev),
+            "outside_m3": torch.zeros(N, device=dev)}
+    fail = torch.zeros(N, dtype=torch.bool, device=dev)
+    env.cycle_E0 = torch.full((N,), 10.0, device=dev)
+    env.E = torch.full((N,), 10.0 - 0.01, device=dev)                  # ΔE 0.01 ≪ stall_eps (평탄화 한 번의 개선 크기)
+    assert 0.01 < cfg.high_task.stall_eps and 0.01 > GRADE_MIN_GAIN
+    env.stall = torch.tensor([2, 2], device=dev)
+    env._graded_exit = torch.tensor([True, False], device=dev)        # 0 = 평탄화 성공 이탈, 1 = 아님
+    keep, cont = env._continue_masks(done, out, info, fail)
+    assert env.stall.tolist() == [0, 3]
+    assert keep.tolist() == [True, False]                             # 1 은 세 번째 무진전 → 새 지형
+    env.next_scoop_in_place(torch.tensor([0]))
+    assert not bool(env._graded_exit[0])
+    env.close()

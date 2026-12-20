@@ -29,6 +29,8 @@ from .terrain import Terrain
 from .valves import ValveBank
 
 LOW, DUMP = 0, 1
+GRADE_MIN_M3 = 5e-6                                  # 평탄화 성공: 평탄화로 옮긴 흙 ≥ 5 mL
+GRADE_MIN_GAIN = GRADE_MIN_M3 * 0.01 / E_UNIT        #   그리고 순개선 ≥ 5 mL × 1 cm (E 단위)
 D_LIFT, D_SWING, D_REACH, D_OPEN, D_CLOSE, D_DONE = range(6)
 
 
@@ -49,10 +51,73 @@ class StepOut:
     info: dict
 
 
+class _StrokeVolume:
+    """한 번에 긁을 수 있는 버킷 폭 × 굴착 길이의 구간을 거리별로 옮겨 가장 큰 유효 부피(m³)를 구한다."""
+
+    def __init__(self, t, cfg):
+        rw, tc = cfg.reward_low, cfg.terrain
+        self.layer = rw.finish_layer_m
+        self.full = rw.bulk_fraction * t.cap_struck
+        self.half = math.radians(cfg.low_task.goal_soil_half_deg)
+        gm = cfg.low_task.goal_max_deg
+        self.angles = torch.deg2rad(torch.linspace(-gm, gm, 2 * math.ceil(gm) + 1, device=t.device))
+        self.weights = torch.ones(t.N, len(self.angles), device=t.device)
+        # 실제로 버킷을 끌어올 수 있는 전방 30~90 cm. 격자와 폭이 맞지 않아도 적분 면적은 정확히 맞춘다.
+        near, far = max(0.30, tc.low_r_min_m), min(0.90, tc.low_r_max_m)
+        if near >= far:
+            raise ValueError("굴착 구간과 하위 관측 범위가 겹치지 않는다")
+        length = min(rw.stroke_m, far - near)
+        self.window = max(1, round(length / t.res))
+        self.nr = max(self.window, round((far - near) / length * self.window))
+        self.nw = max(1, round(t.arm.width / t.res))
+        dr, dw = length / self.window, t.arm.width / self.nw
+        r = near + (torch.arange(self.nr, device=t.device) + 0.5) * dr
+        y = (torch.arange(self.nw, device=t.device) + 0.5) * dw - t.arm.width / 2
+        x, y = torch.meshgrid(r, y, indexing="ij")
+        self.x, self.y, self.area = x.flatten(), y.flatten(), dr * dw
+
+    def estimate(self, t, dh, ax, az):
+        """az [환경, 방향]은 world 방위. 목표면 아래와 마무리층은 대량 굴착량에서 제외한다."""
+        c, s = torch.cos(az)[..., None], torch.sin(az)[..., None]
+        x = ax[:, 0, None, None] + c * self.x - s * self.y
+        y = ax[:, 1, None, None] + s * self.x + c * self.y
+        grid = torch.stack([y, x], -1).mul_(2 / t.cfg.extent_m)
+        strips = F.grid_sample(torch.relu(dh - self.layer)[:, None], grid, align_corners=False)
+        strips = strips.view(*az.shape, self.nr, self.nw).sum(-1)
+        prefix = F.pad(strips.cumsum(-1), (1, 0))
+        return (prefix[..., self.window:] - prefix[..., :-self.window]).amax(-1) * self.area
+
+    def start(self, env, ids, dh, ax):
+        goal = env.goal[ids, None]
+        search = env.mode == "hrl" and env.cfg.reward_high.mode == "common"
+        directions = torch.cat([goal, self.angles.expand(len(ids), -1)], 1) if search else goal
+        vol = self.estimate(env.terrain, dh, ax, env.base_yaw()[ids, None] + directions)
+        chosen = vol[:, 0]
+        if not search:
+            return chosen, chosen, torch.zeros_like(chosen)
+        # 상위가 어느 방향을 골라도 같은 전체 후보를 비교한다. 무진전이 끝나거나 새 지형이면 감쇠를 지운다.
+        weights = torch.where(env.stall[ids, None] == 0, 1.0, self.weights[ids])
+        self.weights[ids] = weights
+        nearest = (goal - self.angles).abs().argmin(1, keepdim=True)
+        available = (vol[:, 1:] * weights).amax(1)
+        effective = chosen * weights.gather(1, nearest).squeeze(1)
+        # 평적을 넘는 큰 더미끼리는 동등하게. 보상은 실제 출하·지형 개선이 있어야만 지급한다.
+        cap = env.terrain.cap_struck
+        priority = (effective.clamp_max(cap) / available.clamp(self.full, cap)).clamp_max(1.0)
+        return chosen, available, priority
+
+    def record(self, ids, goal, stalled):
+        # 직전에 못 판 구간의 중요도를 낮춰 다른 방향의 실제 성과를 더 인정한다.
+        close = wrap(self.angles - goal[:, None]).abs() <= self.half
+        self.weights[ids] *= torch.where(stalled[:, None] & close, 0.5, 1.0)
+
+
 class _GradingReward:
     """공통 보상 전용. 지시를 받은 순간의 부채꼴과 기준값을 배토가 끝날 때까지 유지한다."""
 
-    def __init__(self, t, lt):
+    def __init__(self, t, cfg):
+        lt = cfg.low_task
+        self.stroke = _StrokeVolume(t, cfg)
         # 부채꼴을 감싸는 사각형의 칸 수 상한. 회전한 격자 한 칸의 대각선만큼 여유를 둔다.
         self.half = math.radians(max(0.0, min(180.0, lt.goal_soil_half_deg)))
         radius = t.cfg.low_r_max_m / t.res
@@ -66,6 +131,14 @@ class _GradingReward:
         self.outside0 = torch.zeros_like(t.E0)
         self.peak0 = torch.zeros_like(t.E0)
         self.bulk = torch.zeros_like(t.E0)
+        self.selected = torch.zeros_like(t.E0)
+        self.available = torch.zeros_like(t.E0)
+        self.priority = torch.zeros_like(t.E0)
+        self.volume0 = torch.zeros_like(t.E0)
+        self.remaining0 = torch.zeros_like(t.E0)
+        self.local_removed = torch.zeros_like(t.E0)
+        self.high_adjustment = torch.zeros_like(t.E0)
+        self.progress = torch.zeros_like(t.E0)
         self.adjustment = torch.zeros_like(t.E0)
 
     @staticmethod
@@ -77,7 +150,7 @@ class _GradingReward:
     def begin(self, env, low_active):
         # 물리 갱신 직전, 새 스쿱인 환경만 기록한다. 일괄 리셋 때도 임시 격자는 128대씩만 만든다.
         first = torch.nonzero(low_active & (env.scoop_steps == 0)).flatten()
-        for ids in first.split(128):
+        for ids in first.split(32 if env.mode == "hrl" else 128):
             if len(ids):
                 self.start(env, ids)
 
@@ -98,16 +171,15 @@ class _GradingReward:
         dh = (t.h[ids] - t.design[ids]).masked_fill(t.blocked[ids], 0.0)
         local = dh.flatten(1).gather(1, cells).masked_fill(invalid, 0.0)
         above = local.clamp_min(0.0)
-        volume = above.sum(1) * t.area
-        moment = above.square().sum(1) * t.area
+        self.volume0[ids] = above.sum(1) * t.area
+        self.remaining0[ids] = dh.clamp_min(0).sum((1, 2)) * t.area
         self.local0[ids] = self._local(t, local)
         self.load0[ids] = t.load[ids]
         self.over0[ids] = (-dh).clamp_min(0.0).sum((1, 2)) * t.area
         self.outside0[ids] = (dh.abs() * ~t.work[ids]).sum((1, 2)) * t.area
-        # 흙 부피로 가중한 목표면 위 평균 두께. 다른 방향의 더미는 채움 비중에 영향을 주지 않는다.
-        depth = moment / volume.clamp_min(1e-9)
-        # 평적의 75% 미만이거나 얇게 남은 층(2 cm 미만)에서는 채움보다 정밀한 마무리를 우선한다.
-        self.bulk[ids] = torch.minimum(volume / (0.75 * t.cap_struck), depth / 0.02).clamp(0.0, 1.0)
+        chosen, available, priority = self.stroke.start(env, ids, dh, ax)
+        self.selected[ids], self.available[ids], self.priority[ids] = chosen, available, priority
+        self.bulk[ids] = (chosen / self.stroke.full).clamp_max(1.0)
         self.peak0[ids] = above.amax(1)
         self.adjustment[ids] = 0.0
 
@@ -130,9 +202,23 @@ class _GradingReward:
         # 100%는 최대 3점. 같은 크기의 악화에도 대칭으로 적용한다.
         relative = 4.0 * ratio / (1.0 + 3.0 * ratio.abs())
         adjustment = 30.0 * (1.0 - self.bulk) * relative - loss
+        # 하위는 지시 방향만, 상위는 다른 방향에 아직 남은 굵은 더미도 고려한다. 음의 보상과 손실은 보존한다.
+        global_bulk = (self.available / self.stroke.full).clamp_max(1.0)
+        self.high_adjustment.copy_(adjustment - 30.0 * torch.relu(global_bulk - self.bulk) * torch.relu(relative))
+        self.local_removed.copy_(self.volume0 - dh.clamp_min(0).sum(1) * t.area)
+        self.progress.copy_(progress)
         # 배토를 건너뛴 잔량과 목표면 아래에서 나온 흙은 적재량 보상에서 제외한다.
         load = torch.relu(t.load - self.load0 - over * t.soil.v["swell"])
         return adjustment, self.bulk * load / t.cap_struck, progress
+
+    def useful_fill(self, t, ids, shipped, remaining, over):
+        """지시 구역·전체 지형에서 사라지고 실제 출하된 양의 교집합을 보수적으로 추정한다."""
+        removed = torch.minimum(self.local_removed[ids], self.remaining0[ids] - remaining[ids])
+        swell = t.soil.v["swell"][ids]
+        # 직전 스쿱 잔량과 새 과굴착분을 이번 출하 실적에서 뺀다.
+        net = shipped - self.load0[ids] - torch.relu(over[ids] - self.over0[ids]) * swell
+        useful = (torch.minimum(removed * swell, net) / t.cap_struck).clamp(0, 1)
+        return torch.where(self.progress[ids] > 0, self.priority[ids] * useful, 0.0)
 
 
 class Phase1Env:
@@ -171,6 +257,7 @@ class Phase1Env:
         self.entered = z(N, dtype=torch.bool)
         self._graded_m3 = z(N)
         self._pre_grade_E = z(N)
+        self._graded_exit = z(N, dtype=torch.bool)       # 이번 스쿱이 평탄화 성공으로 정상 이탈했다 (연속 무진전 판정 — 12-15)
         self.entry_gerr = torch.full((N,), float("nan"), device=self.device)   # 이 스쿱 흙 진입 순간 |Δθ_goal| (진입 전 NaN)
         self.E = z(N)
         self.E_prev = z(N)
@@ -209,7 +296,7 @@ class Phase1Env:
         self._dpose_ok = z(N, dtype=torch.bool)
         self._dpose_step = -1
         common = cfg.reward_low.mode == "common" or cfg.reward_high.mode == "common"
-        self._grading = _GradingReward(self.terrain, cfg.low_task) if common and cfg.error.norm == "squared" else None
+        self._grading = _GradingReward(self.terrain, cfg) if common and cfg.error.norm == "squared" else None
         self.reset_all()
 
     # ─────────────────────────── 리셋 ───────────────────────────
@@ -220,7 +307,9 @@ class Phase1Env:
         return (lo + (hi - lo) * torch.rand(*shape, generator=self.gen)).to(self.device)
 
     def ready_pose(self, ids, cab: torch.Tensor, jitter: bool = True) -> torch.Tensor:
-        """작업 방향은 흙 시작 거리에 맞춰 팔을 뻗고, 트럭 방향은 기존 준비 자세를 유지한다."""
+        """작업 방향은 흙 시작 거리에 맞춰 팔을 뻗고, 트럭 방향은 실제 배토가 끝난 자세(규칙 배토 D_CLOSE 목표 — 실을 때 피치로
+        트럭 중앙 위, 버킷이 벽 위끝 + clearance_m 위)에서 시작한다 (12-15 검토: 예전 준비 자세는 날끝 ≈ 93 mm 로 트럭 테두리
+        120 mm 보다 낮아, 관측엔 없는 트럭 벽에 걸려 선회가 최대 40° 뒤처졌다 — 71/256)."""
         m = len(ids)
         j = 1.0 if jitter else 0.0
         dr = j * self._rand(m, lo=-0.06, hi=0.06)
@@ -228,6 +317,13 @@ class Phase1Env:
         zz = 0.25 + j * self._rand(m, lo=-0.04, hi=0.04)
         pitch = 1.3 + j * self._rand(m, lo=-0.25, hi=0.25)
         t = self.terrain
+        yaw = t.yaw0[ids]
+        truck = wrap(cab + yaw - t.box_az[ids]).abs() <= 1e-5
+        if bool(truck.any()):
+            # 리셋할 차체(수평, 원점, yaw0)로 배토 자세를 푼다. 선회각은 받은 cab (= 트럭 방위) 그대로
+            k = torch.nonzero(truck).flatten()
+            q3_dump, _, _ = self._dump_pose(ids[k], torch.zeros(len(k), 3, device=self.device), rot_z(yaw[k]))
+            q3_dump = torch.maximum(torch.minimum(q3_dump, self.valves.hi[:3]), self.valves.lo[:3])   # 배토 목표와 같은 한계
         if t.cfg.soil_clear_r_m > 0.35:
             # 고정 검증·이어 파기도 실제 시작 선회각으로 구분한다. grid에서는 차체 yaw가 바뀐다.
             yaw = t.yaw0[ids]
@@ -240,6 +336,9 @@ class Phase1Env:
             lift = torch.relu(0.005 - t.bucket_clearance(fr, ids))
             zz = torch.where(work, zz + lift, zz)
         q3 = self.arm.ik_pivot(r, zz, pitch)
+        if bool(truck.any()):
+            q3 = q3.clone()
+            q3[k] = q3_dump
         return torch.cat([q3, cab[:, None]], -1)
 
     def soil_sectors(self, ids):
@@ -328,6 +427,7 @@ class Phase1Env:
         self._tau[ids] = 0.0
         self.scoop_steps[ids] = 0
         self.entered[ids] = False
+        self._graded_exit[ids] = False
         self.entry_gerr[ids] = float("nan")
         self.cycle_t[ids] = 0.0
         self.scoop_idx[ids] = 0
@@ -356,6 +456,7 @@ class Phase1Env:
             return
         self.scoop_steps[ids] = 0
         self.entered[ids] = False
+        self._graded_exit[ids] = False
         self.entry_gerr[ids] = float("nan")
         self.cycle_E0[ids] = self.E[ids]
         self.cycle_t[ids] = 0.0
@@ -366,7 +467,7 @@ class Phase1Env:
         """low 모드에서 스쿱이 끝난 env 를 셋으로 나눈다 → (keep, cont). 나머지(done & ~keep & ~cont)는 새 지형.
           keep = 빈 버킷(dump.min_fill 미만) 정상 이탈 → 지형·자세 그대로 새 지시 (low_task.empty_exit_continue — hrl 배토 건너뛰기)
           cont = 흙을 담은 정상 이탈 → 확률 low_task.continue_terrain 로 같은 지형, 준비 자세에서 다음 스쿱
-        정상 이탈은 빈 버킷이어도 이 지형의 스쿱 수·연속 무진전(ΔE ≤ stall_eps — 평탄화로 지형을 바꿨으면 진전)에 세고, 완수
+        정상 이탈은 빈 버킷이어도 이 지형의 스쿱 수·연속 무진전(ΔE ≤ stall_eps — 평탄화 성공 이탈은 진전, 12-15)에 세고, 완수
         (작업 구역 RMSE·구역 밖 흙) · high_task.max_scoops · stall_scoops 면 새 지형 (12-13 사용자 — 예전엔 빈 버킷 이탈이 계수기를
         안 거쳐 흙이 거의 없는 지형에 검증 리셋(≤ 50 반복)까지 머물렀다). 실패·시간 초과는 늘 새 지형."""
         lt, ht = self.cfg.low_task, self.cfg.high_task
@@ -378,7 +479,7 @@ class Phase1Env:
         loaded = ex & ~empty
         # 이 지형의 스쿱 수·연속 무진전 (low 모드에선 hrl 계수기를 이 용도로 쓴다 — 새 지형이면 reset_envs 가 0 으로)
         self.scoop_idx = torch.where(ex, self.scoop_idx + 1, self.scoop_idx)
-        progress = (self.cycle_E0 - self.E) > ht.stall_eps
+        progress = ((self.cycle_E0 - self.E) > ht.stall_eps) | self._graded_exit   # 평탄화 성공도 진전 (12-15)
         self.stall = torch.where(ex, torch.where(progress, torch.zeros_like(self.stall), self.stall + 1), self.stall)
         finished = (info["rmse"] <= ht.done_rmse_m) & (info["outside_m3"] <= ht.done_outside_m3)
         alive = ~finished & (self.scoop_idx < ht.max_scoops) & (self.stall < ht.stall_scoops)
@@ -429,6 +530,7 @@ class Phase1Env:
         self.phase[ids] = LOW
         self.scoop_steps[ids] = 0
         self.entered[ids] = False
+        self._graded_exit[ids] = False
         self.entry_gerr[ids] = float("nan")
 
     # ─────────────────────────── 차체(하부) 좌표 ───────────────────────────
@@ -465,8 +567,29 @@ class Phase1Env:
         xy = tip[:, None, :2]
         return tip, self.terrain.sample(self.terrain.h, xy)[:, 0], self.terrain.sample(self.terrain.design, xy)[:, 0]
 
+    def _cab_map(self, ax, cc, sc, zb, k):
+        """선회축 중심·캐빈 정면 위·왼쪽이 왼쪽인 전체 지형. 기울기에 따라 높이 기준이 돌아가지 않게 yaw만 적용."""
+        t, n = self.terrain, self.cfg.low_task.global_obs_n
+        # 원본의 행은 world x, 열은 world y. 출력의 행은 전방 → 후방, 열은 좌 → 우.
+        # 원본에서 먼저 평균해 1024개 환경의 원본 해상도 회전 격자를 매 제어 주기마다 만들지 않는다.
+        def pooled(field):
+            if t.n % n == 0:
+                return F.avg_pool2d(field[:, None], t.n // n)
+            return F.adaptive_avg_pool2d(field[:, None], (n, n))
+
+        heights = torch.cat([pooled(t.h), pooled(torch.where(t.blocked, t.h, t.design))], 1)
+        c, s = cc.flatten(), sc.flatten()
+        xy = ax * (2.0 / t.cfg.extent_m)
+        transform = torch.stack([-c, -s, xy[:, 1], s, -c, xy[:, 0]], 1).view(self.N, 2, 3)
+        grid = F.affine_grid(transform, heights.shape, align_corners=False)
+        # 회전한 모서리가 작업장 밖이면 두 채널 모두 기준 평지 z=0. 가장자리 흙이 바깥까지 연장되지 않는다.
+        img = F.grid_sample(heights, grid, padding_mode="zeros", align_corners=False)
+        img = torch.nan_to_num((img - zb[:, None]) / k)
+        # GPU에서는 rollout 저장량을 절반으로 줄인다. 행동 선택과 PPO 재평가가 똑같이 양자화된 맵을 쓴다.
+        return img.half() if img.is_cuda else img
+
     def low_obs(self) -> dict:
-        """[SPEC 4.2] map 4 × 32 × 32 (상부 정면 12 시 정렬 전방 크롭) + vec + priv.
+        """[SPEC 4.2] map 4 × 32 × 32 (상부 정면 12 시 정렬 전방 크롭) + global_map 2 × 64 × 64 + vec + priv.
         채널: 흙 높이 − 날끝 높이 · 흙 높이 · 목표면 높이 (둘 다 차체 바닥점 기준, 12-11 사용자 — 예전엔 ΔH 한 장) · 버킷이 덮는 칸."""
         cfg, t, m = self.cfg, self.terrain, self.machine
         tc = cfg.terrain
@@ -521,7 +644,10 @@ class Phase1Env:
                          torch.stack([pitch, roll], -1) / math.radians(lt.tilt_limit_deg)], -1)
         # ⚠️ actor 에는 적재량(fill)을 넣지 않는다 — fill 은 정상 이탈 때 한 번만 계산해 보상에만 쓴다.
         priv = self.critic_priv(fr)
-        return {"map": torch.nan_to_num(img), "vec": torch.nan_to_num(vec), "priv": torch.nan_to_num(priv)}
+        obs = {"map": torch.nan_to_num(img), "vec": torch.nan_to_num(vec), "priv": torch.nan_to_num(priv)}
+        if lt.global_obs_n:
+            obs["global_map"] = self._cab_map(ax, cc, sc, zb, k)
+        return obs
 
     def critic_priv(self, fr) -> torch.Tensor:
         """[SPEC 5.1.4 · 사용자 12-09] 비대칭 Critic 전용 정답 [N,11]:
@@ -563,15 +689,17 @@ class Phase1Env:
                 "high": {k: tuple(v.shape[1:]) for k, v in hi.items()}}
 
     # ─────────────────────────── 규칙/IK 배토 ───────────────────────────
-    def _dump_pose(self, ids):
+    def _dump_pose(self, ids, pb=None, Rb=None):
         """덤프트럭 중앙에 쏟는 자세 (IK, 선회 제외) [m,3] 와 그때 버킷 절대 피치 (실을 때·쏟을 때).
+        pb·Rb = 차체 자세 (없으면 지금 실측 — 리셋 자세처럼 아직 놓지 않은 차체로도 푼다).
 
         쏟을 때(open_pitch) 입술 가운데가 상자 중심(반경 R_dump) 위에 오게 피벗 반경을 정하고, 피벗 높이는 실을 때 → 쏟을 때
         피치를 훑는 동안 버킷 최저점이 상자 벽 위끝(앞 벽 + front_extra_h) + clearance_m 위가 되게 정한다."""
         d, t, arm = self.cfg.dump, self.terrain, self.arm
 
         m_ = self.machine
-        Rb, pb = m_.base_R[ids], m_.base_p[ids]
+        Rb = m_.base_R[ids] if Rb is None else Rb
+        pb = m_.base_p[ids] if pb is None else pb
         # 트럭 중심(벽 위끝 높이)을 하부 차체 좌표로 → 팔 방위 az·수평 거리 r_c·높이 z_w (하부 좌표의 '위' 기준)
         c3 = torch.cat([t.box_c[ids], torch.full((len(ids), 1), float(t.box_wall_top), device=self.device)], -1)
         cb = (Rb.transpose(1, 2) @ (c3 - pb).unsqueeze(-1)).squeeze(-1) - self.arm.p_cab
@@ -677,6 +805,19 @@ class Phase1Env:
         a = torch.where(low_clear[:, None], guard, a)                        # 펴는 중에도 (입술이 내려간다)
         return a[:, [CAB, BOOM, STICK, BUCKET]]
 
+    def _lock_transport_load(self, fr):
+        """트럭 위의 실제 IK 배토 자세까지 적재량을 고정한다. D_OPEN 시작 시점에는 아직 버킷이 접혀 있다."""
+        t = self.terrain
+        lip = self.arm.bucket_to_world(fr, self.arm.lip)
+        side = fr["R_bucket"][:, None, :, 1] * (self.arm.width / 2)
+        corners = torch.cat([lip + side, lip - side], dim=1)
+        u, v = t.box_frame(corners[..., :2])
+        over_bed = ((u.abs() <= t.box_half_in[0] - 0.03) & (v.abs() <= t.box_half_in[1])
+                    & (corners[..., 2] >= t.box_wall_top)).all(1)
+        opened = (self.dump_goal[:, BUCKET] - self.machine.q[:, BUCKET]).abs() < self.cfg.dump.tol_rad
+        carrying = (self.dphase < D_OPEN) | ((self.dphase == D_OPEN) & ~(over_bed & opened))
+        t.load_locked.copy_((self.phase == DUMP) & carrying)
+
     def _dump_advance(self):
         """배토 단계 넘기기 (목표 도달 또는 단계 제한 시간). 끝나면 덤프트럭 흙을 리셋 (실어 보냄)."""
         ids = torch.nonzero((self.phase == DUMP) & ~self._dump_new).flatten()      # 이번 step 에 들어온 env 는 다음부터
@@ -746,6 +887,7 @@ class Phase1Env:
                 q_ahead = mch.q + self.valves.v_cmd * cfg.dump.lookahead_s
                 self.clearance_ahead = self.terrain.bucket_clearance(self.arm.fk(q_ahead, mch.base_p, mch.base_R))
                 act[dump_ids] = self._dump_action(dump_ids)
+                self._lock_transport_load(fr)
             if self.grid:
                 self._grid_physics_step(fr, act)
                 self._graded_m3.addcmul_(self._spread, self._spread_fraction, value=t.area)
@@ -817,14 +959,15 @@ class Phase1Env:
         f[:, 2] = k * pen
         return f
 
+    def _grade_ok(self, progress):
+        """평탄화 성공: 이번 스쿱에 평탄화로 흙을 옮겼고(≥ 5 mL) 순개선이 있다(≥ 5 mL × 1 cm — 첫 밀기 직전 오차 대비도).
+        접촉 전 자연 침하나 구역 밖으로 밀어낸 흙은 개선으로 인정하지 않는다 (progress = 평탄화 점수의 순개선)."""
+        return ((self._graded_m3 >= GRADE_MIN_M3) & (progress >= GRADE_MIN_GAIN)
+                & (self._pre_grade_E - self.E >= GRADE_MIN_GAIN))
+
     def _grade_exit(self, fr, eligible, progress):
         """날끝이 5 mm 들어가지 않은 평탄화도 실제로 흙을 펴고 버킷을 들면 정상 이탈이다."""
-        # 평탄화로 옮긴 흙과 이탈 시점의 순개선 하한은 각각 5 mL, 5 mL × 1 cm이다.
-        # 접촉 전 자연 침하나 구역 밖으로 밀어낸 흙은 개선으로 인정하지 않는다.
-        min_volume = 5e-6
-        min_gain = min_volume * 0.01 / E_UNIT
-        ready = (eligible & (self._graded_m3 >= min_volume) & (progress >= min_gain)
-                 & (self._pre_grade_E - self.E >= min_gain))
+        ready = eligible & self._grade_ok(progress)
         if bool(ready.any()):
             # 바닥으로 미는 동안 날끝만 이미 들려 있을 수 있다. 옆판과 뒤꿈치까지 확인한다.
             ready &= self.terrain.bucket_clearance(fr) >= self.cfg.low_task.clear_height_m
@@ -892,6 +1035,10 @@ class Phase1Env:
         grade_exit = self._grade_exit(fr, clear & ~self.entered, progress)
         exit_ = (clear & self.entered) | grade_exit
         timeout = low_active & (self.scoop_steps.float() * self.ctrl_dt >= lt.scoop_timeout_s) & ~exit_ & ~fail
+        # 평탄화 성공으로 끝난 스쿱 (흙 진입 여부 무관) — 연속 무진전에서 진전으로 센다 (12-15 검토: 평탄화 한 번의 개선은
+        # stall_eps 0.5 보다 100 배 작아 마무리 평탄화가 세 번 만에 강제 종료됐다). 스쿱이 끝날 때마다 다시 정한다
+        ended = low_active & (exit_ | timeout | fail)
+        self._graded_exit.copy_(torch.where(ended, exit_ & self._grade_ok(progress), self._graded_exit))
         dE0 = torch.nan_to_num(dE0)
         r_dig = rw.w_g * (gate * torch.relu(dE0) - torch.relu(-dE0)) + exit_.float() * rw.w_f * paid_fill * gate
         if rw.mode == "fill_time":                     # 비교용: 작업별 보상 (충전량 · 사이클 시간)
@@ -962,15 +1109,28 @@ class Phase1Env:
         # [SPEC 4.1] 완수: 작업 구역 RMSE ≤ ε 그리고 구역 밖으로 옮긴·흘린 흙 ≤ 허용 (흙을 밖으로 밀어 놓고 끝내지 못하게)
         done_ok = (rmse <= ht.done_rmse_m) & (t.outside_m3()[ids] <= ht.done_outside_m3)
         self.scoop_idx[ids] += 1
-        self.stall[ids] = torch.where(dEk <= ht.stall_eps, self.stall[ids] + 1, torch.zeros_like(self.stall[ids]))
         failed = fail[ids] | dump_fail[ids]
+        # 진전 = ΔE_k > stall_eps, 또는 평탄화 성공으로 이탈했고 배토를 거친 뒤에도 순개선이 남았다 (12-15)
+        graded = self._graded_exit[ids] & (dEk >= GRADE_MIN_GAIN) & ~failed
+        self.stall[ids] = torch.where((dEk > ht.stall_eps) | graded, torch.zeros_like(self.stall[ids]), self.stall[ids] + 1)
         done_ok = done_ok & ~failed                                   # 실패가 완수보다 우선
+        shipped = t.shipped_m3[ids] - self.cycle_ship0[ids]
+        info["over_m3"] = t.over_m3()
+        info["remaining_m3"] = t.remaining_m3()
         if rh.mode == "fill_time":                                    # 비교용 작업별 보상: 실어 보낸 흙(평적 용량 단위) · 사이클 시간
-            shipped = (t.shipped_m3[ids] - self.cycle_ship0[ids]) / t.cap_struck
-            r = rh.w_fill * shipped - rh.w_c * self.cycle_t[ids]
+            r = rh.w_fill * (shipped / t.cap_struck) - rh.w_c * self.cycle_t[ids]
         else:
-            gain = dEk if self._grading is None else dEk + self._grading.adjustment[ids]
-            r = rh.w_e * gain - rh.w_c * self.cycle_t[ids] + rh.r_done * done_ok.float()
+            g = self._grading
+            gain = dEk if g is None else dEk + g.high_adjustment[ids]
+            bulk = torch.zeros_like(gain)
+            if g is not None:
+                bulk = g.useful_fill(t, ids, shipped, info["remaining_m3"], info["over_m3"])
+                g.stroke.record(ids, self.goal[ids], self.stall[ids] > 0)
+                info["stroke_m3"] = g.selected.clone()
+                info["best_stroke_m3"] = g.available.clone()
+                info["bulk_bonus"] = torch.zeros_like(self.E)
+                info["bulk_bonus"][ids] = torch.where(failed, 0.0, rh.w_bulk * bulk)
+            r = rh.w_e * gain + rh.w_bulk * bulk - rh.w_c * self.cycle_t[ids] + rh.r_done * done_ok.float()
         r = torch.where(failed, torch.full_like(r, -rh.r_fail), r)
         terminal = done_ok | failed | (self.stall[ids] >= ht.stall_scoops)
         tout = ~terminal & (self.scoop_idx[ids] >= ht.max_scoops)
@@ -993,8 +1153,6 @@ class Phase1Env:
         info["episode_time"] = self.ep_time.clone()
         info["episode_E0"] = t.E0.clone()
         info["box_m3"] = t.box_m3 + t.shipped_m3
-        info["over_m3"] = t.over_m3()
-        info["remaining_m3"] = t.remaining_m3()
         info["over_max"] = t.over_max()
         info["scoops"] = self.scoop_idx.float().clone()
         if len(cont):

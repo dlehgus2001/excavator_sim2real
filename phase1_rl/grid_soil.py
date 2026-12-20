@@ -29,7 +29,7 @@ from excavator_core import interface as I
 from .config import ErrorCfg, TerrainCfg
 from .geometry import RealArm, wrap
 from .terrain import SoilBatch as ParamBatch
-from .terrain import Terrain
+from .terrain import Terrain, pack_mask, snap_work
 
 _GEN_CHUNK = 128            # 생성기(예전 Terrain) 한 번에 만드는 지형 수 — 메모리 (192² × 필드 여러 장)
 
@@ -96,6 +96,7 @@ class GridTerrain(Terrain):
         self.ground_dep = wp.to_torch(s.ground.deposit)
         self.bed_dep = wp.to_torch(s.truck.bed.deposit)
         self._load = wp.to_torch(s.load)
+        self.load_locked = wp.to_torch(s.load_locked)
         self._valid = wp.to_torch(s.valid)                             # 버킷 속도 기록 (순간 이동 뒤 다시 쌓게)
         self._intent = wp.to_torch(self.batch.intent)
         self.box_floor_z = float(self.site.box.floor_z)
@@ -216,8 +217,9 @@ class GridTerrain(Terrain):
                                      align_corners=False)[:, 0])
         return out
 
-    def _write(self, ids, h, loose, design, kind, yaw, rows):
-        """분석 격자 h·loose·design [m,n,n] (월드) 를 soil 에 쓴다 + 장부·작업 구역."""
+    def _write(self, ids, h, loose, design, kind, yaw, rows, work=None):
+        """분석 격자 h·loose·design [m,n,n] (월드) 를 soil 에 쓴다 + 장부·작업 구역.
+        work = (bool [m,n,n], 행마다 유효 [m]) 이면 유효한 행은 그 구역 (스냅샷 되살리기), 아니면 흙–목표면 차로 정한다."""
         wp = _wp()
         m = len(ids)
         nx, ny = self.cells.shape[1:3]
@@ -242,7 +244,11 @@ class GridTerrain(Terrain):
         tol = self.err.work_tol_m
         need = ((h - self.design[ids]).abs() > tol).float().unsqueeze(1)
         k = 2 * int(round(self.err.work_margin_m / self.res)) + 1
-        self.work[ids] = (F.max_pool2d(need, k, 1, k // 2)[:, 0] > 0) & ~blk
+        new_work = (F.max_pool2d(need, k, 1, k // 2)[:, 0] > 0) & ~blk
+        if work is not None:
+            w, ok = work
+            new_work = torch.where(ok[:, None, None], w & ~blk, new_work)
+        self.work[ids] = new_work
         for i in ids.tolist():
             self.kind[i] = kind
         self.shipped_m3[ids] = 0.0
@@ -291,7 +297,8 @@ class GridTerrain(Terrain):
         ids = torch.as_tensor(ids, dtype=torch.long, device=self.device)
         return dict(frame="world", h=self.h[ids].half().cpu(), loose=self.loose[ids].half().cpu(),
                     design=self.design[ids].half().cpu(), az=wrap(self.box_az[ids] - self.yaw0[ids]).cpu(),
-                    soil={k: v[ids].cpu() for k, v in self.soil.v.items()})
+                    soil={k: v[ids].cpu() for k, v in self.soil.v.items()},
+                    work=pack_mask(self.work[ids]))   # 처음 작업 구역 (12-15 검토: 되살릴 때 남은 흙으로 다시 정하면 정답이 바뀐다)
 
     def restore(self, ids, snap: dict):
         """snapshot 되살리기. 예전 Terrain 스냅샷(굴착기 좌표, 다른 격자)도 받는다 — 트럭 방위 β 로 yaw 를 정해 돌려 쓴다."""
@@ -307,7 +314,9 @@ class GridTerrain(Terrain):
             ext = float(self._legacy_extent(h.shape[-1]))
             h, lo, d = self._rotate_to_world([h, lo, d], psi, ext)
         lo = torch.minimum(lo.clamp(min=0.0), torch.relu(h - float(self.site.rigid_floor_z)))
-        self._write(ids, h, lo, d, "cut", psi, self._material_rows(ids))   # 과굴착 칸은 목표면이 흙 위 — 자르지 않는다
+        # 처음 작업 구역: 같은 월드 격자 스냅샷이면 저장한 것 (예전 좌표계 스냅샷·없는 행은 지금 흙으로 다시 정한다)
+        sw = snap_work(snap, h.shape[-2:], self.device) if snap.get("frame") == "world" else None
+        self._write(ids, h, lo, d, "cut", psi, self._material_rows(ids), work=sw)   # 과굴착 칸은 목표면이 흙 위 — 자르지 않는다
 
     @staticmethod
     def _legacy_extent(n: int) -> float:
@@ -315,7 +324,8 @@ class GridTerrain(Terrain):
 
     # ─────────────────────────── 버킷·트럭 ───────────────────────────
     def reset_bucket(self, ids):
-        """지형을 새로 쓸 때 soil_grid 가 버킷 상태까지 비운다 (_write). 여기선 critic 이 읽는 힘만."""
+        """지형을 새로 쓸 때 soil_grid 가 버킷 상태까지 비운다 (_write). 운반 고정과 critic 이 읽는 힘도 지운다."""
+        self.load_locked[ids] = False
         for k in ("force", "load_force"):
             if k in self.last:
                 self.last[k][ids] = 0.0

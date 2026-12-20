@@ -52,6 +52,35 @@ def fee_force(depth, width, rho, gamma, cohesion, phi, delta, n_beta: int = 45):
     return torch.where(torch.isfinite(Pm) & (d > 0), Pm, torch.zeros_like(Pm))
 
 
+_BITS = 2 ** torch.arange(8, dtype=torch.uint8)
+
+
+def pack_mask(m: torch.Tensor) -> torch.Tensor:
+    """bool [k,a,b] → uint8 [k, ceil(a·b/8)] (스냅샷에 작업 구역을 싸게 — 192² 칸이 4.6 kB)."""
+    f = m.reshape(m.shape[0], -1).cpu()
+    pad = (-f.shape[1]) % 8
+    if pad:
+        f = F.pad(f, (0, pad))
+    return (f.reshape(f.shape[0], -1, 8).to(torch.uint8) * _BITS).sum(-1, dtype=torch.uint8)
+
+
+def unpack_mask(p: torch.Tensor, shape) -> torch.Tensor:
+    """pack_mask 의 역: uint8 [k, nb] → bool [k, a, b]."""
+    a, b = shape
+    bits = (p.to(torch.uint8).unsqueeze(-1) & _BITS.to(p.device)) > 0
+    return bits.reshape(p.shape[0], -1)[:, :a * b].reshape(p.shape[0], a, b)
+
+
+def snap_work(snap: dict, shape, device) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """스냅샷에 저장된 처음 작업 구역 (bool [k,a,b], 행마다 유효 [k]) — 없거나 격자가 다르면 None (그땐 지금 흙으로 다시 계산)."""
+    w = snap.get("work")
+    if w is None or tuple(snap["h"].shape[-2:]) != tuple(shape):
+        return None
+    valid = snap.get("work_valid")
+    valid = torch.ones(w.shape[0], dtype=torch.bool) if valid is None else valid.bool()
+    return unpack_mask(w, shape).to(device), valid.to(device)
+
+
 def _shift(t: torch.Tensor, di: int, dj: int, fill: float = 0.0) -> torch.Tensor:
     """out[i, j] = t[i − di, j − dj] (밖은 fill). t [N,a,b]."""
     p = F.pad(t, (1, 1, 1, 1), value=fill)
@@ -149,6 +178,7 @@ class Terrain:
         self.kind = ["cut"] * n_envs
         # 버킷 상태
         self.load = torch.zeros(n_envs, device=self.device)          # 담긴 흙 (흐트러진 부피 m³)
+        self.load_locked = torch.zeros(n_envs, dtype=torch.bool, device=self.device)
         self.force = torch.zeros(n_envs, 3, device=self.device)      # 저역통과한 절삭 저항
         self.prev_poly = None
         self.prev_mouth = None
@@ -289,6 +319,7 @@ class Terrain:
 
     def reset_bucket(self, ids):
         self.load[ids] = 0.0
+        self.load_locked[ids] = False
         self.force[ids] = 0.0
         if self.last is not None:                       # critic 이 읽는 마지막 흙 반력도 (이전 에피소드 값이 남지 않게)
             for k in ("force", "load_force"):
@@ -373,26 +404,33 @@ class Terrain:
         sector = ((R_ >= r0[:, None, None]) & (R_ <= r1[:, None, None])
                   & (wrap(A_ - a0[:, None, None]).abs() <= aw[:, None, None]))
         hm = torch.where(thin[:, None, None] & sector, torch.maximum(hm, t_th[:, None, None].expand_as(hm)), hm)
-        # 기존 절토장 원뿔 (I.REAL_CUT_SITE)
+        # 고정 평가 cut_nominal 과 같은 더미 형상
         nom = (torch.rand(m, generator=self.gen) < c.nominal_prob).to(self.device)
+        hm = torch.where(nom[:, None, None], self._nominal_mound(), hm)
+        hm = self._trim_cut(ids, hm, R_, tanr[:, 0])
+        design = torch.minimum(self.smooth_design(m), h + hm)   # 매끄러운 무작위 목표면, 흙 표면 위로는 안 둔다 (12-11 사용자)
+        self._finish(ids, h + hm, floor, pad, design, "cut")
+
+    def _nominal_mound(self):
+        """학습과 고정 평가의 공통 원뿔. 가까운 흙을 걷어내도 꼭대기가 남도록 흙 띠 중앙에 놓는다."""
+        c = self.cfg
         cc = I.REAL_CUT_SITE
         tn = math.tan(math.radians(cc["slope_deg"]))
-        # 원래 꼭대기(x 0.50)는 흙 띠 안쪽 끝이라 거의 다 깎인다 → 흙 띠 가운데로 옮긴다 (12-13 soil_clear_r_m 0.50)
         apex = max(cc["toe_x"] + cc["height"] / tn, 0.5 * (c.soil_clear_r_m + c.reach_r_m))
-        cone = torch.clamp(cc["height"] - tn * torch.hypot(X - apex, Y), min=0.0).expand(m, -1, -1)
-        hm = torch.where(nom[:, None, None], cone, hm)
-        # 굴착 가능 범위·pad·상자 둘레에서 같은 경사로 걷어낸다 (처음부터 안정, 못 닿는 흙 없음)
-        trim = torch.minimum(torch.full((m,), math.tan(math.radians(30.0))), tanr[:, 0]).to(self.device)[:, None, None]
-        hm = torch.minimum(hm, torch.relu(trim * (c.reach_r_m - R_)))
-        hm = torch.minimum(hm, torch.relu(trim * (R_ - c.soil_clear_r_m)))     # 굴착기 가까이 (12-11)
+        return torch.clamp(cc["height"] - tn * torch.hypot(self.X - apex, self.Y), min=0.0)
+
+    def _trim_cut(self, ids, hm, radius, tanr):
+        """굴착 가능 범위·pad·상자 둘레에서 안식각과 30° 중 더 완만한 경사로 걷어낸다."""
+        c, X, Y = self.cfg, self.X, self.Y
+        trim = tanr.clamp_max(math.tan(math.radians(30.0))).to(self.device)[:, None, None]
+        hm = torch.minimum(hm, torch.relu(trim * (c.reach_r_m - radius)))
+        hm = torch.minimum(hm, torch.relu(trim * (radius - c.soil_clear_r_m)))
         g = I.REAL_SITE_GROUND
         dpx = torch.relu(torch.maximum(g["pad_x"][0] - X, X - g["pad_x"][1]))
         dpy = torch.relu(Y.abs() - g["pad_half_width"])
         hm = torch.minimum(hm, trim * torch.hypot(dpx, dpy))
         dist_box, _ = self._box_outer_dist(ids)
-        hm = torch.minimum(hm, trim * dist_box)
-        design = torch.minimum(self.smooth_design(m), h + hm)   # 매끄러운 무작위 목표면, 흙 표면 위로는 안 둔다 (12-11 사용자)
-        self._finish(ids, h + hm, floor, pad, design, "cut")
+        return torch.minimum(hm, trim * dist_box)
 
     def make_trench(self, ids: torch.Tensor, dump_az: float | None = None, material: str = "default"):
         """터파기(테스트 전용): 평지 + 목표 범위(I.REAL_TRENCH_SITE)를 target_depth 까지. 목표면만 바꿔 제로샷 시험."""
@@ -410,19 +448,14 @@ class Terrain:
         self._finish(ids, h, floor, pad, design, "trench")
 
     def make_nominal_cut(self, ids, dump_az: float | None = None, material: str = "default"):
-        """기존 절토장(make_site('cut')) 그대로 — 원뿔 7.4 L, 상자 왼쪽 45° (core 와 같은 장면)."""
+        """학습의 nominal 더미를 고정 목표면 z=0, 지정 흙 재질·트럭 방위(기본 왼쪽 45°)로 평가한다."""
         ids = torch.as_tensor(ids, dtype=torch.long, device=self.device)
         m = len(ids)
         az = math.radians(I.REAL_DUMP_BOX["azimuth_deg"] if dump_az is None else dump_az)
         self.place_box(ids, torch.full((m,), az))
         self.soil.set(ids, {k: float(I.REAL_SOIL_MATERIALS[material][k]) for k in SoilBatch.KEYS})
         h, floor, pad = self._ground(ids)
-        cc = I.REAL_CUT_SITE
-        tn = math.tan(math.radians(cc["slope_deg"]))
-        apex = cc["toe_x"] + cc["height"] / tn
-        cone = torch.clamp(cc["height"] - tn * torch.hypot(self.X - apex, self.Y), min=0.0).expand(m, -1, -1)
-        dist_box, _ = self._box_outer_dist(ids)
-        cone = torch.minimum(cone, tn * dist_box)
+        cone = self._trim_cut(ids, self._nominal_mound(), torch.hypot(self.X, self.Y), self.soil.tan_repose[ids] * 0.97)
         self._finish(ids, h + cone, floor, pad, torch.zeros_like(h), "cut")
 
     # ── 중간 지형 스냅샷 (Terrain Replay Buffer) ──
@@ -449,7 +482,8 @@ class Terrain:
     def snapshot(self, ids) -> dict:
         ids = torch.as_tensor(ids, dtype=torch.long, device=self.device)
         return dict(h=self.h[ids].half().cpu(), loose=self.loose[ids].half().cpu(), az=self.box_az[ids].cpu(),
-                    design=self.design[ids].half().cpu(), soil={k: v[ids].cpu() for k, v in self.soil.v.items()})
+                    design=self.design[ids].half().cpu(), soil={k: v[ids].cpu() for k, v in self.soil.v.items()},
+                    work=pack_mask(self.work[ids]))   # 처음 작업 구역 (12-15 검토: 되살릴 때 남은 흙으로 다시 정하면 정답이 바뀐다)
 
     def restore(self, ids, snap: dict):
         ids = torch.as_tensor(ids, dtype=torch.long, device=self.device)
@@ -462,6 +496,10 @@ class Terrain:
         design = torch.zeros_like(h) if d is None else d.float().to(self.device)
         self._finish(ids, torch.maximum(hs, floor), floor, pad, design, "cut")
         self.loose[ids] = snap["loose"].float().to(self.device).clamp(min=0.0)
+        sw = snap_work(snap, self.h.shape[-2:], self.device)
+        if sw is not None:                                 # 저장한 처음 작업 구역 (없는 예전 스냅샷 행은 _finish 가 다시 정한 것)
+            w, ok = sw
+            self.work[ids] = torch.where(ok[:, None, None], w & ~self.blocked[ids], self.work[ids])
 
     # ─────────────────────────── 안식각 완화 ───────────────────────────
     def _relax_fields(self, h, lo, fl, cap, iters: int):
@@ -720,6 +758,7 @@ class Terrain:
         mouth_n = mn[0] * R[:, :, 0] + mn[1] * R[:, :, 2]
         # 입을 지나 들어온 몫만 담고 몸체가 지나간 흙은 밀린다 (사용자 12-10, core 와 같다)
         take = torch.minimum(torch.minimum(vol, intake), torch.relu(self.heaped_capacity - self.load))
+        take = take.masked_fill(self.load_locked, 0.0)
         push = vol - take
         carved = dh.sum((1, 2)) > 0
         # 밀린 흙: 버킷 둘레 고리 (앞쪽 가중)
@@ -755,7 +794,7 @@ class Terrain:
         self.cap = self.cap0.clone()
         self.cap[env, ii, jj] = torch.minimum(self.cap0[env, ii, jj], zlo)
         # ── 쏟기 ──
-        spilled, boxed = self._spill(fr, R, mouth_n, dt, act & ~carved)
+        spilled, boxed = self._spill(fr, R, mouth_n, dt, act & ~carved & ~self.load_locked)
         load_c = arm.bucket_to_world(fr, arm.load_center[None])[:, 0]
         load_f = torch.zeros_like(load_c)
         load_f[:, 2] = -self.load * (sb.v["density"] / swell) * G

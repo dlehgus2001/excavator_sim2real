@@ -5,7 +5,7 @@
     ... --speed 0.5                    # 느리게 (sim/벽시계)
     ... --policy learned               # 상위도 학습한 체크포인트 (step2·step3·final). 상위를 학습 안 한 것(step1·low_*)은
                                        #   기본이 learned_low_rule_high (규칙 상위가 스쿱 방향을 고른다)
-    ... --site cut_nominal | trench    # 기존 절토장 원뿔 / 터파기(시험)
+    ... --site cut_nominal | trench    # 학습용 기본 더미 / 터파기(시험)
     ... --mound-height 0.03 0.16       # 절토 더미 높이 범위 (m). 보기 기본 0.12 ~ 0.16 = 학습 범위의 위쪽 끝 + 박층 지형 없음
                                        #   (12-11 사용자 "흙더미가 너무 낮다" — 학습 분포 그대로면 꼭대기 중앙 10 cm).
                                        #   이 둘을 바꾸면 같은 --case 라도 eval_phase1 --site cut 의 지형과 다르다.
